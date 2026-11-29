@@ -361,9 +361,10 @@ function Invoke-CrgCentralOperationRequest {
   $hostAdmission = if ($null -ne $Context.PSObject.Properties['HostAdmission']) { $Context.HostAdmission } else { $null }
   if ($Operation.Name -ceq 'Status' -and $null -eq $hostAdmission) { return Get-CrgCentralProjectStatus -TargetRepo $TargetRepo -Context $Context }
   if ($Operation.Name -ceq 'Resume' -and $null -eq $Context.PSObject.Properties['ResumeHandoffSha256']) {
-    # Select the recorded approved release before importing any live native
-    # operation module. A current central activation must not mix generations
-    # with the retained transaction's compiler, reviewer hosts or cleanup owners.
+    # Only the release that recorded a handoff resumes it. Releases are not
+    # upgraded from one to the next (operator decision 2026-11-28), so an
+    # operation left pending under another release is lost; do not restore a
+    # dispatch into the recorded release here.
     $prefix = @('-C', $TargetRepo)
     $actualRoot = (Get-CrgStatusGitLine -Arguments ($prefix + @('rev-parse', '--show-toplevel'))).Replace('/', '\')
     if (-not [string]::Equals($actualRoot, $TargetRepo, [StringComparison]::OrdinalIgnoreCase)) { throw 'Resume target is not the actual public worktree root' }
@@ -379,21 +380,8 @@ function Invoke-CrgCentralOperationRequest {
       try { $handoffDigest = ([BitConverter]::ToString($sha.ComputeHash($pending.Bytes))).Replace('-', '').ToLowerInvariant() }
       finally { $sha.Dispose() }
     } finally { $pending.Stream.Dispose() }
-    $selected = $Context
-    if (-not [string]::Equals($id, $Context.Id, [StringComparison]::Ordinal)) {
-      if ($Context.RetainRelease -isnot [scriptblock]) { throw 'Resume cannot retain the transaction runtime' }
-      $selected = & $Context.RetainRelease -Id $id
-    }
-    $selected | Add-Member -NotePropertyName ResumeHandoffSha256 -NotePropertyValue $handoffDigest
-    if (-not [string]::Equals($selected.Id, $Context.Id, [StringComparison]::Ordinal)) {
-      $module = Import-Module -Name $selected.Payloads['scripts/central-context.psm1'].Path -Force -Global -PassThru -ErrorAction Stop
-      if ($null -ne $hostAdmission -and $selected.Manifest.LauncherAbi -lt 3) {
-        # Retained compilers stay selected. Older orchestration predates the
-        # host admission boundary, so the trusted dispatcher keeps that guard.
-        return Invoke-CrgCentralOperation -TargetRepo $TargetRepo -Operation $Operation -Context $selected
-      }
-      return & $module { param($Root, $Request, $Runtime) Invoke-CrgCentralOperation -TargetRepo $Root -Operation $Request -Context $Runtime } $TargetRepo $Operation $selected
-    }
+    if (-not [string]::Equals($id, $Context.Id, [StringComparison]::Ordinal)) { throw 'Resume refuses a pending operation that a release other than the active one recorded' }
+    $Context | Add-Member -NotePropertyName ResumeHandoffSha256 -NotePropertyValue $handoffDigest
   }
   Import-CrgCentralOperationModules -Context $Context
   if ($null -ne $hostAdmission) { Install-CrgHostOperationReadGuard -Context $Context }
@@ -545,7 +533,7 @@ function Install-CrgHostOperationReadGuard {
   }
   # The extra boundary runs after the original runtime acquired its lock, and
   # before that runtime captures metadata. Preserve the complete original call
-  # and implementation, including retained ABI 2 recovery and read ownership.
+  # and implementation, including its recovery and read ownership.
   $wrapper = & $commands[0].Module {
     param($Admission)
     $script:CrgHostOriginalReads = (Get-Command Open-CrgPairedOperationReads -CommandType Function).ScriptBlock

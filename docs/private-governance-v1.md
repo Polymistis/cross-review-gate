@@ -2,8 +2,8 @@
 
 Status: configuration/attachment and paired-record parsing plus literal ownership
 classification authorized, 2026-09-06;
-live attachment, review and publication integration remain pending. This is the dependent launcher-ABI-1/config-schema-1 contract
-for `central-runtime-v1.md`, not a change to released TRACKED or LOCAL behavior.
+live attachment, review and publication integration remain pending. This is the dependent config-schema-1 contract
+for `central-runtime-v1.md`.
 One central activation governs every attached project's next operation. No
 attachment or project configuration contains a runtime version or release pin.
 
@@ -92,9 +92,7 @@ linked worktree with an activated attachment needs only Git's own
 which carries the attachment, stays in place, and Open, Stage, Commit, Resume
 and PushCheck require Git's back-link (`<git-dir>/gitdir`) to name the current
 folder. Installed-host Status validates the back-link and admitted namespace
-under the project operation lock. Resume runs the release recorded
-in the pending handoff, so a publication left pending by a release before 2.6.8
-still needs the recorded folder until it finishes.
+under the project operation lock.
 
 Private storage must be outside the public worktree, except beneath the actual
 protected `<worktree>/.git` directory when that directory is the captured public
@@ -143,69 +141,18 @@ role PLAN.md | Requirements and acceptance
 The example is an editable shape, not a declaration of an actual project.
 A private history document is optional; a project without one omits the
 `private-file History.md` and `role History.md` records.
-`reviewer-policy default` retains compatible Codex/Claude routing with Grok
-disabled. Optional `reviewer-policy grok-fallback` enables the Grok fallback
-reviewer with a central profile (operator ruling 2026-09-23). A project names at
-most a profile, never a model, effort or transport: an optional record
-`grok-profile <recommended|strong|fast>` immediately after
-`consistency-document`, before inventory records. Without that record the
-profile is `recommended`. The runtime release owns the profile table
-(`Get-CrgGrokProfileTable` in `scripts/private-governance.psm1`), so a model or
-effort change is one reviewed release and one central activation, never an edit
-in each attached project. The 2.4.0 table:
-
-| Profile | Model | Effort | Transport / authentication |
-|---|---|---|---|
-| `recommended` | `grok-4.7` | `xhigh` | `cli` / `local-login` |
-| `strong` | `grok-4.7` | `high` | `cli` / `local-login` |
-| `fast` | `grok-4.7-build-fast` | `high` | `cli` / `local-login` |
-
-A legacy record `grok-provider <api|cli> <grok-4.6|grok-4.7> xhigh
-<environment-key|local-login>` from releases before 2.4.0 still parses forever,
-because push guards and completed-pair reads re-parse historical configuration.
-Its model and effort are superseded by the `recommended` profile (operator
-ruling 2026-09-23: the central runtime owns the model), but it keeps its own
-transport and authentication, so the account route that carries review material
-never changes without a reviewed record change. Review-input capture refuses a
-new or changed legacy record (a first attachment always refuses one); an
-unchanged one may remain until the project replaces it. Replacing a CLI
-`local-login` record with nothing or with `grok-profile recommended` changes
-nothing under the 2.4.0 table; replacing an API record moves the route to the
-table's transport. Releases before 2.4.0 reject a `grok-profile`
-record and a `grok-fallback` policy without a provider record, and their push
-guards require a Grok review's model to equal the governing record's own model,
-so they also reject a 2.4.0 review that ran `grok-4.7` under an unchanged
-`grok-4.6` record. Push guards revalidate the whole retained completed-pair
-chain, so the restriction follows history, not current configuration: activate
-2.4.0 before any project uses either new shape, and once any attached project's
-retained history holds either shape or a Grok review run under 2.4.0 or later,
-do not roll back below 2.4.0, even after its configuration changes back.
-
-Grok artifacts record the requested model and effort. Live acceptance (adapter
-self-check, review session) requires both to equal the
-current table entry for the governing profile. Historical validation (retention,
-push guards) requires governing `grok-fallback` enablement and a model and
-effort the governing selection could have run (`Get-CrgGrokAllowedIdentities`):
-any mapping of the governing profile in the append-only profile history
-(`Get-CrgGrokProfileHistory`), plus, for a legacy record, its own model at
-`xhigh`, which releases before 2.4.0 requested. Each review unit records the
-runtime manifest ID, which identifies the release whose table ran it, and
-retention runs only under that exact runtime. Push guards instead revalidate
-retained history under the current release without loading retained releases,
-so an old review may match any historical mapping of its own profile, never
-another profile's. Default policy refuses a profile or
-provider record. Installation, a saved CLI login or an API key alone never
-enables Grok.
-Reviewed governing configuration selects the route. Enabling
-`reviewer-policy grok-fallback` in that configuration is the operator's
-authorization for xAI to receive the review material and for the selected
-account usage; no further per-review consent applies, and live calls that test
-the Grok reviewer are part of the gate's operation. Candidate
-configuration cannot enable the current review. API credentials remain external
-in `XAI_API_KEY`; CLI credentials remain owned by Grok Build's existing local
-login and are never read or copied by the gate. Authentication failure does not
-silently change transports.
-The [Grok adapter contract](v2.2-grok-reviewer-design.md) defines capability bounds.
+`reviewer-policy default` is the reviewer policy. Reviewers follow from the
+authoring agent and the protected-change rule, not from configuration.
+Retained configuration may instead carry `reviewer-policy grok-fallback`,
+optionally followed directly after `consistency-document` by one
+`grok-profile <recommended|strong|fast>` record or one legacy
+`grok-provider <api|cli> <grok-4.6|grok-4.7> xhigh <environment-key|local-login>`
+record (`api` exactly with `environment-key`). The parser decodes these values
+because push guards re-read retained configuration; no reviewer acts on them.
+Capture (`Assert-CrgCandidateGrokRecord`) accepts only
+`reviewer-policy default` in a candidate, at first attachment and at ordinary
+staged capture, so a project whose governing configuration names
+`grok-fallback` changes the policy before any other commit.
 No persisted quota-avoidance state participates in project configuration.
 
 `consistency-document` is exactly `-` (disabled preprocessing, never disabled
@@ -218,8 +165,8 @@ while later snapshot validation proves actual blob presence and shape.
 
 Optional `unit-tests` records loosen the operator's code unit-test ban for one
 project (operator ruling 2026-10-07: the ban stays the default and only reviewed
-configuration loosens it). They follow `consistency-document` and any Grok
-record, before inventory records, in one canonical order: at most one
+configuration loosens it). They follow `consistency-document` and any retained
+Grok record, before inventory records, in one canonical order: at most one
 `unit-tests allowed-in-mode prototype`, then zero or more
 `unit-tests allowed-path <folder>` (at most 64; a folder is a canonical path as
 defined below, without a trailing slash, whose folder names use only letters,
@@ -234,10 +181,7 @@ configuration and mode select the scope, and the compiled review prompt carries
 it ([project preparation](project-preparation-v1.md)); a candidate that adds or
 widens the records is reviewed under the preceding scope. The records loosen
 review only: authoring sessions also follow the operator's global instruction
-files, which a project's own instructions must reconcile. Releases before 2.5.0
-reject these records, and push guards re-parse retained configuration under the
-active release, so once any attached project's retained history holds one, do
-not roll back below 2.5.0.
+files, which a project's own instructions must reconcile.
 
 Next come one or more `private-directory` records,
 three or more `private-file` records, then zero or more `role` records. There
@@ -324,6 +268,44 @@ Union the preceding approved and candidate private inventories when excluding
 public paths, including deletions/renames. A config edit cannot declassify and
 publish private material in the same operation. Unclassified existing private
 tracked paths refuse until explicitly mapped; nothing is silently discarded.
+
+Git's untracked listing returns some folders as one slash-terminated record
+in place of their files: a folder Git recognises as a separate checkout
+through its own `.git` entry, such as a nested repository or a linked work
+folder. `-Stage` does not treat such a folder record as a leaf: the record
+adds no path to either candidate. Entries an index already holds at or under
+the folder, such as a public Git link, are classified as before; a selection
+that names the folder and matches no such entry refuses as a path with no
+tracked or eligible untracked leaf. A folder whose files Git does list is
+staged like any other folder.
+
+Stage refuses when a folder record overlaps a private path, because the
+listing offers no private file there for capture. A private directory
+reserves everything below it: the folder may not be that directory, lie
+inside it, or contain it. A private file is one exact name, and a folder at
+that name can hold public files: the folder may only not be a proper ancestor
+of the name. The comparison is of the identity of the folders, not of names,
+so letter case and Windows short names do not hide an overlap. The folders of
+the folder records are held first and the private paths are resolved after
+them; each folder on either kind of path is opened under its held parent and
+held against rename until Stage ends. The held folders are checked again as
+ordinary folders of unchanged identity when the comparison ends and before
+and after the index writes. A component that is absent or an ordinary file
+ends a private path. Such an endpoint is not held, so other programs keep
+their access to that file; it is checked at the same points, where it must
+still be absent or an ordinary file, and a folder there refuses. A symbolic
+link or other reparse point on any of these paths refuses; a file with
+several hard links counts here as an ordinary file.
+A name that one listing returns as a file and the other as a folder record
+refuses. With the folders held, Stage reads both listings again, refuses when
+their folder records differ from the first listings, and classifies from the
+second listings only. Without folder records Stage reads each listing once.
+The folder records compared are those of the whole-tree listing, which public
+ignore rules filter, and those of the listing of the private paths, which
+they do not and which returns a folder at or under a private path only. A
+folder that public ignore rules hide and that holds a private path below
+itself is therefore not compared, and private files inside it that no index
+holds are not discovered.
 
 ### Pure ownership classification
 
@@ -457,20 +439,22 @@ submodules have no such binding and keep matching the field, as do Attach and
 pending-attachment Stage, which run before activation.
 
 Emit exactly the counted legs followed by the attempt count and exactly the
-counted attempts. Leg numbers start at 1, contiguous; each leg has one through
-three contiguous attempts, ordered by leg then attempt. Preferred providers are
-exactly `claude` or `codex`; `grok` is permitted only as a configured third
-attempt. Pass counts are canonical decimal 1 through 10. Every attempt's
+counted attempts. Leg numbers start at 1, contiguous; each leg has contiguous
+attempts, ordered by leg then attempt, and a new review emits one or two per
+leg. Preferred providers are exactly `claude` or `codex`. Pass counts are
+canonical decimal 1 through 10. Every attempt's
 scheduled count equals that leg's required count: exhaustion substitution reruns
 the complete leg, never partial coverage. Initial ordinary commit policy remains
 one pass. Captured runtime policy determines required coverage, provider capability
 and protected-change independence; records cannot choose different requirements.
 
 The first attempt uses the preferred provider. A second attempt uses the other
-provider and requires first-attempt exit 4 plus an exhaustion digest. A third
-attempt requires second-attempt exit 4 with a separate positive exhaustion
-digest and governing `grok-fallback` configuration. No Grok exhaustion is
-invented: the final attempt passes completely or the operation fails. Receipt
+provider and requires first-attempt exit 4 plus an exhaustion digest. The final
+attempt passes completely or the operation fails. Receipts written by earlier
+runtimes can hold a third attempt, `grok`, after a second exit-4 attempt with
+its own exhaustion digest; the receipt reader accepts that shape for push
+guards, and retention, which runs only under the runtime that recorded the
+pair, refuses a Grok or third attempt from this release on. Receipt
 grammar cannot establish provider authorization independently. Every leg
 ends with exit 0, a verdict digest and dash for exhaustion. Exit-4 attempts may
 carry a verdict digest or dash for a positively absent verdict; Claude exhaustion
@@ -576,7 +560,7 @@ the exact handoff record. Report success only after that final state verifies.
 
 An unchanged side has identical old/new IDs and is already satisfied, not an
 out-of-order publication. `-Resume` handles only
-the recorded transaction. After process loss, the persisted record and receipt
+the recorded transaction, and only under the release that recorded it. After process loss, the persisted record and receipt
 prove identity only: every resumable state requires a fresh current-run review
 of that exact pair under the retained preceding governance/runtime, including
 the both-new state. Ordinary candidate staging refuses an existing handoff.
@@ -585,9 +569,7 @@ is the exception: an unactivated first-origin transaction with both result refs
 present and no completed pointer can stage root-instruction-only corrections,
 then obtain fresh first-attachment review through Attach under the active release.
 No old receipt or PASS grants publication credit, and Resume remains immutable.
-Central activation during interruption does not silently substitute a new runtime;
-the verified retained release named by the handoff finishes that transaction.
-Missing required old release/state refuses. A process crash can leave unreachable
+A process crash can leave unreachable
 prepared objects or a partial paired ref update; neither is successful completion.
 Fresh recovery artifacts bind operation ID, receipt ID and review-unit digest;
 retain/report those artifacts as the actual recovery review evidence. The original
@@ -598,7 +580,7 @@ associated indexes/preparation refuse continuation; no reset or automatic repair
 The live coordinator and recovery ownership are specified in
 `central-publication-v1.md`; parsed records alone never provide that authority.
 
-## Public boundary and migration limits
+## Public boundary
 
 Public commit validation excludes private paths under the reviewed classification.
 Pre-push validates the completed-pair history, including each gate result against
@@ -617,18 +599,12 @@ This is path/authority enforcement, not a claim to detect arbitrary secret bytes
 Existing AR4-style private databases are adoptable without rewriting history or
 copying runtime customization automatically. Mapping, root instruction discovery,
 private classification and the first combined review precede dispatcher activation.
-Existing TRACKED runtime removal is a reviewed migration; LOCAL ignored data and
-recovery evidence are preserved until attachment completes; legacy gate
-leftovers are then retired on the per-worktree and shared schedule in
-`central-deployment-v1.md`. No application cleanup or live migration is
-authorized by this draft. Portable transfer carries private history and paired
+Portable transfer carries private history and paired
 receipts separately from software; remote selection and credentials remain explicit.
 
 New attached shape only: private-blob preparation and reviewed root instruction
 materialization replace the fixed-root indexed-values/public-mode-authority rules
-only for this shape. Routine
-central upgrades continue to accept config schema 1 with launcher ABI 2 without
-project edits; the preceding ABI 1 loader requires one explicit store-wide upgrade.
+only for this shape.
 
 The parsing foundation does not implement the approved launcher surface or live
 attachment. Receipt/handoff grammar is settled here; current-invocation

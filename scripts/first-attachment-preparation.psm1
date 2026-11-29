@@ -90,7 +90,6 @@ function Get-CrgCentralFirstAttachmentReviewInput {
   $source = $sources.candidate
   $preparations.candidate = & $commands['New-CrgProjectPreparationBytes'] -Kind candidate -RuntimeSha256 $runtime.Id -ConfigBytes $source.ConfigBytes -ValuesBytes $source.ValuesBytes -ModePresent $source.ModePresent -ModeBytes $source.ModeBytes -TemplateBytes $template
   $trees = & $commands['Read-CrgPairedTreeBytes'] -PublicTreeBytes $indexes.public.TreeBytes -PrivateTreeBytes $indexes.private.TreeBytes -PublicObjectFormat $ProjectContext.Domains.public.ObjectFormat -PrivateObjectFormat $ProjectContext.Domains.private.ObjectFormat -GoverningConfigBytes $sources.governing.ConfigBytes -CandidateConfigBytes $sources.candidate.ConfigBytes
-  # A first attachment has no prior project record, so any legacy grok-provider record is new.
   & $commands['Assert-CrgCandidateGrokRecord'] -CandidateConfigBytes $sources.candidate.ConfigBytes
   $blobs = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
   [long]$totalBytes = 0

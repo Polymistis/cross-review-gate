@@ -7,13 +7,7 @@ and consumer results must be recorded by the release operation; no example below
 supplies an approval or fabricated release identity.
 
 One activation updates every attached project's next invocation. Existing
-invocations retain the selected release through completion. Routine compatible
-upgrades retain launcher ABI 4 and project configuration schema 1, with no
-per-project release pin, copied runtime update or configuration rewrite.
-Existing ABI 3 stores require explicit store-wide launcher migration before
-activating ABI 4; fresh stores install ABI 4 directly. An ABI 2 store first uses
-an approved retained ABI 3 release for the preceding migration, and an ABI 1
-store an approved retained ABI 2 release before that.
+invocations retain the selected release through completion.
 
 ## Prerequisites and input approval
 
@@ -23,7 +17,6 @@ its `opus` alias selects Opus 5.5 only from Claude Code 2.1.280.
 Mandatory review and automatic positive-exhaustion fallback remain active; no
 manual reviewer-suppression flag is part of this procedure. Installing or
 attaching a project supplies no new provider or data-transmission authorization.
-An attachment using `reviewer-policy default` does not enable xAI.
 Code unit tests remain banned. Live testing, manual checks, ordinary program
 runs, and functional validation remain permitted and important alongside builds
 and review.
@@ -245,8 +238,8 @@ and these operator documents from the source commit's `docs/`:
 `paired-retention-v1.md`, `paired-review-input-v1.md`,
 `private-governance-v1.md`, `project-mode-doctrine-v1.md`,
 `project-preparation-v1.md`, `review-feedback-v1.md`,
-`reviewer-liveness-design.md`, `sandbox-execution-v1.md` and
-`v2.2-grok-reviewer-design.md`. The list is explicit because following links
+`reviewer-liveness-design.md` and `sandbox-execution-v1.md`. The list is
+explicit because following links
 cannot tell operator documents from development records: the contracts cite
 plans, registers and audits by path. Earlier release records under
 `deploy/` and the development records in `docs/` (plans, audits, investigations, the debt and scope
@@ -301,7 +294,7 @@ approval.
 
 Run these commands in the same session, after the publication or import block
 and before `Close-CrgPrivateWork`, so `$CrgBootstrap` names its verified
-private copy in a still-held directory. For a new store, install from the
+private copy in a still-held directory. Install from the
 successfully published/imported release:
 
 ```powershell
@@ -313,164 +306,14 @@ $CrgLauncher = Join-Path $CrgStore 'launcher.ps1'
 ```
 
 Existing differing launcher bytes are refused by `-InstallRuntimeLauncher`.
-Routine compatible upgrades only publish/import and activate; do not reinstall
-the stable launcher from every release. Retain the launcher-origin releases and all
-releases required by interrupted operations. Lock contention is not permission
-to delete a lock file, change hook routing or bypass review. A release whose
-canonical discovery section differs from the active one keeps accepting the
-previous section, so attached projects keep working; each project's Open reports
-`DiscoverySection` as `previous` until a reviewed Commit carries the current
-section in both root instruction files
-([central instructions](central-instructions-v1.md)).
-
-For an existing ABI 3 store, publish or import the approved ABI 4 release, then
-run the explicit migration before activation, in a maintenance window: no
-session in any logon starts a gate operation of this store; every operation
-already started has completed, every unknown outcome has been inspected with
-Status or Resume, and no gate host or command keeps custody of an unconfirmed
-descendant; only then is every gate host of the store, in every logon, ended,
-before `-UpgradeRuntimeLauncher` runs. Ending a host or command that still
-keeps such custody would release it, so while one cannot be brought to that
-state, defer the migration. No restore of store files runs during the window:
-the store lock serializes maintenance operations, not a restore. The ABI 4
-launcher refuses a release whose launcher declares another ABI than its
-manifest names; a bootstrap from before the declaration rule (before source
-commit `4025c2c`) could publish one, an ABI 4 launcher stamped ABI 3, and
-activate it. Before the window, with the ABI 3 launcher still installed,
-finish or resume to completion every pending operation bound to such a
-release, since the ABI 4 launcher cannot resume it, and activate a release
-that both launchers admit: a verified release of launcher ABI 3 or earlier
-whose launcher declares the ABI its manifest names, or declares none. An
-ABI 4 release is not such a replacement, because activation refuses it while
-the ABI 3 launcher is installed. A release that fails verification is run by
-neither launcher: restore its files or activate a verified release, and
-operations bound to it stay pending until its files are restored. The
-migration ends no process. Of that window it
-verifies only that no other process holds either launcher file, and only while
-it still has a launcher file to replace; otherwise it refuses:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File $CrgBootstrap -UpgradeRuntimeLauncher -RuntimeStore $CrgStore -ReleaseId $CrgReleaseId
-if ($LASTEXITCODE -ne 0) { throw 'Launcher ABI migration incomplete; preserve the recorded transition' }
-powershell -NoProfile -ExecutionPolicy Bypass -File $CrgBootstrap -ActivateRuntime -RuntimeStore $CrgStore -ReleaseId $CrgReleaseId
-if ($LASTEXITCODE -ne 0) { throw 'ABI 4 activation failed' }
-```
+Retain the launcher-origin release. Lock contention is not permission
+to delete a lock file, change hook routing or bypass review.
 
 After the last bootstrap command, release the private directories:
 
 ```powershell
 Close-CrgPrivateWork
 ```
-
-Migration preserves the predecessor release/hash in `launcher-install`, the
-bounded `launcher-upgrade-v4` transition and exact `launcher-prior-v4` provenance.
-An earlier ABI 2 store first completes the retained ABI 3 migration, which keeps
-its `launcher-upgrade-v3` and `launcher-prior-v3` records, and an ABI 1 store
-the ABI 2 migration before that, preserving `launcher-upgrade`.
-
-Every gate host and gate command holds `launcher.ps1` and `launcher-install`,
-sharing only reads, while it runs. Under the store lock and before its first
-write, the migration checks the first-line ABI declarations of the release's
-launcher and of the installed launcher against their manifest and provenance
-([launcher](central-launcher-v1.md)), that each provenance record it relies on
-is byte for byte the record the store's recorded transitions imply, that this
-account's gate
-startup entry has no conflict host installation would refuse, while it has
-replaced neither launcher file, that the ABI 4 launcher admits the release
-`active-release` names (verified payloads, a launcher ABI no later than its
-own, the launcher capabilities and a launcher declaration that agrees with
-its manifest), and, while it
-still has a launcher file to replace, that no process other than the migration
-holds either launcher file; a holder list that does not name the migration's
-own open of that file is refused as unconfirmed. When a check fails it writes
-nothing; a refusal of the release an intact `active-release` names gives that
-release and the steps above, while an `active-release` that cannot be decoded
-refuses with its own record error. A
-holder refusal names each holding process ID and its session; a process that
-holds a launcher file without read sharing, or with write or delete access,
-makes the migration's own open of that file fail with a sharing violation
-instead, and that refusal names no process. A process that opens a launcher file
-after these checks blocks the replacement of that file with a sharing violation
-unless it holds only read access and shares both reads and deletion; every gate
-host and command denies delete sharing and so blocks it. If
-`launcher-install`, replaced first, fails, the transition is recorded and the
-complete ABI 3 pair is unchanged: the ABI 3 launcher stays runnable, project
-commands work again once its host is started, and
-activation of an ABI 3 or earlier release stays permitted. If `launcher.ps1`
-then fails, `launcher-install` already holds the ABI 4 provenance beside the
-ABI 3 launcher: every launcher command and host refuses to start, and
-activation refuses, until the migration completes. A rerun of the same command
-resumes either state once no other process holds the launcher files, and
-refuses while one does. A run interrupted after it wrote `launcher-prior-v4`
-but before it recorded the transition leaves that record; the next run accepts
-it when it equals the verified installation record and refuses otherwise.
-After both files are replaced the migration starts this logon's ABI 4 host. A
-rerun after that replaces nothing: it reports the migration complete and,
-without the holder check, repairs only this account's startup entry and host.
-Installation and migration register the per-user Run entry, which names the
-store's `launcher.ps1`, only for the account that runs them; every account with
-that entry starts the ABI 4 host at its next logon.
-
-An interrupted migration resumes only
-through the same command and target release; differing occupants are not replaced.
-The newest recorded transition owns the installation, and activation and
-migration classify the installed pair against it alone
-([launcher](central-launcher-v1.md)), with one action for each class:
-
-- predecessor, the exact pair the transition replaces, whose provenance
-  `launcher-prior-v4` holds: activation proceeds for
-  releases the predecessor launcher admits, and rerunning the same migration
-  completes the transition.
-- successor, the pair the transition installs: activation proceeds, rerunning
-  the same migration reports it complete and repairs only host registration,
-  and a migration to the next ABI may follow.
-- partial, each launcher file absent or one of those two sides: activation and
-  every launcher command refuse; retry the same `-UpgradeRuntimeLauncher`
-  command, which completes the transition.
-- conflict, anything else: activation and every migration refuse; preserve
-  the store and restore its launcher files and records to one side of the
-  transition.
-
-Every class, the successor included, also requires the retained records of
-this and every earlier migration: `launcher-prior-v4` must equal the provenance
-the earlier records imply, and when that provenance is the ABI 3 transition,
-`launcher-prior-v3` must likewise equal the provenance implied for its
-predecessor. A missing or differing record makes the pair a conflict, and a
-malformed transition record refuses activation and migration.
-
-A new migration requires the successor pair when a transition is recorded, and
-a migration to an ABI below the newest transition's refuses before writing
-anything. Activation also requires `launcher-install` to be byte for byte the
-record the store's recorded transitions imply, checks actual installed-loader
-provenance, the installed launcher's ABI declaration and the selected release
-launcher's ABI declaration, and refuses an ABI mismatch or incomplete pair.
-
-The preceding ABI 3 bootstrap reads the `launcher-upgrade` and
-`launcher-upgrade-v3` records but neither `launcher-upgrade-v4`,
-`launcher-prior-v4`, ABI 4 manifests nor ABI 4 provenance. Its activation
-checks only that the installed pair is complete and agrees with its recorded
-origin; it neither classifies the pair against a transition nor checks its
-lineage, so it can activate an ABI 3 or earlier release on a complete ABI 3
-pair that the current bootstrap refuses, such as a restored pair outside the
-recorded transitions. Its `-InstallRuntimeLauncher`
-or ABI 3 `-UpgradeRuntimeLauncher` can start an ABI 3 host, which a resumed migration
-then refuses as a holder. Once `launcher-install` holds ABI 4 provenance it
-refuses all three. While a crash has left either launcher file absent it
-refuses activation. On a store migrated to ABI 3, its ABI 3
-`-UpgradeRuntimeLauncher` restores an absent `launcher-install` to the recorded
-ABI 3 provenance, which the resumed migration accepts. On a store installed
-directly at ABI 3, its `-InstallRuntimeLauncher` writes into an absent
-`launcher-install` the ABI 3 provenance of any release it is given whose
-launcher equals the installed one; unless that release is the one
-`launcher-prior-v4` names, the resumed migration and activation of the current
-bootstrap then refuse, so complete such a store with the current bootstrap
-only. Activation changes only `active-release`, which migration reads but
-never changes.
-Project configuration, hooks and private history do not change.
-The ABI 4 launcher retains earlier manifest support for recorded-runtime recovery
-and compatible rollback, so an active ABI 3 release that it admits keeps working
-until the ABI 4 release is activated; keep the original releases required by
-pending work.
 
 ## Prepare the first project attachment
 
@@ -490,31 +333,6 @@ existing public/private history, indexes, working edits and hooks. New private
 history defaults to the actual public common directory's `crg-governance.git`.
 An existing private database requires explicit adoption, never a reset or silent
 replacement. Do not set `core.hooksPath` or manually manufacture `crg-*` records.
-
-The central launcher supersedes the legacy per-project gate. Its leftovers keep
-directing sessions to retired commands beside the discovery section, so every
-attached project retires all of them. Nothing is retired before Attach
-completes, and ignored project data that is not gate payload stays. Linked
-worktrees share one common directory, so retirement follows ownership:
-
-- Tracked legacy gate files (`Get-CrgCurrentFileList` in `41557c1:bootstrap.ps1`,
-  and the historical per-project inventories beside it in `b8d2162:bootstrap.ps1`), the
-  `.gitattributes` rules that exist only for them, and the legacy gate sections
-  of the root instruction files leave through an ordinary reviewed Commit;
-  Attach migrates only private-owned paths and refuses staged changes to public
-  software paths.
-- A worktree's own leftovers go to recoverable deletion (the Recycle Bin on
-  Windows) once that worktree is attached: its untracked legacy gate files,
-  bootstrap custody copies (`*.crg-refresh-*`, `*.crg-old-*` and the other
-  custody suffixes) and the install records in its Git directory
-  (`crg-install-manifest`, `crg-install-version`, `crg-local-install`,
-  `crg-install-lock`).
-- Shared common-directory state goes to recoverable deletion only after every
-  worktree of the repository has retired its legacy gate files and no legacy
-  operation is pending: `crg-backups/`, `crg-dispatcher-lock`, older install or
-  receipt folders, the legacy gate rules in `info/exclude`, and the
-  `.crg-prior-*` hook copies Attach set aside. The central hooks and their
-  `.crg-sha256` attestations stay.
 
 Before Attach, prepare these ordinary project files with an editor or the normal
 agent editing workflow. Existing project content must be preserved and reviewed:
@@ -612,8 +430,7 @@ Private plan: PLAN.md
 Use the central launcher for Open, Stage, Commit and Resume with the explicit
 ```
 
-That form is accepted only with the current section text shown above; the older
-deployed sections remain accepted only with their history line.
+That form is accepted only with the current section text shown above.
 
 Prepare a real nonempty UTF-8 commit message at `.crg-project/message.txt` inside
 the project. The private directory keeps that work material out of public staging.
@@ -727,52 +544,22 @@ review-provider calls happen through that installation-managed execution path.
 No session exception, extra writable root, network grant or approval-policy edit
 is required. Project operations never acquire the central maintenance lock.
 
-The host starts during launcher installation/migration and at user logon through
+The host starts during launcher installation and at user logon through
 a verified per-user Windows Run entry. A conflicting entry is preserved and
 refused. Windows limits that startup command's length; installation reports an
 incomplete host installation if the selected store path exceeds the bound.
 Explorer also stops reading the Run key at an over-long value name, so the
-entry's name carries only a store-hash prefix. The full-hash entry an earlier
-installer wrote kept the host and every later Run entry from starting at
-logon. While that entry remains, installation reports an incomplete host
-installation and names it with its removal command: the registry offers no
-conditional delete, so the operator removes it and reruns the installation.
-A store whose current launcher came from a migration reruns
-`-UpgradeRuntimeLauncher` with the release ID recorded in that latest
-transition (`launcher-upgrade-v4` after migration to ABI 4); a store installed
-directly at its current ABI reruns `-InstallRuntimeLauncher` with the release
-ID recorded in `launcher-install`. Neither rerun changes a launcher file or
-checks for processes that hold one.
-Compatible activation changes the next worker's runtime without restarting
+entry's name carries only a store-hash prefix.
+Activation changes the next worker's runtime without restarting
 project sessions. All mutable operation state remains owned by the project.
 
 An unavailable host means installation is incomplete or the installed host has
-stopped. Repair the installation through the same explicit install/migration
+stopped. Repair the installation through the same explicit install
 operation. A rejected target means the caller lacks project access; the host
 does not expand the sandbox's project scope. An unknown client outcome requires
 Status/Resume inspection before repeating a mutation. A disconnected client does
 not cancel an in-flight review or publication. The complete admission and failure
 contract is [sandbox execution](sandbox-execution-v1.md).
-
-## Upgrade and rollback
-
-Publish/import the next approved compatible release, then run the same
-`-ActivateRuntime` command once. Unchanged project configuration and hooks require
-no individual upgrade. Rollback selects an explicitly approved retained compatible
-release through that same operation. Run it in a session where the publication
-or import block left `$CrgBootstrap` naming a verified private bootstrap copy
-whose directory is still held:
-
-```powershell
-$CrgRollbackReleaseId = Read-Host 'Approved retained compatible rollback release ID'
-powershell -NoProfile -ExecutionPolicy Bypass -File $CrgBootstrap -ActivateRuntime -RuntimeStore $CrgStore -ReleaseId $CrgRollbackReleaseId
-if ($LASTEXITCODE -ne 0) { throw 'Central rollback activation failed' }
-Close-CrgPrivateWork
-```
-
-Rollback changes the next invocation's runtime, not project commits, private
-history, configuration or already captured in-flight operations. A missing,
-malformed or conflicting selector is not permission to guess the newest directory.
 
 ## Transfer private work separately from software and the runtime
 
@@ -796,9 +583,9 @@ A bundle is not a full project backup or an attachment-restoration command.
 Separately preserve private working files and edits, both relevant indexes,
 public software refs including retained `refs/crg-results/*`, private association
 records, public Git-directory `crg-*` attachment/pointer/materialization/handoff
-metadata, private review/recovery state, and required retained runtime releases.
+metadata and private review/recovery state.
 Capture consistent filesystem state only while operations are stopped. A pending
-handoff must retain the original runtime and exact candidate state.
+handoff must retain the exact candidate state.
 
 Association/receipt records bind actual absolute worktree, Git, private-database
 and store paths. For an activated linked worktree the receipt checks match the
@@ -809,10 +596,8 @@ Commit, Resume and PushCheck require Git's back-link (`<git-dir>/gitdir`) to nam
 the current folder and refuse with the repair command until it does. Installed-host
 Status also validates the back-link and admitted namespace under the project
 operation lock. Attach and pending-attachment Stage, which run
-before activation, keep matching the recorded folder. Resume runs the release
-recorded in the pending handoff, so a publication left pending by a release
-before 2.6.8 still needs the recorded folder until it finishes. Restoring a main
-checkout, a whole project, a private database or a store to different paths
+before activation, keep matching the recorded folder. Restoring a main
+checkout, a whole project or a private database to different paths
 requires explicit reviewed association migration; editing path strings or
 deleting association records does
 not repair that binding. No automatic relocation or public/private synchronization

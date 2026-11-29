@@ -50,11 +50,7 @@ function Get-CrgPairedSessionPolicy {
   $legs = for ($i = 0; $i -lt $providers.Count; $i++) {
     [pscustomobject]@{ Leg = ($i + 1); PreferredProvider = $providers[$i]; RequiredPassCount = 1 }
   }
-  $readConfig = @(Get-Command Read-CrgProjectConfigBytes -Module private-governance -CommandType Function -ListImported)
-  if ($readConfig.Count -ne 1 -or $CapturedInput.PreparationSources.governing.ConfigBytes -isnot [byte[]]) { throw 'paired routing requires the captured governing configuration' }
-  $configuration = & $readConfig[0] -Bytes $CapturedInput.PreparationSources.governing.ConfigBytes
-  $maximumAttempts = if ([string]::Equals($configuration.ReviewerPolicy, 'grok-fallback', [StringComparison]::Ordinal)) { 3 } else { 2 }
-  return [pscustomobject]@{ Legs = @($legs); CodexEffort = 'high'; Grok = $configuration.Grok; MaximumAttempts = $maximumAttempts }
+  return [pscustomobject]@{ Legs = @($legs); CodexEffort = 'high'; MaximumAttempts = 2 }
 }
 
 function Get-CrgPairedSessionEnvironment {
@@ -252,11 +248,6 @@ function Invoke-CrgPairedReviewSessionCore {
       DescriptorSha256 = $snapshot.PreparedPairSha256; DisplayDiffSha256 = $descriptor.Fields['display-diff-sha256']
     }
     $policy = Get-CrgPairedSessionPolicy -CapturedInput $CapturedInput -AuthoringAgent $AuthoringAgent
-    if ($null -ne $policy.Grok) {
-      $relative = 'scripts/grok/auto-review.ps1'
-      if ($relative -cnotin @($Runtime.Payloads.Keys) -or $Runtime.Payloads[$relative].Bytes -isnot [byte[]] -or
-          -not [string]::Equals($Runtime.Payloads[$relative].Path, (Join-Path $Runtime.Root $relative.Replace('/', '\')), [StringComparison]::Ordinal)) { throw 'configured Grok route requires the exact retained adapter payload' }
-    }
     $environmentEntries = Get-CrgPairedSessionEnvironment
     $output = Open-CrgPairedSessionOutput -Runtime $Runtime -PrivateGitDir $unit.Fields['private-git-dir'] -OperationId $unit.Fields['operation-id']
     $engine = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -ceq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' })
@@ -280,7 +271,6 @@ function Invoke-CrgPairedReviewSessionCore {
           '-PreparedPublicTreeSha256', $snapshot.PublicTreeSha256, '-PreparedPrivateTreeSha256', $snapshot.PrivateTreeSha256,
           '-OutDir', $attempt.Path, '-PreparedOrigin', $Origin)
         if ($backend -ceq 'codex') { $arguments += @('-ReviewPasses', [string]$leg.RequiredPassCount, '-ReasoningEffort', $policy.CodexEffort) }
-        if ($backend -ceq 'grok') { $arguments += @('-ReviewPasses', [string]$leg.RequiredPassCount) }
         $allQuiescent = $false
         try {
           $process = & $commands['Start-CrgPairedReviewProcess'] -ApplicationName $engine -Arguments $arguments -WorkingDirectory $snapshot.Root -EnvironmentEntries $environmentEntries -TranscriptStream $transcript
@@ -337,8 +327,6 @@ function Invoke-CrgPairedReviewSessionCore {
           if ($verdicts.Count -ne 1 -or $exhaustions.Count -ne 0) { throw 'paired success requires one current verdict and no exhaustion sidecar' }
           $successful = & $commands['Read-CrgSuccessfulPairArtifactBytes'] -Bytes $verdictBytes @pins -ExpectedBackend $backend -ScheduledPassCount $leg.RequiredPassCount
           if ([string]::Equals($backend, 'codex', [StringComparison]::Ordinal) -and -not [string]::Equals($successful.Effort, $policy.CodexEffort, [StringComparison]::Ordinal)) { throw 'paired successful effort differs from the scheduled effort' }
-          if ([string]::Equals($backend, 'grok', [StringComparison]::Ordinal) -and -not [string]::Equals($successful.Effort, $policy.Grok.Effort, [StringComparison]::Ordinal)) { throw 'paired Grok request effort differs from the governing profile' }
-          if ([string]::Equals($backend, 'grok', [StringComparison]::Ordinal) -and -not [string]::Equals($successful.RequestedModel, $policy.Grok.Model, [StringComparison]::Ordinal)) { throw 'paired Grok requested model differs from the governing profile' }
           # The notice printed once every leg has passed needs only the
           # finding lines, so the decoded verdict is not kept for it. Taking
           # them is display work: a failure is reported with that notice and
@@ -347,7 +335,7 @@ function Invoke-CrgPairedReviewSessionCore {
           try { $findingLines = @(& $commands['Get-CrgPairNonBlockingFindingLines'] -VerdictText $successful.VerdictText) } catch { $findingError = $_.Exception.Message }
           $passedVerdicts.Add([pscustomobject]@{ Provider = $backend; Directory = $attempt.Path; Leaf = $verdicts[0]; FindingLines = $findingLines; FindingError = $findingError })
         } else {
-          if ($attemptNumber -ge $policy.MaximumAttempts -or $backend -ceq 'grok' -or $exhaustions.Count -ne 1) { throw 'paired exhausted attempt cannot satisfy this review leg' }
+          if ($attemptNumber -ge $policy.MaximumAttempts -or $exhaustions.Count -ne 1) { throw 'paired exhausted attempt cannot satisfy this review leg' }
           if ($backend -ceq 'codex' -and $verdicts.Count -ne 1) { throw 'paired Codex exhaustion is missing the producer-required forensic verdict' }
           if ($verdicts.Count -eq 1) {
             if (($verdicts[0] -replace '\.md$', '') -cne ($exhaustions[0] -replace '\.exhaustion\.json$', '')) { throw 'paired exhaustion and verdict stems differ' }
@@ -365,7 +353,7 @@ function Invoke-CrgPairedReviewSessionCore {
           TranscriptBytes = $transcriptBytes; VerdictBytes = $verdictBytes; ExhaustionBytes = $exhaustionBytes
         })
         if ($observation.ExitCode -eq 0) { break }
-        $backend = if ($attemptNumber -eq 2) { 'grok' } elseif ($backend -ceq 'claude') { 'codex' } else { 'claude' }
+        $backend = if ($backend -ceq 'claude') { 'codex' } else { 'claude' }
       }
     }
     Write-Host '[paired-review] captured-pair review PASS - covers this source diff only, not target execution or deployment readiness; publication guards remain required.'

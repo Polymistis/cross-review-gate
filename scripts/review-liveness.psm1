@@ -1,5 +1,5 @@
 # Reviewer liveness shared by every review host: the Codex and Claude
-# wrappers and the Grok adapter (docs/reviewer-liveness-design.md). One copy
+# wrappers (docs/reviewer-liveness-design.md). One copy
 # keeps the providers on the same stall rule; a per-provider copy drifted
 # before. The review wait itself stays unbounded: this module makes a quiet
 # reviewer VISIBLE and never times out, kills or retries one.
@@ -29,8 +29,7 @@
 function Get-AdversarialReviewHeartbeat {
   # docs/reviewer-liveness-design.md: the beat samples EVIDENCE FILES
   # -- artifacts that grow only while the reviewer under it actually works
-  # (codex per-pass events NDJSON; the claude stream file; the grok CLI
-  # Messages stream) -- PER FILE,
+  # (codex per-pass events NDJSON; the claude stream file) -- PER FILE,
   # never aggregate: codex passes run concurrently, and an aggregate delta
   # stays nonzero while any one pass works, hiding a stalled sibling. Each
   # watched file carries its own growth state; a quiet ACTIVE file past the

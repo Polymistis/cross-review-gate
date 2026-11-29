@@ -1,37 +1,27 @@
 # cross-review-gate
 
-**Version 2.12.7** (Windows / PowerShell) — the authoritative value is the
+**Version 2.14.1** (Windows / PowerShell) — the authoritative value is the
 `VERSION` file at the package root; this line restates it for readers.
 
 Version 2.7 supplies a read-only central launcher and an installation-managed
 local gate host. Project operations use independent project locks and retain
 review and recovery state in the project. Normal sandboxed sessions need no
-permission exception or writable access to the central installation. Existing
-ABI 2 stores use explicit launcher migration; compatible runtime activation
-remains central. See [sandbox execution](docs/sandbox-execution-v1.md).
+permission exception or writable access to the central installation. See
+[sandbox execution](docs/sandbox-execution-v1.md).
 
-Version 2.4 moves the Grok model choice into the central runtime: a project
-enables Grok fallback and names at most a profile (`recommended`, `strong` or
-`fast`), and one central release plus activation changes what every profile
-runs, with no per-project edits. Once any project's retained history holds a
-Grok review run under 2.4 or a 2.4 configuration shape, rollback below 2.4 is
-unsupported (see `docs/private-governance-v1.md`). A reviewed `grok-fallback`
-enablement is itself the authorization for Grok to receive review material.
 Version 2.4.1 fixes pushes from attached projects under Git for Windows.
 Version 2.4.2 states the code unit-test ban to reviewers in the operator's
 global wording. Version 2.4.3 fixes Stage, Open and Commit refusals when the
-gate starts from a project subfolder. Version 2.4.4 runs Grok reviews like
-Codex and Claude reviews: no turn cap or one-hour deadline, and the same
-warn-only stall heartbeat, now one shared `scripts/review-liveness.psm1`
-module that trusted review copies carry beside the wrappers. Portable archives
+gate starts from a project subfolder. Version 2.4.4 moves the warn-only stall
+heartbeat into one shared `scripts/review-liveness.psm1` module that trusted
+review copies carry beside the wrappers. Portable archives
 now ship an explicit operator document list.
 
 Version 2.5 keeps the code unit-test ban as the default and lets a centrally
 attached project loosen it through reviewed `unit-tests` records in
 `.crg-project/project.conf`: while the project is in prototype mode, or under
 named folders. Reviews apply the scope the preceding approved configuration
-selects. Once any project's retained history holds such a record, rollback
-below 2.5 is unsupported (see `docs/private-governance-v1.md`).
+selects.
 
 Version 2.6 keeps review findings. These features belonged to the ordinary
 (not paired) Codex and Claude reviews, which 2.12.0 removed: a passing
@@ -121,10 +111,7 @@ and TASKS.md index guard released after it; `Read-CrgGitBytes` still
 decides a failed read from the root's exit alone. The bootstrap changed
 again; take its hash from the release record.
 Version 2.6.7 shortens the central discovery section in each attached
-project's `AGENTS.md` and `CLAUDE.md`. That section must match the active
-launcher's exactly, so after activation every attached project needs one
-reviewed Commit that rewrites it in both files; until then the project's Open
-and Commit refuse, and a rewritten project refuses the same way under 2.6.6.
+project's `AGENTS.md` and `CLAUDE.md`.
 The bootstrap did not change.
 Version 2.6.8 lets an attached linked worktree move. Receipts identify a
 linked worktree by the Git directory, which a move leaves in place, instead of
@@ -133,8 +120,7 @@ Git's back-link to name the current folder; after `git worktree move`, or a
 manual move followed by `git worktree repair`, the worktree keeps working, and
 an unrepaired move is refused with the repair command. Main checkouts,
 `--separate-git-dir` repositories, absorbed submodules and the pre-activation
-Attach paths still match the recorded folder, and a publication pending under
-2.6.7 resumes with that release and needs the recorded folder. Operation-lock
+Attach paths still match the recorded folder. Operation-lock
 refusals now report only what the Win32 error establishes. The bootstrap did
 not change.
 Version 2.6.9 documented approval-based launches from sandboxed agent sessions.
@@ -142,27 +128,16 @@ The discovery section gave the launcher command form, stated what
 launcher commands write and which review providers receive the staged changes,
 and tells a sandboxed agent to request approval to run each launcher command
 outside the sandbox; packaged `docs/central-deployment-v1.md` (Agent sessions
-and sandboxes) describes the limits. A release now accepts its own discovery
-section and its predecessor's, so after activation every attached project keeps
-working with the section it carries: Open reports `DiscoverySection` as
-`previous` until a reviewed Commit carries the new section, edited into both
-root instruction files and staged with that Commit. A project that adopted the
-new section is refused under 2.6.8. The operation-lock access-denied refusal
+and sandboxes) describes the limits. The operation-lock access-denied refusal
 names the sandbox remedy. The bootstrap did not change.
 
-Version 2.3 made `grok-4.7` the Grok provider record for new and updated
-project configuration (in 2.3, unmigrated `grok-4.6` records kept running
-`grok-4.6`; from 2.4 they run the central `recommended` profile on their own
-transport), and the review-log age-prune of that release, which 2.8.0
-removed, never deleted files without an operator-configured safe-delete
-tool.
+The review-log age-prune of version 2.3, which 2.8.0 removed, never deleted
+files without an operator-configured safe-delete tool.
 
 Version 2.2 adds a shared machine-local runtime with project configuration and
-separate private governance history. One central activation upgrades all attached
-projects. Software and local LLM work remain subject to mandatory combined review;
-private instructions, plans and review records stay outside public software history.
-The Grok fallback reviewer supports API keys or an existing Grok Build CLI login
-and is enabled by reviewed project configuration. Central deployment is
+separate private governance history. Software and local LLM work remain
+subject to mandatory combined review; private instructions, plans and review
+records stay outside public software history. Central deployment is
 documented in [INSTALL.md](INSTALL.md) and
 [central deployment](docs/central-deployment-v1.md).
 
@@ -189,10 +164,9 @@ task list once the change has landed, since task lists hold unfinished
 work only (`docs/review-feedback-v1.md`).
 
 This package contains the central launcher and its release-local
-modules, the Codex and Claude backend wrappers, the optional central
-Grok fallback reviewer adapter, the shared review prompt template, an
-author-side mechanical pre-pass linter that the launcher runs before
-review, an audit protocol for the review surface itself, and a bootstrap
+modules, the Codex and Claude backend wrappers, the shared review
+prompt template, an author-side mechanical pre-pass linter that the
+launcher runs before review, an audit protocol for the review surface itself, and a bootstrap
 script that publishes releases into a central runtime store, installs
 the store's launcher and activates a release.
 
@@ -211,10 +185,7 @@ can be slotted in as a backend.
 - **Backends**: `codex` (Codex CLI / the model set in
   `~/.codex/config.toml`, e.g. GPT-6 Sol) and `claude`
   (Claude Code CLI / the `opus` alias). Either can act as IMPLEMENTER
-  (the committer) or REVIEWER (the gate). Attached central projects may
-  also enable the optional `grok` fallback REVIEWER (the model and effort
-  of the central profile the project names, `recommended` by default),
-  which reviews only after two positively identified exhaustions.
+  (the committer) or REVIEWER (the gate).
 - **`-AuthoringAgent` names the IMPLEMENTER** (not the reviewer). The
   launcher's `-Commit` and `-Attach` take `-AuthoringAgent codex|claude`,
   and the runtime policy selects the opposite provider as reviewer:
@@ -228,8 +199,7 @@ can be slotted in as a backend.
   CLI-owned limit signature and wrote a durable `.exhaustion.json`
   sidecar; anything ambiguous stays exit 3, fail-closed, never
   fallback-eligible). The review leg's next attempt then runs on the
-  other provider, and, in a project whose reviewed configuration enables
-  Grok fallback, a second exhaustion moves the leg to Grok.
+  other provider.
   Cross-review is preferred; a fallback landing on the author's own
   provider is an internally recorded self-review accepted over a stalled
   gate. Routing is automatic and per operation. Provider identity and
@@ -315,8 +285,7 @@ summarises the steps and [central deployment](docs/central-deployment-v1.md)
 is the procedure: an operator publishes or imports an approved release into a
 machine-local runtime store with `bootstrap.ps1`, installs the store's stable
 launcher once, activates the release, and attaches each project with the
-launcher's `-Attach`. Later compatible upgrades activate a new release
-centrally, with no per-project step.
+launcher's `-Attach`.
 
 ## What a project prepares before Attach
 
@@ -359,8 +328,6 @@ cross-review-gate/
 │   │   └── review-prompt-template.md  (shared prompt with rendered project values)
 │   ├── claude/
 │   │   └── auto-review.ps1            (Claude backend review wrapper)
-│   ├── grok/
-│   │   └── auto-review.ps1            (optional Grok fallback reviewer adapter)
 │   └── shared/
 │       └── author-lint.ps1            (author-side mechanical pre-pass linter)
 ├── docs/

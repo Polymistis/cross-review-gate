@@ -12,8 +12,7 @@ this guide summarises it and adds the reviewer configuration a machine needs.
   `--attr-source=<tree>` option, with `check-attr` and with
   `hash-object --path --stdin`, and refuses when either probe fails.
 - The reviewer CLIs the attached projects use: Codex CLI, Claude Code 2.1.248
-  or later, or both (configuration below). Grok fallback is enabled per project
-  through reviewed project configuration.
+  or later, or both (configuration below).
 - An absolute machine-local runtime store outside source repositories, project
   Git metadata and extracted release input, whose parent folder exists.
 
@@ -32,11 +31,8 @@ procedure.
    `releases/<release-id>` in the store and reports the release ID; it does not
    activate the release or change any project.
 3. **Install the stable launcher once, then activate** ("Install the stable
-   launcher once, then activate"): `-InstallRuntimeLauncher` for a new store,
-   or `-UpgradeRuntimeLauncher` for the explicit migration of an existing
-   store, then `-ActivateRuntime`. An ABI 3 store migrates once to ABI 4, in
-   the maintenance window that section describes; an ABI 2 store migrates to
-   ABI 3 with an approved ABI 3 release, then to ABI 4.
+   launcher once, then activate"): `-InstallRuntimeLauncher`, then
+   `-ActivateRuntime`.
 4. **Attach each project** ("Prepare the first project attachment"): prepare
    `.crg-project/project.conf`, `CROSS-REVIEW-VALUES.md`, the discovery section
    in `AGENTS.md` and `CLAUDE.md`, the private plan that section names, and
@@ -45,9 +41,7 @@ procedure.
 5. **Work through the launcher** ("Ordinary work and interrupted publication"):
    `-Open`, `-Stage`, `-Commit` and `-Resume`. Native `git commit` is refused.
 
-Later compatible upgrades and rollback publish or import a release and run the
-same `-ActivateRuntime` command once ("Upgrade and rollback"); attached
-projects need no per-project step. Sandboxed agent sessions need no permission
+Sandboxed agent sessions need no permission
 exception ("Agent sessions and sandboxes").
 
 Record the completion evidence that the "Completion evidence" section lists.

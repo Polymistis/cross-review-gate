@@ -637,6 +637,10 @@ function Get-CrgRetentionPayload {
   $fields = $receipt.Fields; $runtime = $ProjectContext.Runtime
   $templateName = 'scripts/codex/review-prompt-template.md'
   if (-not [string]::Equals($runtime.Id, $fields['runtime-manifest-sha256'], [StringComparison]::Ordinal) -or $runtime.Payloads[$templateName].Bytes -isnot [byte[]]) { throw 'retention requires the exact recorded retained runtime and template' }
+  # The receipt reader also accepts the Grok third attempt of earlier runtimes
+  # for push guards. Retention runs only under the recording runtime, which
+  # schedules Codex and Claude alone and at most two attempts per leg.
+  if (@($receipt.ReviewAttempts | Where-Object { [string]::Equals($_.ActualProvider, 'grok', [StringComparison]::Ordinal) -or $_.Attempt -gt 2 }).Count -gt 0) { throw 'retained pair names a Grok or third attempt, which the recording runtime cannot schedule' }
   $expected = @{ 'public-git-dir' = $ProjectContext.Domains.public.GitDir
     'public-common-dir' = $ProjectContext.Domains.public.CommonDir; 'private-git-dir' = $ProjectContext.Domains.private.GitDir
     'public-ref' = $ProjectContext.Domains.public.Ref; 'private-ref' = $ProjectContext.Domains.private.Ref; 'project-id' = $ProjectContext.Status.ProjectId }
@@ -730,8 +734,6 @@ function Get-CrgRetentionPayload {
   $readBundle = Get-CrgRetentionCommand -Module paired-review-input -Name $originCommands.Bundle
   $descriptorSha = Get-CrgRetentionDigest -Bytes $DescriptorBytes
   $metadata = & $readBundle -DescriptorBytes $DescriptorBytes -ExpectedDescriptorSha256 $descriptorSha -Buffers $Buffers -GoverningConfigBytes $sources.governing.ConfigBytes -CandidateConfigBytes $sources.candidate.ConfigBytes -PublicTreeBytes $TreeBytes.public -PrivateTreeBytes $TreeBytes.private -RuntimeTemplateBytes $runtime.Payloads[$templateName].Bytes -ContextBlobBuffers $contextBlobs
-  if (@($receipt.ReviewAttempts | Where-Object { $_.ActualProvider -ceq 'grok' }).Count -gt 0 -and
-      -not [string]::Equals($metadata.Descriptor.GoverningConfig.ReviewerPolicy, 'grok-fallback', [StringComparison]::Ordinal)) { throw 'retained Grok review was not enabled by the governing private configuration' }
   if ($metadata.ReviewUnit.ReviewUnitSha256 -cne $fields['review-unit-sha256'] -or
       -not [string]::Equals($metadata.Descriptor.Fields['public-object-format'], $formats.PublicObjectFormat, [StringComparison]::Ordinal) -or
       -not [string]::Equals($metadata.Descriptor.Fields['private-object-format'], $formats.PrivateObjectFormat, [StringComparison]::Ordinal)) { throw 'retention bundle differs from the receipt unit or domain formats' }
@@ -751,15 +753,7 @@ function Get-CrgRetentionPayload {
     }
     if ($record.ObservedExit -eq 0) {
       $readArtifact = Get-CrgRetentionCommand -Module paired-governance -Name $originCommands.SuccessfulArtifact
-      $successful = & $readArtifact -Bytes $attempt.VerdictBytes @pins -ExpectedBackend $record.ActualProvider -ScheduledPassCount $record.ScheduledPassCount
-      # Retention runs only under the recorded runtime (checked above), whose
-      # table the live session already bound exactly. The allowed set applied
-      # here is the one push guards later apply to this pair under newer
-      # releases, so evidence retained now stays revalidatable then.
-      if ($record.ActualProvider -ceq 'grok') {
-        $allowed = @(& (Get-CrgRetentionCommand -Module private-governance -Name Get-CrgGrokAllowedIdentities) -Config $metadata.Descriptor.GoverningConfig)
-        if (-not [System.Linq.Enumerable]::Contains([string[]]@($allowed), [string]($successful.RequestedModel + '|' + $successful.Effort), [StringComparer]::Ordinal)) { throw 'retained Grok model and effort differ from every identity the governing selection could have run' }
-      }
+      $null = & $readArtifact -Bytes $attempt.VerdictBytes @pins -ExpectedBackend $record.ActualProvider -ScheduledPassCount $record.ScheduledPassCount
     } else {
       if ($record.ActualProvider -ceq 'codex' -and $null -eq $attempt.VerdictBytes) { throw 'retained Codex exhaustion requires its forensic verdict' }
       if ($null -ne $attempt.VerdictBytes) {

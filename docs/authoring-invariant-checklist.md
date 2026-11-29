@@ -175,6 +175,23 @@ session memory recurs in the next session.
     and searches for `using module` targets, which the in-process central
     review must not do.
 
+12. **One folder, several names (Windows).** Letter case, 8.3 short names
+    and reparse points give one folder more than one spelling. Git matches
+    a literal pathspec by spelling, while the filesystem resolves every
+    spelling. Whether two paths name the same folder, or one lies inside
+    the other, is decided by the identity of handles held on both
+    (`IdentityOf`, `SameIdentity`), never by comparing path text. A name
+    comparison is exact only between strings that one producer spelled.
+
+13. **An observation binds only what was held when it was made.** A
+    listing or probe taken before its subject was held says nothing about
+    the subject afterwards: hold first and then observe, or observe again
+    under the hold and require the same answer. Hold in dependency order:
+    whatever a later lookup could be confused with is held before that
+    lookup runs. What cannot be held, such as an absent path component, is
+    checked again at each point where the earlier answer is used, and any
+    state the decision did not cover refuses.
+
 ## Operational rules (bind the rounds, not the code)
 
 - **Resource checkpoint**: follow `docs/resource-efficiency.md` before repeating

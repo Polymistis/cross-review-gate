@@ -37,8 +37,7 @@ the guard module does not duplicate that run.
 
 Effective Git operations retain the existing raw-environment/namespace checks
 and actual child lifetime owner. Runtime and reviewer code come from the retained
-central release rather than project-local TRACKED/LOCAL execution copies.
-Migration of those old copies remains a separate reviewed operation. Neither
+central release rather than project-local TRACKED/LOCAL execution copies. Neither
 project mode nor private configuration grants work permission or review bypass.
 
 Stage acquires the same ordinary guard and validates both domains before staging
@@ -173,7 +172,7 @@ folder for a linked worktree bound through Git's back-link, so links from before
 a move stay valid), public result
 retention, and predecessor linkage. Historical preparation is validated by
 recorded byte identity;
-older runtimes are not executed and historical PASS never authorizes a new commit.
+historical PASS never authorizes a new commit.
 The newest receipt's private result and tree must equal the current private
 branch, and each private parent must be its predecessor's private result: only
 the gate writes the private database. A public parent need not be a gate result
@@ -231,8 +230,8 @@ written into the public object database by capture or push validation. Both actu
 object namespaces remain distinct and alternate-free. These are path/authority
 checks, not content-secret detection or a claim to remove previously public data.
 
-Provider/model authorization, review routing, merge panels, package activation,
-consumer migration and arbitrary private synchronization remain outside this
+Provider/model authorization, review routing, merge panels, package activation
+and arbitrary private synchronization remain outside this
 module. Verification uses source inspection, static parsing, builds, normal
 authorized operation, and functional validation. Code unit tests or renamed
 code unit tests are not authorized; live testing, manual checks, ordinary

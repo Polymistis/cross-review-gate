@@ -539,16 +539,39 @@ function Read-CrgOperationGitInventory {
   param([object]$State, [object]$Result, [string]$Kind)
   if ($Result.ExitCode -ne 0 -or ($Result.Bytes.Length -gt 0 -and $Result.Bytes[$Result.Bytes.Length - 1] -ne 0)) { throw 'staging inventory failed or lacks its final NUL' }
   $text = [Text.UTF8Encoding]::new($false, $true).GetString($Result.Bytes)
-  $entries = [Collections.Generic.List[object]]::new()
+  $entries = [Collections.Generic.List[object]]::new(); $leaves = [Collections.Generic.List[string]]::new()
   $records = if ($text.Length -eq 0) { @() } else { @($text.Substring(0, $text.Length - 1).Split([char]0)) }
+  if ($records.Count -gt 100000) { throw 'staging inventory exceeds the bounded literal path count' }
   $width = if ([string]::Equals($State.ProjectContext.Domains[$State.Domain].ObjectFormat, 'sha1', [StringComparison]::Ordinal)) { 40 } else { 64 }
   foreach ($record in $records) {
     if ([string]::Equals($Kind, 'Tracked', [StringComparison]::Ordinal)) {
       if ($record -cnotmatch ('\A(100644|100755|120000|160000) ([0-9a-f]{' + $width + '}) 0\t(.+)\z')) { throw 'staging refuses unmerged or malformed index entries' }
       $entries.Add([pscustomobject]@{ Path = [string]$Matches[3]; Mode = [string]$Matches[1]; Oid = [string]$Matches[2]; SkipWorktree = $false; AssumeUnchanged = $false })
-    } else { $entries.Add([pscustomobject]@{ Path = $record }) }
+      $leaves.Add([string]$Matches[3])
+    } elseif ($record.EndsWith('/', [StringComparison]::Ordinal)) {
+      # Without --directory, ls-files --others returns a folder as one
+      # slash-terminated record, in place of its files, when Git recognises
+      # the folder as a separate checkout through its own .git entry: a nested
+      # repository or a linked work folder. The name is never staged, so the
+      # leaf rules do not apply; applying them let a folder name stop every
+      # Stage of a project (found 2026-11-28). The record must still be
+      # canonical, and the rule is the set Windows itself reserves in a name:
+      # < > : " | ? * \ and the characters below U+0020. Any other name can be
+      # a real folder and must not stop Stage; U+007F is one (a stricter
+      # pattern was withdrawn in review, 2026-11-29). The transcript merges Git's
+      # diagnostics, each of which carries a colon and a line feed, so none
+      # can pass as a folder record. What a folder record means for private
+      # paths is decided by Read-CrgPairedOperationUntrackedListings in
+      # paired-operation.psm1.
+      $folder = $record.Substring(0, $record.Length - 1)
+      if ($folder -cnotmatch '\A[^<>:"|?*\\\x00-\x1f]+\z') { throw 'staging inventory holds a malformed folder record' }
+      foreach ($part in $folder.Split([char]'/')) {
+        if ($part.Length -eq 0 -or [string]::Equals($part, '.', [StringComparison]::Ordinal) -or [string]::Equals($part, '..', [StringComparison]::Ordinal)) { throw 'staging inventory holds a malformed folder record' }
+      }
+      $entries.Add([pscustomobject]@{ Path = $folder; FolderRecord = $true })
+    } else { $entries.Add([pscustomobject]@{ Path = $record; FolderRecord = $false }); $leaves.Add($record) }
   }
-  Assert-CrgOperationGitLiteralPaths -Runtime $State.ProjectContext.Runtime -Paths @($entries | ForEach-Object { $_.Path })
+  Assert-CrgOperationGitLiteralPaths -Runtime $State.ProjectContext.Runtime -Paths $leaves.ToArray()
   return ,$entries.ToArray()
 }
 
@@ -579,9 +602,9 @@ function Get-CrgPairedGitStageInventory {
           }
         }
       }
-      if ($flagged.Count -ne $entries.Count) { throw 'tracked index inventory changed before visibility acquisition' }
+      if ($flagged.Count -ne $entries.get_Count()) { throw 'tracked index inventory changed before visibility acquisition' }
     }
-    return [pscustomobject]@{ Domain = $Domain; Kind = $Kind; Value = @($entries.Values | ForEach-Object { $_ }); Checks = $state.Observations.ToArray(); ReadyForPublication = $false }
+    return [pscustomobject]@{ Domain = $Domain; Kind = $Kind; Value = @($entries.get_Values() | ForEach-Object { $_ }); Checks = $state.Observations.ToArray(); ReadyForPublication = $false }
   } catch { $_.Exception.Data['CrgPairedGitObservations'] = $state.Observations.ToArray(); throw }
   finally { Close-CrgOperationGitState -State $state }
 }
@@ -653,6 +676,10 @@ function Set-CrgPairedGitPrivateIndex {
 # rather than returned: PowerShell unrolls a returned array one level, which
 # would turn one empty batch into zero children and a single batch into one
 # child per path.
+# The result is keyed by path. PowerShell resolves a member name on a
+# dictionary to a key of that name before the property, so a path named
+# Values, Keys or Count shadows the property: read those through get_Values(),
+# get_Keys() and get_Count().
 function Read-CrgOperationGitLiteralInventory {
   param([object]$State, [ValidatePattern('\A(?:Tracked|Untracked|Ignored)\z', Options = 'None')][string]$Kind, [AllowEmptyCollection()][string[]]$Paths)
   $arguments = @('--literal-pathspecs', 'ls-files', '-z')
@@ -672,6 +699,9 @@ function Read-CrgOperationGitLiteralInventory {
     if ($totalBytes -gt 16777216) { throw 'combined staging inventory exceeds the acquisition bound' }
     foreach ($entry in (Read-CrgOperationGitInventory -State $State -Result $result -Kind $Kind)) {
       if (-not $entries.ContainsKey($entry.Path)) { $entries.Add($entry.Path, $entry) }
+      # First-wins dedup must not drop a folder record behind a file record of
+      # the same name, or the reverse: no listing of one folder returns both.
+      elseif (-not [string]::Equals($Kind, 'Tracked', [StringComparison]::Ordinal) -and $entries[$entry.Path].FolderRecord -ne $entry.FolderRecord) { throw 'staging inventory lists one name as both a file and a folder record' }
     }
   }
   return $entries
@@ -733,7 +763,7 @@ function Add-CrgPairedGitPublicPaths {
       if (-not $positives.ContainsKey($path)) { throw "public staging left positive path '$path' out of the public index" }
     }
     $privateAfter = Read-CrgOperationGitStagedLiteralMap -State $state -Paths $PrivateExclusions
-    foreach ($entry in $privateAfter.Values) {
+    foreach ($entry in $privateAfter.get_Values()) {
       if (-not $privateBefore.ContainsKey($entry.Path)) { throw "public staging added private path '$($entry.Path)' to the public index" }
       $before = $privateBefore[$entry.Path]
       if ($before.Mode -cne $entry.Mode -or $before.Oid -cne $entry.Oid) { throw "public staging rewrote private path '$($entry.Path)' in the public index" }

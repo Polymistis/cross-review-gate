@@ -665,13 +665,12 @@ function New-CrgPairArtifactCore {
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat,
     [Parameter(Mandatory = $true)][string]$DescriptorSha256,
     [Parameter(Mandatory = $true)][string]$DisplayDiffSha256,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|grok)\z', Options = 'None')][string]$Backend,
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude)\z', Options = 'None')][string]$Backend,
     [Parameter(Mandatory = $true)][string]$Effort,
     [Parameter(Mandatory = $true)][string]$DurationSecs,
     [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyString()][string]$VerdictText,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:paired-v1|first-attachment-v1)\z', Options = 'None')][string]$Origin,
-    [string]$RequestedModel = '-')
-  $header = Get-CrgPairArtifactHeader -ReviewUnitBytes $ReviewUnitBytes -PublicObjectFormat $PublicObjectFormat -PrivateObjectFormat $PrivateObjectFormat -DescriptorSha256 $DescriptorSha256 -DisplayDiffSha256 $DisplayDiffSha256 -Backend $Backend -Effort $Effort -DurationSecs $DurationSecs -Origin $Origin -RequestedModel $RequestedModel
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:paired-v1|first-attachment-v1)\z', Options = 'None')][string]$Origin)
+  $header = Get-CrgPairArtifactHeader -ReviewUnitBytes $ReviewUnitBytes -PublicObjectFormat $PublicObjectFormat -PrivateObjectFormat $PrivateObjectFormat -DescriptorSha256 $DescriptorSha256 -DisplayDiffSha256 $DisplayDiffSha256 -Backend $Backend -Effort $Effort -DurationSecs $DurationSecs -Origin $Origin
   $utf8 = New-Object Text.UTF8Encoding($false, $true)
   $bytes = $utf8.GetBytes(($header -join "`n") + "`n`n" + $VerdictText)
   $null = Read-CrgPairArtifactCore -Bytes $bytes -ReviewUnitBytes $ReviewUnitBytes -PublicObjectFormat $PublicObjectFormat -PrivateObjectFormat $PrivateObjectFormat -DescriptorSha256 $DescriptorSha256 -DisplayDiffSha256 $DisplayDiffSha256 -ExpectedBackend $Backend -Origin $Origin
@@ -712,11 +711,10 @@ function New-CrgPairArtifactBytes {
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat,
     [Parameter(Mandatory = $true)][string]$DescriptorSha256,
     [Parameter(Mandatory = $true)][string]$DisplayDiffSha256,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|grok)\z', Options = 'None')][string]$Backend,
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude)\z', Options = 'None')][string]$Backend,
     [Parameter(Mandatory = $true)][string]$Effort,
     [Parameter(Mandatory = $true)][string]$DurationSecs,
-    [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyString()][string]$VerdictText,
-    [string]$RequestedModel = '-')
+    [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyString()][string]$VerdictText)
   return ,(New-CrgPairArtifactCore @PSBoundParameters -Origin 'paired-v1')
 }
 
@@ -727,11 +725,10 @@ function New-CrgFirstAttachmentArtifactBytes {
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat,
     [Parameter(Mandatory = $true)][string]$DescriptorSha256,
     [Parameter(Mandatory = $true)][string]$DisplayDiffSha256,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|grok)\z', Options = 'None')][string]$Backend,
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude)\z', Options = 'None')][string]$Backend,
     [Parameter(Mandatory = $true)][string]$Effort,
     [Parameter(Mandatory = $true)][string]$DurationSecs,
-    [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyString()][string]$VerdictText,
-    [string]$RequestedModel = '-')
+    [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyString()][string]$VerdictText)
   return ,(New-CrgPairArtifactCore @PSBoundParameters -Origin 'first-attachment-v1')
 }
 

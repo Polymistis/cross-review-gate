@@ -231,10 +231,9 @@ function Read-CrgRuntimeManifestBytes {
   }
   $rtLines = @([System.Text.Encoding]::ASCII.GetString($Bytes).Split([char]10))
   if ($rtLines.Count -lt 7 -or $rtLines.Count -gt 262 -or $rtLines[-1] -cne '' -or
-      $rtLines[0] -cne 'crg-runtime-manifest v1' -or $rtLines[3] -cnotin @('launcher-abi 1', 'launcher-abi 2', 'launcher-abi 3', 'launcher-abi 4') -or $rtLines[4] -cne 'config-schema 1') {
+      $rtLines[0] -cne 'crg-runtime-manifest v1' -or -not [string]::Equals($rtLines[3], "launcher-abi $($script:CrgLauncherAbi)", [StringComparison]::Ordinal) -or $rtLines[4] -cne 'config-schema 1') {
     throw 'runtime manifest header, ABI, schema, inventory count, or final LF is invalid'
   }
-  $rtLauncherAbi = [int]$rtLines[3].Substring('launcher-abi '.Length)
   if ($rtLines[1] -cnotmatch '\Aversion (?<v>[^ ]+)\z') { throw 'runtime manifest version field is invalid' }
   $rtVersion = $Matches['v']
   if ($rtVersion -cnotmatch ($script:CrgSemVerBody + '\z') -or $rtVersion.Length -gt 128) { throw 'runtime manifest version is not bounded SemVer' }
@@ -263,20 +262,12 @@ function Read-CrgRuntimeManifestBytes {
     $rtPrevious = $rtPath
     $rtEntries.Add([pscustomobject]@{ Path = $rtPath; Length = $rtLength; Hash = $rtHash }) | Out-Null
   }
-  # Retained ABIs keep these dispatch/review entrypoints stable, not the publisher's
-  # entire optional helper inventory. Approved manifests own release contents.
-  # ABI 4 requires only entries that launcher dispatch and review execute or
-  # read. ABI 1-3 launchers also require the hook-mode entry points, so a
-  # manifest declaring one of those ABIs keeps them: every launcher of its
-  # declared ABI must admit it, and activation trusts that declaration.
-  $rtRequiredEntries = @('VERSION', 'scripts/codex/auto-review.ps1', 'scripts/codex/review-prompt-template.md', 'scripts/claude/auto-review.ps1')
-  if ($rtLauncherAbi -lt 4) { $rtRequiredEntries += @('scripts/run-gate.sh', 'scripts/git-hooks/pre-commit', 'scripts/codex/auto-merge.ps1', 'scripts/codex/commit.ps1', 'scripts/claude/commit.ps1') }
-  else { $rtRequiredEntries += 'scripts/central-launcher.ps1' }
-  foreach ($rtRequired in $rtRequiredEntries) {
+  # Required are only the entries that launcher dispatch and review execute or
+  # read; approved manifests own the rest of a release's contents.
+  foreach ($rtRequired in @('VERSION', 'scripts/central-launcher.ps1', 'scripts/central-transport.psm1', 'scripts/codex/auto-review.ps1', 'scripts/codex/review-prompt-template.md', 'scripts/claude/auto-review.ps1')) {
     if (@($rtEntries | Where-Object { $_.Path -ceq $rtRequired }).Count -ne 1) { throw "runtime manifest lacks required entrypoint '$rtRequired'" }
   }
-  if ($rtLauncherAbi -ge 3 -and @($rtEntries | Where-Object { [string]::Equals($_.Path, 'scripts/central-transport.psm1', [StringComparison]::Ordinal) }).Count -ne 1) { throw "ABI $rtLauncherAbi manifest lacks the local gate transport" }
-  return [pscustomobject]@{ Bytes = $Bytes; Id = (Get-CrgSha256HexOfBytes -Bytes $Bytes); Version = $rtVersion; Source = $rtSource; LauncherAbi = $rtLauncherAbi; Entries = $rtEntries }
+  return [pscustomobject]@{ Bytes = $Bytes; Id = (Get-CrgSha256HexOfBytes -Bytes $Bytes); Version = $rtVersion; Source = $rtSource; Entries = $rtEntries }
 }
 
 function Read-CrgRuntimeActiveBytes {
@@ -292,13 +283,8 @@ function Read-CrgRuntimeLauncherBytes {
   if ($null -eq $Bytes -or $Bytes.Length -eq 0 -or $Bytes.Length -gt 1024) { throw 'launcher provenance has an invalid byte length' }
   foreach ($value in $Bytes) { if ($value -gt 127) { throw 'launcher provenance must be ASCII' } }
   $text = [Text.Encoding]::ASCII.GetString($Bytes)
-  if ($text -cmatch '\Acrg-runtime-launcher v1\nrelease (?<r>[0-9a-f]{64})\nsha256 (?<h>[0-9a-f]{64})\n\z') {
-    return [pscustomobject]@{ Schema = 1; LauncherAbi = 1; ReleaseId = $Matches['r']; Hash = $Matches['h']; PreviousReleaseId = '-'; PreviousHash = '-' }
-  }
-  if ($text -cnotmatch '\Acrg-runtime-launcher v(?<a>[234])\nlauncher-abi \k<a>\nrelease (?<r>[0-9a-f]{64})\nsha256 (?<h>[0-9a-f]{64})\nprevious-release (?<p>[0-9a-f]{64}|-)\nprevious-sha256 (?<s>[0-9a-f]{64}|-)\n\z') { throw 'launcher provenance grammar is invalid' }
-  $record = [pscustomobject]@{ Schema = [int]$Matches['a']; LauncherAbi = [int]$Matches['a']; ReleaseId = $Matches['r']; Hash = $Matches['h']; PreviousReleaseId = $Matches['p']; PreviousHash = $Matches['s'] }
-  if (($record.PreviousReleaseId -ceq '-') -ne ($record.PreviousHash -ceq '-') -or $record.PreviousReleaseId -ceq $record.ReleaseId) { throw 'launcher provenance predecessor is inconsistent' }
-  return $record
+  if ($text -cnotmatch "\Acrg-runtime-launcher v$($script:CrgLauncherAbi)\nlauncher-abi $($script:CrgLauncherAbi)\nrelease (?<r>[0-9a-f]{64})\nsha256 (?<h>[0-9a-f]{64})\nprevious-release -\nprevious-sha256 -\n\z") { throw 'launcher provenance grammar is invalid' }
+  return [pscustomobject]@{ ReleaseId = $Matches['r']; Hash = $Matches['h'] }
 }
 
 function Get-CrgLaunchDeclaredAbi {
@@ -323,10 +309,8 @@ function Open-CrgLaunchRelease {
   foreach ($required in @('scripts/central-launcher.ps1', 'scripts/central-context.psm1', 'scripts/private-governance.psm1')) {
     if (-not $payloads.ContainsKey($required)) { throw "selected release lacks launcher capability: '$required'" }
   }
-  # Bootstrap's declaration rule, applied to every release that reaches
-  # execution: the active one and one a handoff records.
-  $declaredAbi = Get-CrgLaunchDeclaredAbi -Bytes $payloads['scripts/central-launcher.ps1'].Bytes
-  if (($declaredAbi -ne 0 -or $manifest.LauncherAbi -ge 4) -and $declaredAbi -ne $manifest.LauncherAbi) { throw 'selected release launcher does not declare the launcher ABI its manifest names' }
+  # Bootstrap's declaration rule, applied to the release that reaches execution.
+  if ((Get-CrgLaunchDeclaredAbi -Bytes $payloads['scripts/central-launcher.ps1'].Bytes) -ne $script:CrgLauncherAbi) { throw 'selected release launcher does not declare the launcher ABI its manifest names' }
   $versionBytes = $payloads['VERSION'].Bytes
   $versionOffset = if ($versionBytes.Length -ge 3 -and $versionBytes[0] -eq 239 -and $versionBytes[1] -eq 187 -and $versionBytes[2] -eq 191) { 3 } else { 0 }
   $version = [Text.Encoding]::ASCII.GetString($versionBytes, $versionOffset, $versionBytes.Length - $versionOffset)
@@ -355,7 +339,6 @@ function Open-CrgLaunchRelease {
 function Add-CrgLaunchContext {
   param([object]$Selection)
   $Selection | Add-Member -NotePropertyName ReadFile -NotePropertyValue (Get-Command Read-CrgLaunchFile -CommandType Function).ScriptBlock
-  $Selection | Add-Member -NotePropertyName RetainRelease -NotePropertyValue (Get-Command Open-CrgLaunchRetainedRelease -CommandType Function).ScriptBlock
   $Selection | Add-Member -NotePropertyName RetainFailure -NotePropertyValue (Get-Command Save-CrgLaunchFailureOwners -CommandType Function).ScriptBlock
   if ($null -ne $script:CrgLaunchHostAdmission) { $Selection | Add-Member -NotePropertyName HostAdmission -NotePropertyValue $script:CrgLaunchHostAdmission }
   return $Selection
@@ -366,31 +349,22 @@ function Save-CrgLaunchFailureOwners {
   $script:CrgLaunchRetainOwners = $true
   return ,$script:CrgLaunchOwners
 }
-function Open-CrgLaunchRetainedRelease {
-  param([string]$Id)
-  # Only the verified Resume implementation can request a handoff's preceding
-  # runtime. This callback confers custody, never persisted review authority.
-  if ($script:CrgLaunchOperation -cne 'Resume') { throw 'retained runtime reopening is available only during Resume' }
-  return Add-CrgLaunchContext -Selection (Open-CrgLaunchRelease -Store $script:CrgLaunchStore -Id $Id)
-}
 $script:CrgLaunchRetainOwners = $false
 $script:CrgLaunchHostAdmission = $null
 try {
   $store = [IO.Path]::GetFullPath($PSScriptRoot)
-  $script:CrgLaunchStore = $store
   $storeHandle = Open-CrgLaunchDirectory -Path $store
   $installation = Read-CrgLaunchFile -Path (Join-Path $store 'launcher-install') -Maximum 1024
   $installationRecord = Read-CrgRuntimeLauncherBytes -Bytes $installation.Bytes
   $installedReleaseId = $installationRecord.ReleaseId; $installedLauncherHash = $installationRecord.Hash
   $installedLauncher = Read-CrgLaunchFile -Path $PSCommandPath -Maximum 16777216
   if ((Get-CrgLaunchDeclaredAbi -Bytes $installedLauncher.Bytes) -ne $script:CrgLauncherAbi) { throw "stable launcher file does not declare ABI $($script:CrgLauncherAbi), the ABI of the executing launcher code, on its first line" }
-  if ($installationRecord.LauncherAbi -ne $script:CrgLauncherAbi) { throw "ABI $($script:CrgLauncherAbi) launcher requires completed ABI $($script:CrgLauncherAbi) installation provenance" }
-  if (-not [string]::Equals((Get-CrgSha256HexOfBytes -Bytes $installedLauncher.Bytes), $installedLauncherHash, [StringComparison]::Ordinal)) { throw 'stable launcher bytes differ from recorded first installation' }
+  if (-not [string]::Equals((Get-CrgSha256HexOfBytes -Bytes $installedLauncher.Bytes), $installedLauncherHash, [StringComparison]::Ordinal)) { throw 'stable launcher bytes differ from the recorded installation' }
   $originRoot = Join-Path $store "releases\$installedReleaseId"
   $originRecord = Read-CrgLaunchFile -Path (Join-Path $originRoot 'runtime-manifest') -Maximum 65536 -ProtectedRoot $originRoot
   $originManifest = Read-CrgRuntimeManifestBytes -Bytes $originRecord.Bytes
   $originLauncher = @($originManifest.Entries | Where-Object { $_.Path -ceq 'scripts/central-launcher.ps1' })
-  if (-not [string]::Equals($originManifest.Id, $installedReleaseId, [StringComparison]::Ordinal) -or $originManifest.LauncherAbi -ne $installationRecord.LauncherAbi -or
+  if (-not [string]::Equals($originManifest.Id, $installedReleaseId, [StringComparison]::Ordinal) -or
       $originLauncher.Count -ne 1 -or $originLauncher[0].Hash -cne $installedLauncherHash) { throw 'stable launcher provenance differs from the recorded approved manifest' }
   $transportEntry = @($originManifest.Entries | Where-Object { [string]::Equals($_.Path, 'scripts/central-transport.psm1', [StringComparison]::Ordinal) })
   if ($transportEntry.Count -ne 1) { throw 'installed origin lacks the local gate transport' }
@@ -413,7 +387,6 @@ try {
   if (-not [string]::Equals($request.TargetRepo, [IO.Path]::GetFullPath($TargetRepo.Replace('/', '\')), [StringComparison]::OrdinalIgnoreCase)) { throw 'owned child request target differs from the admitted target' }
   $TargetRepo = $request.TargetRepo; $operation = $request.Operation
   $script:CrgLaunchHostAdmission = New-CrgHostChildAdmission -Binding $envelope.Admission -Store $store
-  $script:CrgLaunchOperation = $operation.Name
   $captureDeadline = [Diagnostics.Stopwatch]::StartNew()
   while ($true) {
     try { $active = Read-CrgLaunchFile -Path (Join-Path $store 'active-release') -Maximum 95; break }
@@ -431,19 +404,9 @@ try {
   # The selector lease ends before delegation; retaining the selector itself
   # would prevent central upgrades while an invocation finishes.
   $active.Stream.Dispose()
-  $legacyDispatcher = $null
-  if ($selected.Manifest.LauncherAbi -lt 3) {
-    $guardOrigin = Open-CrgLaunchRelease -Store $store -Id $installedReleaseId
-    $legacyDispatcher = Import-Module -Name $guardOrigin.Payloads['scripts/central-context.psm1'].Path -Force -Global -PassThru -ErrorAction Stop
-  }
-  # Resume can select another retained release. Operation admission imports
-  # dependencies after that selection; preloading active dependencies left
-  # duplicate generations and blocked retained-runtime author lint in 2026-10.
   Import-Module -Name $selected.Payloads['scripts/central-context.psm1'].Path -Force -Global -ErrorAction Stop
   $selected = Add-CrgLaunchContext -Selection $selected
-  if ($null -ne $legacyDispatcher) {
-    & $legacyDispatcher { param($Root, $Request, $Runtime) Invoke-CrgCentralOperation -TargetRepo $Root -Operation $Request -Context $Runtime } $TargetRepo $operation $selected
-  } else { Invoke-CrgCentralOperation -TargetRepo $TargetRepo -Operation $operation -Context $selected }
+  Invoke-CrgCentralOperation -TargetRepo $TargetRepo -Operation $operation -Context $selected
 } catch {
   # Admission and status can fail before an operation owner retains failure.
   # An unconfirmed descendant needs the selected runtime and native owners to

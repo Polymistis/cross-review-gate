@@ -12,10 +12,8 @@ duties are separate and documented where they live.
 
 ## Scope
 
-The paired review session (`scripts/paired-review-session.psm1`) and the
-Grok adapter. The Grok adapter
-prints only the coverage wording of
-the PASS line below. The paired session prints that wording in its own PASS
+The paired review session (`scripts/paired-review-session.psm1`). The paired
+session prints the coverage wording of the PASS line below in its own PASS
 line and then, for each passing attempt, a line naming the provider and the
 verdict file, then that verdict's non-blocking findings through the notice
 of section 3 (`Write-CrgPairNonBlockingFindings`), and then the task
@@ -103,14 +101,6 @@ the exhausted run's verdict and forensics files, and that run prints no
 notice. The replacement reviewed the same change in full, and its findings
 are the ones shown.
 
-Upgrading from before 2.8.0. By operator decision (2026-11-23), 2.8.0 keeps
-no compatibility code for the follow-up index or review tasks of earlier
-releases. A central installation is upgraded as a whole by activating the
-release. A follow-up index (`<logs>/review-followups.md`) and
-review task lines in `TASKS.md` left by an earlier release are not read,
-protected or cleaned up by 2.8.0: delete them by hand. The 2.8.0 wrappers do not read `CROSS_REVIEW_PRUNE_TOOL` and never
-delete review logs; delete old ones by hand.
-
 ## 4. PASS line
 
 Every PASS line states what the review covers:
@@ -130,6 +120,5 @@ landing the condition for deleting a task. The review wrappers do not print
 it. A reminder that cannot be printed never fails the run: the paired
 session reports that on standard error.
 
-The paired session PASS (`scripts/paired-review-session.psm1`) and the Grok
-adapter PASS (`scripts/grok/auto-review.ps1`) carry the coverage wording
-only.
+The paired session PASS (`scripts/paired-review-session.psm1`) carries the
+coverage wording only.

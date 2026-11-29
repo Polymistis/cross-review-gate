@@ -290,6 +290,7 @@ function Open-CrgPairedOperationReads {
     Owner = $null; OriginalRuntime = $Runtime; OperationLock = $OperationLock; AssertLock = $assertLock; NativeModule = $assertLock.Module
     ProjectRoots = [string[]]@($ProjectRoots); Releasing = $false
     DirectoryPins = (New-Object 'System.Collections.Generic.List[object]')
+    FolderPins = (New-Object 'System.Collections.Generic.List[object]')
     Directories = (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase))
     Files = (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase))
     Borrowed = (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase))
@@ -346,7 +347,6 @@ function Open-CrgPairedOperationReads {
     }
     $facade = [pscustomobject]@{ Id = $Runtime.Id; Root = $Runtime.Root; Store = $Runtime.Store; Manifest = $Runtime.Manifest
       Payloads = $Runtime.Payloads; OriginalRuntime = $Runtime; ReadFile = $null }
-    if ($Runtime.RetainRelease -is [scriptblock]) { $facade | Add-Member -NotePropertyName RetainRelease -NotePropertyValue $Runtime.RetainRelease }
     $owner = [pscustomobject]@{ Id = [guid]::NewGuid().ToString('N'); Runtime = $facade }
     $state.Owner = $owner
     $read = Get-Command Read-CrgOperationFile -CommandType Function -ErrorAction Stop
@@ -360,6 +360,188 @@ function Open-CrgPairedOperationReads {
       foreach ($record in $state.Files.Values) { $record.Stream.Dispose() }
       for ($i = $state.DirectoryPins.Count - 1; $i -ge 0; $i--) { $state.DirectoryPins[$i].Handle.Dispose() }
     }
+  }
+}
+
+# Git's untracked listings return a nested repository or linked work folder
+# as one folder record in place of its files (see Read-CrgOperationGitInventory
+# in paired-git-operation.psm1). The record adds no path to a candidate, so
+# private content behind it would go uncaptured without notice; a record is
+# left out only once it is shown not to overlap a private path:
+# - a private directory reserves everything below it, so the folder may not be
+#   that directory, lie inside it, or contain it;
+# - a private file is one exact name, and a folder at that name may hold
+#   public files, so the folder may only not be a proper ancestor of the name.
+# Overlap is decided by the identity of held directories, because letter case
+# and Windows short names alias names; a comparison of names was withdrawn in
+# review (2026-11-29) for missing a short-name alias.
+# Listings without a folder record are returned as read. Otherwise the order
+# of the steps is part of the contract:
+# - The folders of the folder records are held first, each opened under its
+#   held parent and held against rename. Resolving the private paths first
+#   was withdrawn in review (2026-11-29): a private path could find a
+#   component absent while its folder was moved aside, and miss the overlap
+#   once the folder returned.
+# - The private paths are resolved next, the same way. A private path ends at
+#   an absent component or an ordinary file. That endpoint is not held, so
+#   other programs keep their access to the file;
+#   Assert-CrgPairedOperationFolderCustody refuses a folder or reparse point
+#   that appears there afterwards.
+# - Both listings are read again and only the second pair is used: a record
+#   must come from a listing made while its folder was held at its path.
+# The held folders are kept apart from the owner's directory custody, which
+# every working-file read asserts in full; they are asserted through
+# Assert-CrgPairedOperationFolderCustody, at the end of this function and
+# wherever a caller places it, and are released when the owner closes.
+# Get-CrgOperationReadDirectory does not open these components because it
+# derives each parent through [IO.Path], which refuses a path longer than
+# MAX_PATH in Windows PowerShell 5.1. The relative open refuses some names a
+# folder can carry (a trailing period or space, a device name); such a
+# component is opened by extended path under its held parents.
+function Read-CrgPairedOperationUntrackedListings {
+  [CmdletBinding()]
+  param([Parameter(Mandatory = $true)][object]$Owner, [Parameter(Mandatory = $true)][Management.Automation.FunctionInfo]$Inventory,
+    [Parameter(Mandatory = $true)][object]$ProjectContext, [Parameter(Mandatory = $true)][object]$OperationLock,
+    [AllowEmptyCollection()][string[]]$UntrackedPaths = @(), [Parameter(Mandatory = $true)][string[]]$IgnoredPaths,
+    [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$PrivateDirectories, [AllowEmptyCollection()][string[]]$PrivateFiles = @())
+  if (-not [string]::Equals($Inventory.Name, 'Get-CrgPairedGitStageInventory', [StringComparison]::Ordinal) -or
+      -not [string]::Equals($Inventory.ModuleName, 'paired-git-operation', [StringComparison]::Ordinal)) { throw 'untracked listings require the retained paired-git-operation inventory command' }
+  $listed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+  foreach ($path in $IgnoredPaths) { $null = $listed.Add($path) }
+  foreach ($path in @($PrivateDirectories) + @($PrivateFiles)) { if (-not $listed.Contains($path)) { throw "private path '$path' is missing from the private-path listing" } }
+  $state = Get-CrgOperationReadState -Owner $Owner
+  if ($state.Releasing) { throw 'operation read release is incomplete' }
+  $list = {
+    $common = @{ ProjectContext = $ProjectContext; OperationLock = $OperationLock; Domain = 'public' }
+    $result = [pscustomobject]@{ Untracked = @((& $Inventory @common -Kind Untracked -Paths $UntrackedPaths).Value); Ignored = @((& $Inventory @common -Kind Ignored -Paths $IgnoredPaths).Value)
+      Folders = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)) }
+    $kinds = New-Object 'System.Collections.Generic.Dictionary[string,bool]' ([StringComparer]::Ordinal)
+    foreach ($entry in @($result.Untracked) + @($result.Ignored)) {
+      if ($null -eq $entry -or $entry.Path -isnot [string] -or $entry.FolderRecord -isnot [bool]) { throw 'untracked listing is malformed' }
+      if (-not $kinds.ContainsKey($entry.Path)) { $kinds.Add($entry.Path, $entry.FolderRecord) }
+      elseif ($kinds[$entry.Path] -ne $entry.FolderRecord) { throw "Git lists '$($entry.Path)' as a file in one untracked listing and as a folder record in the other; repeat the operation" }
+      if ($entry.FolderRecord) { $null = $result.Folders.Add($entry.Path) }
+    }
+    return $result
+  }
+  $first = & $list
+  if ($first.Folders.Count -eq 0) { return [pscustomobject]@{ Untracked = $first.Untracked; Ignored = $first.Ignored; Folders = [string[]]@(); Endpoints = @() } }
+  Assert-CrgOperationReadState -State $state
+  $root = Get-CrgOperationReadDirectory -State $state -Path $ProjectContext.Root
+  $entered = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+  $endpoints = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+  # One component under a held parent: the held directory with its identity,
+  # 'absent' or 'file'.
+  $enter = {
+    param([object]$Parent, [string]$Leaf, [string]$Subject)
+    $path = $Parent.Path + '\' + $Leaf
+    if ($entered.ContainsKey($path)) { return $entered[$path] }
+    $errorCode = 0; $probe = $null; $pin = $null
+    try {
+      $probe = [CrgAttributeNeutral.NativeV1]::OpenReadDirectoryRelative($Parent.Handle, $Leaf, [ref]$errorCode)
+      if (($null -eq $probe -or $probe.IsInvalid) -and $errorCode -in @(87, 267)) {
+        # 87 is a name the relative open refuses, 267 a component that is no
+        # directory. The metadata-only no-follow open names a file as well as
+        # a directory, and it neither waits on nor restricts the sharing of
+        # another program that holds the file.
+        if ($null -ne $probe) { $probe.Dispose() }
+        $probe = [CrgAttributeNeutral.NativeV1]::OpenPinnedDirectoryNoFollow($path, [ref]$errorCode)
+      }
+      if ($null -eq $probe -or $probe.IsInvalid) {
+        if ($errorCode -notin @(2, 3)) { throw "${Subject}: '$path' cannot be classified (Win32 error $errorCode)" }
+        $result = 'absent'
+      } elseif ([CrgAttributeNeutral.NativeV1]::IsOrdinaryDirectory($probe)) {
+        $pin = [CrgAttributeNeutral.NativeV1]::OpenPinnedDirectoryNoFollowDenyRename($path, [ref]$errorCode)
+        if ($null -eq $pin -or $pin.IsInvalid -or -not [CrgAttributeNeutral.NativeV1]::IsOrdinaryDirectory($pin) -or -not [CrgAttributeNeutral.NativeV1]::SameIdentity($probe, $pin)) {
+          throw "${Subject}: '$path' cannot be held against rename as the ordinary directory just opened (Win32 error $errorCode); repeat the operation"
+        }
+        $identity = [CrgAttributeNeutral.NativeV1]::IdentityOf($pin)
+        if ($null -eq $identity) { throw "${Subject}: '$path' cannot be identified" }
+        $record = [pscustomobject]@{ Path = $path; Handle = $pin; Label = "directory '$path' on $Subject"; DeniesRename = $true }
+        $state.FolderPins.Add($record); $pin = $null
+        $result = [pscustomobject]@{ Directory = $record; Identity = $identity }
+      } elseif ([CrgAttributeNeutral.NativeV1]::IsOrdinaryFile($probe)) { $result = 'file' }
+      else { throw "${Subject}: '$path' is a symbolic link or other reparse point" }
+      $entered.Add($path, $result)
+      return $result
+    } finally {
+      if ($null -ne $probe) { $probe.Dispose() }
+      if ($null -ne $pin) { $pin.Dispose() }
+    }
+  }
+  $chains = New-Object 'System.Collections.Generic.List[object]'
+  foreach ($folder in $first.Folders) {
+    $parent = $root; $chain = New-Object 'System.Collections.Generic.List[string]'; $subject = "folder record '$folder'"
+    foreach ($leaf in $folder.Split([char]'/')) {
+      $result = & $enter $parent $leaf $subject
+      if ($result -is [string]) { throw "the folder '$folder', which Git listed as one record in place of its files, is not a folder now; repeat the operation" }
+      $parent = $result.Directory; $chain.Add($result.Identity)
+    }
+    $chains.Add([pscustomobject]@{ Folder = $folder; Chain = $chain })
+  }
+  $reserved = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
+  $privateFolders = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
+  foreach ($isDirectory in @($true, $false)) {
+    foreach ($selector in $(if ($isDirectory) { $PrivateDirectories } else { $PrivateFiles })) {
+      $parent = $root; $parts = $selector.Split([char]'/'); $subject = "private path '$selector'"
+      for ($i = 0; $i -lt $parts.Length; $i++) {
+        $result = & $enter $parent $parts[$i] $subject
+        if ($result -is [string]) {
+          $path = $parent.Path + '\' + $parts[$i]
+          if (-not $endpoints.ContainsKey($path)) { $endpoints.Add($path, [pscustomobject]@{ Path = $path; Subject = $subject }) }
+          break
+        }
+        $parent = $result.Directory
+        # The last component of a private file is the file's own name, and a
+        # folder there reserves nothing.
+        if (($isDirectory -or $i -lt $parts.Length - 1) -and -not $reserved.ContainsKey($result.Identity)) { $reserved.Add($result.Identity, $selector) }
+        if ($isDirectory -and $i -eq $parts.Length - 1 -and -not $privateFolders.ContainsKey($result.Identity)) { $privateFolders.Add($result.Identity, $selector) }
+      }
+    }
+  }
+  $second = & $list
+  foreach ($folder in @($first.Folders) + @($second.Folders)) {
+    if (-not ($first.Folders.Contains($folder) -and $second.Folders.Contains($folder))) { throw "the folders Git lists as one record in place of their files changed at '$folder' while the gate held them; repeat the operation" }
+  }
+  foreach ($item in $chains) {
+    $selector = $null; $last = $item.Chain[$item.Chain.Count - 1]
+    if ($reserved.ContainsKey($last)) { $selector = $reserved[$last] }
+    else { foreach ($identity in $item.Chain) { if ($privateFolders.ContainsKey($identity)) { $selector = $privateFolders[$identity]; break } } }
+    if ($null -ne $selector) { throw "Git lists the folder '$($item.Folder)' as one record in place of its files (a nested repository or linked work folder), and that folder overlaps the private path '$selector': one of the two is, or lies inside, the other, so the gate cannot capture private content there. Move the folder outside every private path of the project configuration" }
+  }
+  $ends = @($endpoints.get_Values())
+  Assert-CrgPairedOperationFolderCustody -Owner $Owner -Endpoints $ends
+  return [pscustomobject]@{ Untracked = @($second.Untracked | Where-Object { -not $_.FolderRecord }); Ignored = @($second.Ignored | Where-Object { -not $_.FolderRecord })
+    Folders = [string[]]@($first.Folders); Endpoints = $ends }
+}
+
+# The held folders must still be ordinary directories of unchanged identity at
+# their paths. An endpoint must still be absent or an ordinary file: a folder
+# or reparse point there means the private path now reaches a folder that was
+# not compared with the folder records.
+function Assert-CrgPairedOperationFolderCustody {
+  [CmdletBinding()]
+  param([Parameter(Mandatory = $true)][object]$Owner, [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Endpoints)
+  $state = Get-CrgOperationReadState -Owner $Owner
+  if ($state.Releasing) { throw 'operation read release is incomplete' }
+  Assert-CrgOperationReadState -State $state
+  & $state.NativeModule {
+    param($Pins)
+    Assert-CrgAttributeNeutralContextStable -Context @{ Custody = @{ DirectoryPins = $Pins.ToArray(); OwnedDirectories = @(); ControlFiles = @() } } -Boundary 'folder record custody'
+  } $state.FolderPins
+  foreach ($endpoint in $Endpoints) {
+    if ($null -eq $endpoint -or $endpoint.Path -isnot [string] -or $endpoint.Subject -isnot [string]) { throw 'private path endpoint is malformed' }
+    $errorCode = 0; $probe = $null
+    try {
+      $probe = [CrgAttributeNeutral.NativeV1]::OpenPinnedDirectoryNoFollow($endpoint.Path, [ref]$errorCode)
+      if ($null -eq $probe -or $probe.IsInvalid) {
+        if ($errorCode -notin @(2, 3)) { throw "$($endpoint.Subject): '$($endpoint.Path)' cannot be classified (Win32 error $errorCode)" }
+      } elseif ([CrgAttributeNeutral.NativeV1]::IsOrdinaryDirectory($probe)) {
+        throw "$($endpoint.Subject): '$($endpoint.Path)' became a folder during the operation; repeat the operation"
+      } elseif (-not [CrgAttributeNeutral.NativeV1]::IsOrdinaryFile($probe)) {
+        throw "$($endpoint.Subject): '$($endpoint.Path)' became a symbolic link or other reparse point during the operation; repeat the operation"
+      }
+    } finally { if ($null -ne $probe) { $probe.Dispose() } }
   }
 }
 
@@ -416,10 +598,11 @@ function Close-CrgPairedOperationReads {
   Release-CrgPairedOperationReadFiles -Owner $Owner
   $state.Releasing = $true
   try {
+    for ($i = $state.FolderPins.Count - 1; $i -ge 0; $i--) { $state.FolderPins[$i].Handle.Dispose() }
     for ($i = $state.DirectoryPins.Count - 1; $i -ge 0; $i--) { $state.DirectoryPins[$i].Handle.Dispose() }
     $null = $script:CrgOperationReadOwners.Remove($Owner.Id)
   } catch { $_.Exception.Data['CrgPairedOperationReadOwner'] = $Owner; throw }
   # The borrowed operation lock, runtime, RetainedFiles and executable owners are never closed.
 }
 
-Export-ModuleMember -Function Open-CrgPairedOperationReads, Assert-CrgPairedOperationReads, Release-CrgPairedOperationReadFiles, Close-CrgPairedOperationReads, Open-CrgPairedExecutableRead, Assert-CrgPairedExecutableRead, Close-CrgPairedExecutableRead
+Export-ModuleMember -Function Open-CrgPairedOperationReads, Read-CrgPairedOperationUntrackedListings, Assert-CrgPairedOperationFolderCustody, Assert-CrgPairedOperationReads, Release-CrgPairedOperationReadFiles, Close-CrgPairedOperationReads, Open-CrgPairedExecutableRead, Assert-CrgPairedExecutableRead, Close-CrgPairedExecutableRead

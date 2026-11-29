@@ -279,9 +279,9 @@ function Assert-CrgCentralAttachmentCorrectionCandidate {
   $newTreeEntries = & $parseTree -Bytes $indexes.private.TreeBytes -ObjectFormat $project.Domains.private.ObjectFormat
   $oldEntries = Get-CrgAttachmentTreeEntryMap -Entries $oldTreeEntries
   $newEntries = Get-CrgAttachmentTreeEntryMap -Entries $newTreeEntries
-  if ($oldEntries.Count -ne $newEntries.Count) { throw 'attachment correction cannot add or delete private paths' }
+  if ($oldEntries.get_Count() -ne $newEntries.get_Count()) { throw 'attachment correction cannot add or delete private paths' }
   $allowed = @('AGENTS.md', 'CLAUDE.md'); $changed = New-Object 'System.Collections.Generic.List[string]'
-  foreach ($path in $oldEntries.Keys) {
+  foreach ($path in $oldEntries.get_Keys()) {
     if (-not $newEntries.ContainsKey($path)) { throw 'attachment correction cannot add or delete private paths' }
     $old = $oldEntries[$path]; $new = $newEntries[$path]
     if ([string]::Equals($path, 'AGENTS.md', [System.StringComparison]::Ordinal) -or [string]::Equals($path, 'CLAUDE.md', [System.StringComparison]::Ordinal)) {
@@ -424,6 +424,8 @@ function Set-CrgAttachmentMigrationCandidate {
   $readConfig = Get-CrgAttachmentCommand -Runtime $runtime -Module private-governance -Name Read-CrgProjectConfigBytes
   $ownership = Get-CrgAttachmentCommand -Runtime $runtime -Module private-governance -Name Get-CrgPathOwnership
   $releaseReads = Get-CrgAttachmentCommand -Runtime $runtime -Module paired-operation -Name Release-CrgPairedOperationReadFiles
+  $readUntracked = Get-CrgAttachmentCommand -Runtime $runtime -Module paired-operation -Name Read-CrgPairedOperationUntrackedListings
+  $assertFolderCustody = Get-CrgAttachmentCommand -Runtime $runtime -Module paired-operation -Name Assert-CrgPairedOperationFolderCustody
   $config = & $readConfig -Bytes $ConfigBytes
   $public = Get-CrgAttachmentEntryMap -Entries @((& $inventory -ProjectContext $project -OperationLock $lock -Domain public -Kind Tracked).Value)
   $private = Get-CrgAttachmentEntryMap -Entries @((& $inventory -ProjectContext $project -OperationLock $lock -Domain private -Kind Tracked).Value)
@@ -441,11 +443,11 @@ function Set-CrgAttachmentMigrationCandidate {
   }
   $privateParentMap = Get-CrgAttachmentEntryMap -Entries $privateParentEntries
   $privateDeletions = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-  foreach ($path in $privateParentMap.Keys) {
+  foreach ($path in $privateParentMap.get_Keys()) {
     if (-not $private.ContainsKey($path)) { $null = $privateDeletions.Add($path) }
   }
   $changed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-  foreach ($path in @($public.Keys) + @($parentMap.Keys)) {
+  foreach ($path in @($public.get_Keys()) + @($parentMap.get_Keys())) {
     if (-not $public.ContainsKey($path) -or -not $parentMap.ContainsKey($path) -or
         -not [string]::Equals($public[$path].Mode, $parentMap[$path].Mode, [System.StringComparison]::Ordinal) -or
         -not [string]::Equals($public[$path].Oid, $parentMap[$path].Oid, [System.StringComparison]::Ordinal)) { $null = $changed.Add($path) }
@@ -456,13 +458,15 @@ function Set-CrgAttachmentMigrationCandidate {
   $selectorSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
   foreach ($path in @($config.PrivateDirectories) + @($config.PrivateFiles) + @('PROJECT-MODE.md', 'PLAN.md', 'History.md')) { $null = $selectorSet.Add($path) }
   $selectors = [string[]]@($selectorSet)
+  $directorySet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+  foreach ($path in @($config.PrivateDirectories)) { $null = $directorySet.Add($path) }
   $paths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-  foreach ($path in @($public.Keys) + @($private.Keys) + @($privateDeletions)) { $null = $paths.Add($path) }
-  foreach ($kind in @('Untracked', 'Ignored')) {
-    foreach ($entry in @((& $inventory -ProjectContext $project -OperationLock $lock -Domain public -Kind $kind -Paths $selectors).Value)) {
-      if ($null -eq $entry -or $entry.Path -isnot [string]) { throw 'attachment untracked inventory is malformed' }
-      $null = $paths.Add($entry.Path)
-    }
+  foreach ($path in @($public.get_Keys()) + @($private.get_Keys()) + @($privateDeletions)) { $null = $paths.Add($path) }
+  $listings = & $readUntracked -Owner $Operation.ReadOwner -Inventory $inventory -ProjectContext $project -OperationLock $lock -UntrackedPaths $selectors -IgnoredPaths $selectors `
+    -PrivateDirectories ([string[]]@($directorySet)) -PrivateFiles ([string[]]@($selectors | Where-Object { -not $directorySet.Contains($_) }))
+  foreach ($entry in @($listings.Untracked) + @($listings.Ignored)) {
+    if ($null -eq $entry -or $entry.Path -isnot [string]) { throw 'attachment untracked inventory is malformed' }
+    $null = $paths.Add($entry.Path)
   }
   $classified = & $ownership -GoverningConfigBytes $ConfigBytes -CandidateConfigBytes $ConfigBytes -Paths ([string[]]@($paths))
   $entries = New-Object 'System.Collections.Generic.List[object]'
@@ -507,8 +511,10 @@ function Set-CrgAttachmentMigrationCandidate {
   else { throw 'initial private candidate lacks the required project configuration' }
   if (-not [string]::Equals((Get-CrgAttachmentDigest -Bytes $candidateConfigBytes), (Get-CrgAttachmentDigest -Bytes $ConfigBytes), [System.StringComparison]::Ordinal)) { throw 'working project configuration differs from the preserved staged candidate' }
   & $releaseReads -Owner $Operation.ReadOwner
+  if ($listings.Folders.Count -gt 0) { & $assertFolderCustody -Owner $Operation.ReadOwner -Endpoints $listings.Endpoints }
   if ($entries.Count -gt 0) { $null = & $writePrivate -ProjectContext $project -OperationLock $lock -Entries $entries.ToArray() }
   if ($removals.Count -gt 0) { $null = & $removePaths -ProjectContext $project -OperationLock $lock -Domain public -Paths $removals.ToArray() }
+  if ($listings.Folders.Count -gt 0) { & $assertFolderCustody -Owner $Operation.ReadOwner -Endpoints $listings.Endpoints }
   return [pscustomobject]@{ PrivateAdditions = @($entries | ForEach-Object { $_.Path }); PublicRemovals = $removals.ToArray() }
 }
 

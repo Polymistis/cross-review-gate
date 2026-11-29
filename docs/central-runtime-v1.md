@@ -4,7 +4,7 @@ Status: first v2.2 central-runtime foundation, 2026-09-06.
 `bootstrap.ps1` implements this bounded publication/activation surface. This unit
 publishes verified local
 release snapshots and selects one release centrally. Project attachment, dispatch,
-private governance, combined receipts, and consumer migration are dependent units,
+private governance, and combined receipts are dependent units,
 not delivered or implicitly authorized by a successful publication or activation.
 
 ## Normal operation and authority
@@ -13,11 +13,11 @@ not delivered or implicitly authorized by a successful publication or activation
 2. Publish the approved source bytes, or import an approved release package, into
    an operator-selected machine-local runtime store. Publication does not activate.
 3. Activate the published release once. Every future attached invocation selects
-   the same central release; no per-project version, pin, or upgrade command exists.
+   the same central release; no per-project version or pin exists.
 4. An invocation captures one release before review and retains that selection
    through child reviews and commit/merge completion. Activation never redirects an
    in-flight operation. Current releases declare launcher ABI 4 and configuration
-   schema 1; existing loaders of an earlier ABI require the explicit store-wide migration.
+   schema 1.
 
 Source approval and byte identity are distinct. An expected source commit or
 manifest digest identifies the operator-approved input; neither value manufactures
@@ -39,8 +39,6 @@ bootstrap.ps1 -PublishRuntime -RuntimeStore <absolute-directory>
 bootstrap.ps1 -ActivateRuntime -RuntimeStore <absolute-directory>
   -ReleaseId <sha256>
 bootstrap.ps1 -InstallRuntimeLauncher -RuntimeStore <absolute-directory>
-  -ReleaseId <sha256>
-bootstrap.ps1 -UpgradeRuntimeLauncher -RuntimeStore <absolute-directory>
   -ReleaseId <sha256>
 ```
 
@@ -76,7 +74,7 @@ final LF. Reject BOM, CR, NUL, tabs, trailing spaces, blank lines, extra fields,
 duplicate fields, truncated input, and bytes outside the stated grammar. Parse the
 complete bounded byte buffer before acting. SHA-256 is exactly 64 lowercase hex
 digits; a Git OID is exactly 40 or 64 lowercase hex digits. No `unknown` source OID
-is admitted to this new format; v2.1 `unknown` records remain valid v2.1 evidence.
+is admitted to this new format.
 
 `runtime-manifest` (maximum 65,536 bytes), in this exact field order:
 
@@ -99,17 +97,13 @@ nonempty components, and contain no `.` or `..` component. Paths are unique unde
 both ordinal and Windows ordinal-ignore-case comparison. Components ending in `.`
 or matching a Windows reserved device name refuse. File/directory prefix conflicts
 are invalid. The manifest owns the exact inventory of an imported or retained
-release; helpers can change across compatible releases without a publisher update.
-Every supported launcher ABI requires exact `VERSION`,
-`scripts/{codex,claude}/auto-review.ps1` and
-`scripts/codex/review-prompt-template.md` entries, ABI 3 and later also
-`scripts/central-transport.psm1`, and ABI 4 and later also
-`scripts/central-launcher.ps1`, whose bytes the declaration rule reads. A
-manifest declaring ABI 1, 2 or 3
-additionally requires the hook-mode entries `scripts/run-gate.sh`,
-`scripts/git-hooks/pre-commit`, `scripts/codex/{auto-merge,commit}.ps1` and
-`scripts/claude/commit.ps1`, because loaders of those ABIs refuse a manifest
-without them; ABI 4 does not (braces abbreviate these lists only).
+release.
+The manifest requires exact `VERSION`,
+`scripts/{codex,claude}/auto-review.ps1`,
+`scripts/codex/review-prompt-template.md`,
+`scripts/central-transport.psm1` and
+`scripts/central-launcher.ps1` entries; the declaration rule reads the
+launcher's bytes (braces abbreviate these lists only).
 Source publication uses this bootstrap's explicit `Get-CrgRuntimePayloadPaths`:
 `VERSION`, the existing `Get-CrgCurrentFileList` source paths, and the central-only
 launcher, context, governance, tree, and preparation modules. On-disk omissions,
@@ -164,24 +158,17 @@ capture a selector with a retained read handle and hold the selected immutable
 release through execution. Project operation locks remain project-specific.
 
 Activation first retains and fully validates the named published manifest and
-payload, including launcher ABI and configuration schema support. Retained ABIs
-and schema 1 are accepted. A launcher declares its ABI on its first line, after
-an optional UTF-8 byte-order mark. Source publication accepts only a source
-launcher that declares ABI 4, as this revision's launcher does, and refuses
-any other: its payload list carries none of the hook-mode entries an
-ABI 1-3 manifest requires, so an earlier source revision is published with
-that revision's own bootstrap. Source publication, package import,
-installation, migration and activation apply one rule: a manifest or
-installation record of ABI 4 or later must name exactly the ABI its launcher
-declares, and for ABI 1-3 only a declaration naming another ABI refuses, so
-retained launchers without a recognisable declaration keep their admission.
+payload, including launcher ABI and configuration schema support. A launcher
+declares its ABI on its first line, after an optional UTF-8 byte-order mark.
+Source publication accepts only a source launcher that declares ABI 4, as this
+revision's launcher does, and refuses any other. Source publication, package
+import, installation and activation apply one rule: a manifest or installation
+record of ABI 4 or later must name exactly the ABI its launcher declares.
 Before changing or reaffirming `active-release`, activation applies it to the
 installed launcher against `launcher-install` and to the selected release's own
-launcher, when the release has one, against the selected manifest. Installed
+launcher against the selected manifest. Installed
 launcher bytes, installation provenance and the retained origin manifest must
-agree, and the installation provenance must be byte for byte the record the
-store's recorded launcher transitions imply ([launcher](central-launcher-v1.md)). An
-older loader cannot activate a newer ABI release; an executable release requires a complete
+agree. An executable release requires a complete
 installed loader. Publish the new active record through the existing retained
 stage/prior-custody/no-replace update mechanism while holding the store lock.
 Re-read the resulting exact record before reporting activation complete. Selecting
@@ -190,31 +177,11 @@ configuration, Git ref, hook, or install authorization marker changes.
 
 First launcher installation requires the manifest to own
 `scripts/central-launcher.ps1`, `scripts/central-context.psm1`, and
-`scripts/private-governance.psm1`. Pre-launcher foundation snapshots reserved ABI 1
-but did not supply these executable capabilities. Such snapshots remain valid for
-publication/import and activation in stores without a launcher. Once either stable
+`scripts/private-governance.psm1`. Once either stable
 launcher file exists, every activation requires complete installation and the
 required executable capabilities, including reselecting the current release or
 repairing an absent selector. A partial launcher installation cannot enable
 selection of an incapable release.
-
-Enabling execution from a pre-launcher store is explicit: publish/import an approved
-launcher-capable release, install the stable launcher from that release if absent,
-then activate that exact release ID. Retain the old snapshot; no deletion or
-configuration rewrite is required. After this transition, compatible rollback
-targets must retain these capabilities. Rejecting an incapable target at
-activation preserves the current executable selection instead of switching all
-attached projects to a release that can only fail at invocation.
-
-An existing ABI 1 installation uses `-UpgradeRuntimeLauncher` with an approved
-published ABI 2 release before activation. The store-wide operation retains exact
-predecessor/target provenance in `launcher-upgrade`, then replaces only verified
-old/new launcher and installation bytes through the existing rooted no-replace
-writer. Existing invocation leases prevent migration while those bytes remain in
-use. An incomplete launcher/provenance pair refuses activation; repeating the same
-explicit migration accepts only the recorded old/new bytes or positive absence,
-never foreign occupants. Retain the transition record and both origin releases.
-No project configuration, hooks, active selector or private history changes.
 
 The existing custody mechanism can briefly remove the active pathname while the
 exact prior record is held at a recovery name. Read-only selection retries only
@@ -227,7 +194,6 @@ rollback. A subsequent explicit activation revalidates the operator-selected
 release and repairs a positively absent selector. Malformed or foreign occupied
 selectors require operator disposition; no automatic overwrite or recovery scan.
 
-Rollback uses the same activation command with a retained compatible release ID.
 All subsequent attached invocations switch together. Existing invocations retain
 the captured manifest identity and exact release/configuration snapshot; dependent
 launcher integration must hold validated payload authority through execution and
@@ -235,52 +201,21 @@ pass the captured selection to descendants, never reread `active-release` midway
 
 ## Stable interface and bounded completion
 
-Launcher ABI 3 uses the installation-managed local host described in
-[sandbox execution](sandbox-execution-v1.md). Explicit ABI 2 to ABI 3 migration
-retains exact preceding provenance at `launcher-prior-v3` and the successor
-transition at `launcher-upgrade-v3`. Ordinary operation forms and configuration
-schema remain stable. Fresh installs register and start the host; compatible
-activation preserves the existing installation-managed endpoint.
+The launcher uses the installation-managed local host described in
+[sandbox execution](sandbox-execution-v1.md). Fresh installs register and start
+the host; activation preserves the existing installation-managed endpoint.
 
-Launcher ABI 4 keeps the ABI 3 host, operation forms and configuration schema,
-and its manifests do not require the hook-mode entries. The ABI 4 loader
-still admits retained ABI 1-3 manifests. Explicit ABI 3 to ABI 4 migration
-retains exact preceding provenance at `launcher-prior-v4` and the successor
-transition at `launcher-upgrade-v4`; earlier transition records remain. Every
-gate host and command holds the launcher files while it runs, and the migration
-ends no process. The operator ends the store's gate hosts only once their
-operations have completed, unknown outcomes have been inspected and no
-unconfirmed descendant remains in their custody, and defers the migration while
-a holder stays unresolved. While the migration still has a launcher file to
-replace, it refuses before its first write while any process other than itself
-holds either file, then replaces both and starts the ABI 4 host for the current
-logon; a rerun after both are replaced only repairs host registration. The
-newest recorded transition owns the installation
-([launcher](central-launcher-v1.md)): activation requires the installed pair to
-be exactly that transition's predecessor or its successor, a new migration
-requires its successor, and a migration to an ABI below that transition's
-refuses before writing. A partial pair is completed by retrying the same
-migration; a conflicting pair refuses until the operator restores it to one
-side of the transition.
+Every gate host and command holds the launcher files while it runs.
 
-Launcher ABI 2 extends ABI 1 with Attach/PushCheck arguments and the internal
-`RetainFailure` lifetime callback. Config schema remains 1. The ABI 2 loader reads
-retained ABI 1/2 manifests and preserves the recorded-runtime Resume callback;
-unknown ABIs refuse. Old ABI 1 loaders and bootstraps reject ABI 2 manifests before
-dispatch or publication, rather than accepting an incompatible active release.
-
-Routine upgrades must support the unchanged schema and launcher ABI. Optional
-future settings need compatible defaults; unknown schema or settings never silently
-alter policy. Incompatible changes require an explicitly approved migration, not
-routine project edits. Configuration changes still require mandatory review under
+Optional future settings need compatible defaults; unknown schema or settings
+never silently alter policy. Configuration changes still require mandatory review under
 preceding trusted governance; unchanged configuration needs no consumer re-review
 when a source-reviewed runtime release is activated centrally.
 
-TRACKED and LOCAL v2.1 installation, manifest, marker, rendering, mode authority,
-review routing, and recovery contracts remain unchanged. This unit adds no live
+This unit adds no live
 dispatcher, consumer attachment, private-governance enforcement, or provider path.
 Completion requires focused evidence for exact source/package publication,
-idempotence and mismatch refusal, activation/rollback, and retained selection
+idempotence and mismatch refusal, activation, and retained selection
 across a central switch. No new code unit-test framework is included; live
 testing, manual checks, ordinary program runs, and functional validation remain
 permitted.

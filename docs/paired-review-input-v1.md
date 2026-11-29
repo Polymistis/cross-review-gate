@@ -102,15 +102,30 @@ The private coordinator owns path custody and output retention through child
 completion. Runtime/input readers remain held by the host as well.
 
 `New-CrgPairedProviderSnapshot -InputBundle -RuntimeTemplateBytes -TempParent
--Backend` revalidates and copies the input into a separate owned provider root.
+-Backend` revalidates and copies the input into a separate owned provider root
+(and accepts optional `-ExpectedTempParentHandle` to verify the opened scratch
+parent matches a retained handle identity).
 The original parent input remains unchanged. Evidence files retain the fixed
 names above directly beside REVIEW_SRC. Codex receives a runtime-owned root
 AGENTS.md trust frame; candidate instructions remain exclusively under REVIEW_SRC.
+For `-Backend gemini`, `-GeminiRuntimePaths` supplies runtime-owned
+`PowerShellExe`, `McpServerScript`, `HookScript`, and `AgentSystemPrompt`
+values and materializes an isolated `.agents/` harness beside `REVIEW_SRC`
+(`snapshot-inventory.txt` in `crg-gemini-snapshot-inventory v1` format with
+explicit empty `dir` records under a shared 64 MiB bound,
+`agents/crg-reviewer/agent.md`, `hooks.json`, and
+`plugins/crg/{plugin,mcp_config}.json` using LF-only UTF-8). The standalone
+`scripts/gemini/search-mcp.ps1` stdio MCP server verifies `snapshot-inventory.txt`
+against `-InventorySha256`, pins ordinary non-reparse handles inside `-ReviewRoot`,
+and exposes read-only `list_files`, `read_file`, and `grep_files` tools; the
+standalone `scripts/gemini/path-jail-hook.ps1` PreToolUse hook parses strict
+JSON and fails closed (`deny`) for every tool outside those three MCP tools.
+Live paired dispatch, a Gemini review host wrapper, and central runtime
+manifest publication are not wired by this standalone harness.
 The delivered prompt combines fixed paired framing, governing mode and compiled
-governing PROMPT.md. Tool-backed reviewers receive the scope's policy-authority
+governing PROMPT.md. Reviewers receive the scope's policy-authority
 statements inline and read the complete validated SCOPE.md from the evidence
-snapshot; the identity listing is not duplicated in the prompt. The tool-less
-Grok API transport retains the full inline scope. Existing provider tool restrictions,
+snapshot; the identity listing is not duplicated in the prompt. Existing provider tool restrictions,
 ancestor-instruction checks, launch, liveness and semantic verdict logic remain.
 Codex additionally corroborates each runner's reported exit file with that
 current Process object's observed exit; a mismatch is invocation failure, never
@@ -173,7 +188,7 @@ reminder. No separate follow-up record is written; the
 findings stay in the review evidence. Each attempt's directory under
 `<private-git-dir>/crg-review-state/runs/` keeps the coordinator's
 `transcript.log`, the attempt's verdict when one was produced, and any
-exhaustion sidecar or Grok provider response file the attempt wrote. When
+exhaustion sidecar the attempt wrote. When
 central publication commits the reviewed result, receipt retention also
 stores each counted attempt's transcript, and its verdict and exhaustion
 sidecar when the receipt records them, as `leg-N-attempt-N.transcript`,
@@ -702,15 +717,8 @@ Both hosts retain the original failure and refuse generic scratch cleanup after
 such a failure. No pathname-based retry may reinterpret disposed custody as an
 owned snapshot. Successful construction retains the existing exact cleanup path.
 
-The optional `scripts/grok/auto-review.ps1` API host uses the same captured input
-and semantic verdict/artifact boundary without execution tools. Governing private
-configuration must explicitly enable the supported API/model/effort record.
-Initial routes remain Codex/Claude; only two complete positive-exhaustion attempts
-permit the bounded third Grok attempt. Default policy still permits at most two
-attempts. Central capture and retention require complete source without a project
-aggregate quota; the API adapter has independent request-size bounds. No HTTP
-status alone proves account exhaustion. Grok remains inactive on default
-consumer configuration; no API call is required merely to install the adapter.
+Each review leg permits at most two attempts. Central capture and retention
+require complete source without a project aggregate quota.
 
 The operator code unit-test ban applies to this integration. Source inspection,
 static parse, native compilation, ordinary operation, functional validation,

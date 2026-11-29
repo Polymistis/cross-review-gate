@@ -109,10 +109,10 @@ function Assert-CrgPrivateStorageLocation {
   }
 }
 
-# Central Grok profile table (operator ruling 2026-09-23). Projects name at most
-# a profile; the runtime release owns what each profile runs, so a model or
-# effort change is one reviewed release and one activation, never an edit in
-# every attached project. `recommended` applies when a project names none.
+# Grok profile table (operator ruling 2026-09-23): retained configuration names
+# a profile, or a model in a legacy record, and push guards bind a retained Grok
+# review to what its governing selection mapped to. `recommended` applies when
+# a configuration names neither.
 function Get-CrgGrokProfileTable {
   return @{
     'recommended' = [pscustomobject]@{ Profile = 'recommended'; Model = 'grok-4.7'; Effort = 'xhigh'; Transport = 'cli'; Authentication = 'local-login' }
@@ -136,8 +136,8 @@ function Get-CrgGrokProfileHistory {
 # The `model|effort` identities a review governed by $Config could have run:
 # every historical mapping of the governing profile, plus, for a legacy
 # `grok-provider` record, the exact model it named at xhigh, which is what
-# releases before 2.4.0 requested. Live acceptance binds exactly to the
-# current table instead; this set is for re-validating retained history.
+# releases before 2.4.0 requested. This set is for re-validating retained
+# history.
 function Get-CrgGrokAllowedIdentities {
   param([object]$Config)
   # Returned unrolled; callers collect with @(...) to get a flat string array.
@@ -169,14 +169,12 @@ function Read-CrgProjectConfigBytes {
   $reviewerPolicy = $lines[1].Substring('reviewer-policy '.Length)
   $grok = $null; $inventoryStart = 3
   if ([string]::Equals($reviewerPolicy, 'grok-fallback', [StringComparison]::Ordinal)) {
-    # Only reviewed governing policy enables the provider; an installed CLI or
-    # available credential does not change routing policy. The optional record
-    # names a central profile. A legacy `grok-provider` record from releases
-    # before 2.4.0 still parses forever (push guards and completed-pair reads
-    # re-parse history) and selects the `recommended` profile's model and
-    # effort (operator ruling 2026-09-23: the central runtime owns the model),
-    # but keeps its own transport and authentication: the account route that
-    # carries review material never changes without a reviewed record change.
+    # Routing never reads this policy or its record; they parse forever because
+    # push guards and completed-pair reads re-parse retained configuration. The
+    # optional record names a central profile. A legacy `grok-provider` record
+    # from releases before 2.4.0 selects the `recommended` profile's model and
+    # effort (operator ruling 2026-09-23) but keeps its own transport and
+    # authentication.
     $profileName = 'recommended'; $legacy = $null; $legacyModel = $null; $legacyTransport = $null; $legacyAuthentication = $null
     if ($lines[3] -cmatch '\Agrok-profile (recommended|strong|fast)\z') {
       $profileName = [string]$Matches[1]; $inventoryStart = 4
@@ -357,24 +355,17 @@ function Get-CrgPathOwnership {
   return ,$results.ToArray()
 }
 
-# Capture-time only. The parser must keep accepting legacy `grok-provider`
-# records because push guards and retention re-parse historical
-# configuration; refusing them there would break validation of that history.
-# A new review input is the only point where a candidate record can become
-# governing, so new configuration is steered to `grok-profile` here: a legacy
-# record may persist unchanged but may not be introduced or edited.
+# Capture-time only. The parser keeps decoding Grok settings because push
+# guards and retention re-parse retained configuration; no reviewer acts on
+# them, so no candidate may carry one. A candidate that keeps the settings of
+# its governing configuration is refused as well: releases are not upgraded
+# from one to the next (operator decision 2026-11-28), and accepting inherited
+# settings was withdrawn in review as a path that carries them across releases.
 function Assert-CrgCandidateGrokRecord {
   [CmdletBinding()]
-  param([Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][byte[]]$CandidateConfigBytes,
-    [AllowNull()][AllowEmptyCollection()][byte[]]$GoverningConfigBytes)
+  param([Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][byte[]]$CandidateConfigBytes)
   $candidate = Read-CrgProjectConfigBytes -Bytes $CandidateConfigBytes
-  if ($null -eq $candidate.Grok -or $null -eq $candidate.Grok.LegacyRecord) { return }
-  $unchanged = $false
-  if ($null -ne $GoverningConfigBytes) {
-    $governing = Read-CrgProjectConfigBytes -Bytes $GoverningConfigBytes
-    $unchanged = $null -ne $governing.Grok -and $governing.Grok.LegacyRecord -ceq $candidate.Grok.LegacyRecord
-  }
-  if (-not $unchanged) { throw 'a new or changed grok-provider record is not accepted; name a central profile with grok-profile recommended|strong|fast, or omit the record for recommended' }
+  if (-not [string]::Equals($candidate.ReviewerPolicy, 'default', [StringComparison]::Ordinal)) { throw 'the candidate project configuration names reviewer-policy grok-fallback; the gate has no Grok reviewer and accepts only reviewer-policy default' }
 }
 
 Export-ModuleMember -Function Read-CrgAttachmentBytes, Assert-CrgPrivateStorageLocation, Read-CrgProjectConfigBytes, Get-CrgPathOwnership, Assert-CrgCandidateGrokRecord, Get-CrgGrokProfileTable, Get-CrgGrokProfileHistory, Get-CrgGrokAllowedIdentities

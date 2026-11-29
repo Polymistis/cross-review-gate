@@ -233,7 +233,6 @@ prototype allowance that takes effect while the governing declaration validly
 names `prototype`, and folder allowances that hold in every mode. The governing
 configuration and declaration select the scope; candidate changes never widen
 the current review. Outside the scope every rule in this section stands.
-Legacy per-project installs have no project configuration and keep the ban.
 
 The ban applies only to code unit tests. Live testing, manual checks, ordinary
 program runs, and functional validation remain permitted and important.

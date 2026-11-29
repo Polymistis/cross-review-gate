@@ -90,7 +90,7 @@ function Invoke-CrgPairedStage {
     @{ Module = 'central-context'; Names = @('Read-CrgCentralPreparationSource', 'Read-CrgCentralBlobBytes') },
     @{ Module = 'central-guards'; Names = @('Open-CrgCentralGuardCustody', 'Get-CrgCentralGuardBinding', 'Close-CrgCentralGuardCustody') },
     @{ Module = 'paired-tree'; Names = @('Read-CrgGitTreeBytes') },
-    @{ Module = 'paired-operation'; Names = @('Open-CrgPairedOperationReads', 'Assert-CrgPairedOperationReads', 'Release-CrgPairedOperationReadFiles', 'Close-CrgPairedOperationReads') },
+    @{ Module = 'paired-operation'; Names = @('Open-CrgPairedOperationReads', 'Read-CrgPairedOperationUntrackedListings', 'Assert-CrgPairedOperationFolderCustody', 'Assert-CrgPairedOperationReads', 'Release-CrgPairedOperationReadFiles', 'Close-CrgPairedOperationReads') },
     @{ Module = 'paired-git-operation'; Names = @('Get-CrgPairedGitStageInventory', 'Set-CrgPairedGitPrivateIndex', 'Add-CrgPairedGitPublicPaths', 'Remove-CrgPairedGitIndexPaths') }
   )) { foreach ($name in $item.Names) { $commands[$name] = Get-CrgStageCommand -Runtime $runtime -Module $item.Module -Name $name } }
   $workingReads = $null; $guard = $null; $ownsGuard = -not $pendingStage
@@ -148,11 +148,16 @@ function Invoke-CrgPairedStage {
     foreach ($path in @('.crg-project', 'AGENTS.md', 'CLAUDE.md', 'CROSS-REVIEW-VALUES.md', 'PROJECT-MODE.md', 'PLAN.md', 'History.md') +
         @($source.Config.PrivateDirectories) + @($source.Config.PrivateFiles) + @($config.PrivateDirectories) + @($config.PrivateFiles)) { $null = $privateSelectors.Add($path) }
     $null = & $commands['Get-CrgPathOwnership'] -GoverningConfigBytes $source.ConfigBytes -CandidateConfigBytes $candidateBytes -Paths $selection
+    $publicTracked = (& $commands['Get-CrgPairedGitStageInventory'] @common -Domain public -Kind Tracked).Value
+    $directorySelectors = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($path in @('.crg-project') + @($source.Config.PrivateDirectories) + @($config.PrivateDirectories)) { $null = $directorySelectors.Add($path) }
+    $listings = & $commands['Read-CrgPairedOperationUntrackedListings'] @common -Owner $workingReads -Inventory $commands['Get-CrgPairedGitStageInventory'] -IgnoredPaths @($privateSelectors | ForEach-Object { $_ }) `
+      -PrivateDirectories @($directorySelectors | ForEach-Object { $_ }) -PrivateFiles @($privateSelectors | Where-Object { -not $directorySelectors.Contains($_) })
     $inventories = @{
-      public = (& $commands['Get-CrgPairedGitStageInventory'] @common -Domain public -Kind Tracked).Value
+      public = $publicTracked
       private = $privateInventory
-      untracked = (& $commands['Get-CrgPairedGitStageInventory'] @common -Domain public -Kind Untracked).Value
-      ignored = (& $commands['Get-CrgPairedGitStageInventory'] @common -Domain public -Kind Ignored -Paths @($privateSelectors | ForEach-Object { $_ })).Value
+      untracked = $listings.Untracked
+      ignored = $listings.Ignored
     }
     $allPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $tracked = @{ public = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase); private = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase) }
@@ -214,6 +219,7 @@ function Invoke-CrgPairedStage {
     }
     foreach ($path in $selection) { if (-not $selected.Contains($path)) { throw "selected literal path '$path' has no tracked or eligible untracked leaf" } }
     & $commands['Assert-CrgPairedOperationReads'] -Owner $workingReads
+    if ($listings.Folders.Count -gt 0) { & $commands['Assert-CrgPairedOperationFolderCustody'] -Owner $workingReads -Endpoints $listings.Endpoints }
     & $commands['Assert-CrgPairedOperationReads'] -Owner $Operation.ReadOwner
     & $commands['Release-CrgPairedOperationReadFiles'] -Owner $Operation.ReadOwner
     $writesStarted = $true
@@ -234,6 +240,7 @@ function Invoke-CrgPairedStage {
     foreach ($path in @($source.Config.PrivateDirectories) + @($config.PrivateDirectories)) { $null = $exclusions.Add($path) }
     $null = & $commands['Add-CrgPairedGitPublicPaths'] @common -Paths $publicAdd.ToArray() -PrivateExclusions @($exclusions | ForEach-Object { $_ })
     & $commands['Assert-CrgPairedOperationReads'] -Owner $workingReads
+    if ($listings.Folders.Count -gt 0) { & $commands['Assert-CrgPairedOperationFolderCustody'] -Owner $workingReads -Endpoints $listings.Endpoints }
     $after = Get-CrgPairedStageIndexState -Operation $Operation
     if ($after.public.State -cne 'present' -or $after.private.State -cne 'present') { throw 'staging completed Git writes but cannot acquire both resulting indexes' }
     return [pscustomobject]@{ PublicPaths = $publicAdd.ToArray(); PublicRemovedPaths = $publicRemove.ToArray()

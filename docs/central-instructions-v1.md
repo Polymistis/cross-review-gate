@@ -7,16 +7,14 @@ instruction merge, review bypass or private-index reset belongs to this module.
 
 ## Reviewed discovery
 
-`New-CrgCentralInstructionDiscoveryBytes -RuntimeStore -PlanPath [-HistoryPath]
-[-Previous|-Legacy]` returns a canonical LF section bounded by
+`New-CrgCentralInstructionDiscoveryBytes -RuntimeStore -PlanPath [-HistoryPath]`
+returns a canonical LF section bounded by
 `<!-- crg-central-discovery v1 BEGIN -->` and
 `<!-- crg-central-discovery v1 END -->`. The section identifies the stable
 `<runtime-store>/launcher.ps1`, `.crg-project/project.conf`, an explicit private
 plan path and, when the project keeps one, an explicit private history path.
 A private history document is optional: without `-HistoryPath` the section omits
-the `Private history:` record and every other byte stays the same. `-Previous`
-and `-Legacy` require `-HistoryPath` and refuse without it, because every
-deployed earlier section carried a history record. Normal
+the `Private history:` record and every other byte stays the same. Normal
 consumers select `PLAN.md` and, when present, `History.md`; custom
 paths are explicit document pointers, not roles inferred from description prose.
 The section names the central Open/Stage/Commit/Resume workflow and automatic
@@ -29,7 +27,7 @@ The host owns protected execution while retaining project-specific locks and sta
 Consumer preparation places this same section in both root instruction files
 before review. The generator does not edit files. `Assert-CrgCentralInstructionDiscovery
 -Operation -CapturedInput` requires exactly one canonical matching section in
-each actual captured private blob, an accepted edition, with both root files carrying
+each actual captured private blob, with both root files carrying
 the same one. The plan document, and the history document when the section
 names one, must be regular private tree leaves with explicit configured roles.
 A section without a history record requires no history document or role; a
@@ -59,20 +57,7 @@ under instruction custody. Ordinary paired commits do not require working bytes
 to match staged instructions during this precheck.
 
 Opening a project never
-injects a missing section or upgrades instruction prose merely because a new
-central runtime was activated. Exact accepted bytes include the current host/client
-section, the preceding escalation section (`-Previous`), and the earlier baseline
-section (`-Legacy`). Both deployed older forms report the edition `previous`.
-Every deployed older form carries a history record, so a section without one is
-accepted only in the current edition; dropping the record adopts the current
-section in the same reviewed Commit.
-Central migration therefore leaves attached projects working; Open reports
-`DiscoverySection` as `previous` with the
-instruction to adopt the current section in both root files with the next
-Commit. Adoption is an ordinary edit of both files, staged and carried by a
-reviewed Commit; nothing rewrites root instructions automatically. Preserving the
-deployed forms avoids requiring a project rewrite before the project can launch
-the corrected gate. Unrecognized or edited sections still refuse.
+injects a missing section. Unrecognized or edited sections refuse.
 
 ## Initial materialization
 
@@ -108,8 +93,7 @@ Each root file has an independent baseline. Resolve the referenced immutable
 receipt and actual private tree/blob before comparing working contents. Baseline
 metadata alone cannot invent old bytes or establish a review PASS. The receipt
 must bind the same attachment, public worktree/Git directory and private
-database/ref. Historical runtime activation does not rewrite the baseline or
-recompile an older receipt with a newly selected compiler.
+database/ref.
 
 `Sync-CrgCentralInstructions -Operation` runs during ordinary Open after current
 completed-pair admission. For each file:
@@ -123,10 +107,8 @@ completed-pair admission. For each file:
 | Working bytes exactly equal the recorded old approved baseline | Publish current approved bytes; advance that file's baseline after exact readback. |
 | Any other working bytes | Preserve edits and the preceding baseline; report `working-edits-preserved`. |
 
-No existing file needs rewriting during a central runtime upgrade that keeps
-the canonical discovery section bytes.
 The result is a per-file array containing `Path`, `State`, `Changed` and
-`Discovery` (the accepted edition, `current` or `previous`).
+`Discovery` (the accepted edition).
 
 ## Write custody and interrupted operations
 

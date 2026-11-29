@@ -292,12 +292,20 @@ at the same private-classified path conflicts with the deletion and refuses befo
 migration writes; required configuration deletion likewise refuses rather than
 being restored. Tree directory entries are not deletion paths. Newly classified,
 untracked private files are captured
-from the working tree. Working files and prior published history are untouched.
+from the working tree. A folder Git lists as one record in place of its files
+(a nested repository or linked work folder) is compared with the private
+paths as `-Stage` compares it (`docs/private-governance-v1.md`): it refuses
+when it overlaps a private directory or is a proper ancestor of a private
+file's name, and is otherwise left out. The comparison uses the same folder
+identity, custody, second listing and checks before and after the index
+writes, and the folders entered stay held until the operation closes. Attach
+reads only the listings of the private paths, which return a folder at or
+under a private path only: a folder above a private path is not compared,
+and private files inside it that no index holds are not discovered. Working
+files and prior published history are untouched.
 Unrelated preexisting staged software changes refuse admission and remain
 preserved; Attach does not include an unrelated application candidate. The staged
-configuration must equal the captured root configuration. Installed payload
-retirement requires separate exact provenance; private classification alone does
-not establish ownership of an old installed runtime.
+configuration must equal the captured root configuration.
 
 The returned operation contains `OriginalRuntime`, `Runtime`, `ProjectContext`,
 `OperationLock`, `ReadOwner`, `GitExecutableOwner`, `GuardCustody`,
@@ -317,7 +325,7 @@ Attach can repeat the same proposal before a handoff exists. Resume requires the
 durable handoff, independently retained receipt, actual state validation and a
 fresh review under the retained bootstrap runtime.
 
-An ABI 2 `Stage -Paths` request can update explicitly selected private paths after
+A `Stage -Paths` request can update explicitly selected private paths after
 an Attach failure and before any handoff or activation. Pending staging requires
 the exact existing proposal, private namespace, fixed public/private indexes,
 association state and guard custody. New-database proposals require both exact

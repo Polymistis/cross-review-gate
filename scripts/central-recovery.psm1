@@ -15,9 +15,9 @@ function Write-CrgCentralRecoveryEvidence {
   foreach ($attempt in $Review.ReviewAttempts) {
     $leaf = [IO.Path]::GetFileName($attempt.Directory)
     if (-not [string]::Equals([IO.Path]::GetDirectoryName($attempt.Directory), $expectedRoot, [StringComparison]::Ordinal) -or
-        $leaf -cnotmatch '\Aleg-[12]-attempt-[123]-[0-9a-f]{32}\z' -or
-        -not ([string]::Equals($attempt.ActualProvider, 'codex', [StringComparison]::Ordinal) -or [string]::Equals($attempt.ActualProvider, 'claude', [StringComparison]::Ordinal) -or
-              [string]::Equals($attempt.ActualProvider, 'grok', [StringComparison]::Ordinal)) -or $attempt.ObservedExit -notin @(0, 4)) { throw 'recovery attempt is not current owned evidence' }
+        $leaf -cnotmatch '\Aleg-[12]-attempt-[12]-[0-9a-f]{32}\z' -or
+        -not ([string]::Equals($attempt.ActualProvider, 'codex', [StringComparison]::Ordinal) -or [string]::Equals($attempt.ActualProvider, 'claude', [StringComparison]::Ordinal)) -or
+        $attempt.ObservedExit -notin @(0, 4)) { throw 'recovery attempt is not current owned evidence' }
     foreach ($digest in @($attempt.TranscriptSha256, $attempt.VerdictSha256, $attempt.ExhaustionSha256)) {
       if ($digest -cnotmatch '\A(?:[0-9a-f]{64}|-)\z') { throw 'recovery attempt has an invalid evidence digest' }
     }

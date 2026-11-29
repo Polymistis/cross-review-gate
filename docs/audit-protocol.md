@@ -41,7 +41,7 @@ Claude backend:
 
 Shared:
 - `scripts/review-liveness.psm1` (the one reviewer heartbeat, stall threshold
-  and duration stamp both wrappers and the Grok adapter import; review
+  and duration stamp both wrappers import; review
   infrastructure, so the release payload carries it beside the wrappers)
 - `scripts/review-common.ps1` (the shared review-feedback,
   verdict-classifier, consistency-document,
@@ -485,7 +485,7 @@ is the backend opposite the declared `-AuthoringAgent`; a change to
 `scripts/paired-review-session.psm1`, which holds these rules, runs two
 review legs, the first preferring Codex and the second Claude, and each leg
 needs its own passing review; positively identified exhaustion moves a leg's
-review to the other backend and then, where configured, to Grok.
+review to the other backend.
 
 **Cadence: ON-DEMAND, not routine.** The Claude backend consumes
 subscription tokens noticeably, and the audit is supposed to be

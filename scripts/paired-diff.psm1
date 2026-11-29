@@ -313,7 +313,8 @@ function New-CrgPairedInputSnapshot {
   param([Parameter(Mandatory = $true)][object]$CapturedInput,
     [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][byte[]]$RuntimeTemplateBytes,
     [Parameter(Mandatory = $true)][string]$TempParent,
-    [ValidatePattern('(?-i)\A(?:paired-v1|first-attachment-v1)\z')][string]$PreparedOrigin = 'paired-v1')
+    [ValidatePattern('(?-i)\A(?:paired-v1|first-attachment-v1)\z')][string]$PreparedOrigin = 'paired-v1',
+    [AllowNull()][Microsoft.Win32.SafeHandles.SafeFileHandle]$ExpectedTempParentHandle = $null)
   if ($null -eq $CapturedInput -or $CapturedInput.Schema -ne 1 -or $CapturedInput.HasChanges -isnot [bool] -or
       ($PreparedOrigin -ceq 'paired-v1' -and -not $CapturedInput.HasChanges)) { throw 'snapshot requires captured input eligible for the explicit review origin' }
   $readName = if ($PreparedOrigin -ceq 'paired-v1') { 'Read-CrgPreparedPairBundleBytes' } else { 'Read-CrgPreparedFirstAttachmentBundleBytes' }
@@ -337,6 +338,13 @@ function New-CrgPairedInputSnapshot {
   try {
     Initialize-CrgAttributeNeutralNative
     $parent = Enter-CrgAttributeNeutralDirectoryChain -Path $parentPath -Pins $custody.DirectoryPins -DenyLeafRename
+    if ($null -ne $ExpectedTempParentHandle) {
+      if ($ExpectedTempParentHandle.IsInvalid -or $ExpectedTempParentHandle.IsClosed -or
+          -not [CrgAttributeNeutral.NativeV1]::IsOrdinaryDirectory($ExpectedTempParentHandle) -or
+          -not [CrgAttributeNeutral.NativeV1]::SameIdentity($parent.Handle, $ExpectedTempParentHandle)) {
+        throw 'snapshot temporary parent handle identity differs from the retained private scratch directory'
+      }
+    }
     $leaf = 'crg-paired-input-' + [guid]::NewGuid().ToString('N')
     $root = New-CrgPairedSnapshotOwnedDirectory -Custody $custody -Parent $parent -Leaf $leaf -Path (Join-Path $parent.Path $leaf) -Label 'owned paired input root'
     $snapshot = [pscustomobject]@{
@@ -391,14 +399,38 @@ function New-CrgPairedInputSnapshot {
   }
 }
 
+# Do not pass the attempt directory as TempParent: the session holds it open,
+# so snapshot custody cannot pin it (Win32 error 32, found by a live gate run
+# on 2026-09-27). The snapshot creates, owns and removes its own uniquely named
+# root under the parent, so a caller-created directory under TEMP suffices.
 function New-CrgPairedProviderSnapshot {
   [CmdletBinding()]
   param([Parameter(Mandatory = $true)][object]$InputBundle,
     [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][byte[]]$RuntimeTemplateBytes,
     [Parameter(Mandatory = $true)][string]$TempParent,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|grok)\z', Options = 'None')][string]$Backend,
-    [ValidatePattern('(?-i)\A(?:paired-v1|first-attachment-v1)\z')][string]$PreparedOrigin = 'paired-v1')
-  if ($null -eq $InputBundle -or $InputBundle.Schema -ne 1 -or -not [System.Linq.Enumerable]::Contains([string[]]@('codex', 'claude', 'grok'), [string]$Backend, [StringComparer]::Ordinal)) { throw 'provider snapshot requires validated paired input and a canonical provider' }
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|gemini)\z', Options = 'None')][string]$Backend,
+    [ValidatePattern('(?-i)\A(?:paired-v1|first-attachment-v1)\z')][string]$PreparedOrigin = 'paired-v1',
+    [AllowNull()][System.Collections.IDictionary]$GeminiRuntimePaths = $null,
+    [AllowNull()][Microsoft.Win32.SafeHandles.SafeFileHandle]$ExpectedTempParentHandle = $null)
+  if ($null -eq $InputBundle -or $InputBundle.Schema -ne 1 -or -not [System.Linq.Enumerable]::Contains([string[]]@('codex', 'claude', 'gemini'), [string]$Backend, [StringComparer]::Ordinal)) { throw 'provider snapshot requires validated paired input and a canonical provider' }
+  $isGemini = [string]::Equals($Backend, 'gemini', [StringComparison]::Ordinal)
+  if ($isGemini) {
+    if ($null -eq $GeminiRuntimePaths) { throw 'Gemini provider snapshot requires runtime-owned harness paths' }
+    foreach ($key in @('PowerShellExe', 'McpServerScript', 'HookScript', 'AgentSystemPrompt')) {
+      if ($GeminiRuntimePaths[$key] -isnot [string] -or [string]::IsNullOrWhiteSpace($GeminiRuntimePaths[$key])) { throw "Gemini provider snapshot requires '$key'" }
+      $val = [string]$GeminiRuntimePaths[$key]
+      if ($val.Contains([char]0)) { throw "Gemini provider snapshot value '$key' contains NUL" }
+      if (-not [string]::Equals($key, 'AgentSystemPrompt', [StringComparison]::Ordinal)) {
+        if ($val -cnotmatch '\A[A-Za-z]:\\' -or $val.Contains('/') -or $val.Contains('"') -or $val -match '[\x00-\x1f\x7f]' -or
+            -not [string]::Equals([IO.Path]::GetFullPath($val), $val, [StringComparison]::OrdinalIgnoreCase) -or
+            -not [IO.File]::Exists($val) -or (([IO.File]::GetAttributes($val) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+          throw "Gemini runtime harness path '$key' must be an ordinary canonical local file without quotes"
+        }
+      }
+    }
+  } elseif ($null -ne $GeminiRuntimePaths) {
+    throw 'GeminiRuntimePaths is accepted only for the gemini backend'
+  }
   # Transfer already captured bytes; no Git objects or preceding approval are
   # synthesized. The shared materializer revalidates the complete bundle.
   $transfer = [pscustomobject]@{
@@ -408,7 +440,7 @@ function New-CrgPairedProviderSnapshot {
     Indexes = @{ public = [pscustomobject]@{ TreeBytes = $InputBundle.TreeBuffers.public }; private = [pscustomobject]@{ TreeBytes = $InputBundle.TreeBuffers.private } }
     ContextBlobBuffers = $InputBundle.ContextBlobBuffers
   }
-  $snapshot = New-CrgPairedInputSnapshot -CapturedInput $transfer -RuntimeTemplateBytes $RuntimeTemplateBytes -TempParent $TempParent -PreparedOrigin $PreparedOrigin
+  $snapshot = New-CrgPairedInputSnapshot -CapturedInput $transfer -RuntimeTemplateBytes $RuntimeTemplateBytes -TempParent $TempParent -PreparedOrigin $PreparedOrigin -ExpectedTempParentHandle $ExpectedTempParentHandle
   try {
     # The governing template names this canonical path. Project the already
     # validated envelope only into the provider copy, leaving the parent input's
@@ -416,7 +448,7 @@ function New-CrgPairedProviderSnapshot {
     $root = $snapshot.Custody.OwnedDirectories[0]
     $evidence = New-CrgPairedSnapshotOwnedDirectory -Custody $snapshot.Custody -Parent $root -Leaf 'CODEX_REVIEW_EVIDENCE' -Path (Join-Path $root.Path 'CODEX_REVIEW_EVIDENCE') -Label 'paired canonical consistency evidence'
     $null = New-CrgOwnedBinaryFile -Custody $snapshot.Custody -Parent $evidence -Leaf 'PLAN-CONSISTENCY.txt' -Bytes $InputBundle.Buffers['PLAN-CONSISTENCY-REPORT.md'] -ExpectedSha256 $InputBundle.Metadata.BufferDigests['PLAN-CONSISTENCY-REPORT.md']
-    if ([string]::Equals($Backend, 'codex', [StringComparison]::Ordinal) -or [string]::Equals($Backend, 'grok', [StringComparison]::Ordinal)) {
+    if ([string]::Equals($Backend, 'codex', [StringComparison]::Ordinal)) {
       $frame = @(
         '# Reviewer working root (trusted - wrapper-generated)', '',
         'Role: adversarial code reviewer only. Authoritative instructions are the delivered review prompt and this runtime-owned file.',
@@ -428,6 +460,143 @@ function New-CrgPairedProviderSnapshot {
       $sha = [Security.Cryptography.SHA256]::Create()
       try { $digest = ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant() } finally { $sha.Dispose() }
       $null = New-CrgOwnedBinaryFile -Custody $snapshot.Custody -Parent $root -Leaf 'AGENTS.md' -Bytes $bytes -ExpectedSha256 $digest
+    } elseif ($isGemini) {
+      if ($root.Path.Contains('"') -or $root.Path -match '[\x00-\x1f\x7f]') { throw 'Gemini snapshot root path contains prohibited quoting or control characters' }
+      # Shared producer/consumer ceiling: each domain tree listing is bounded to
+      # 16 MiB (Read-CrgCentralTreeBytes); compact line-oriented records expand a
+      # >=55-byte ls-tree record by at most 93/55 (<1.70x) for files and shrink
+      # explicit empty directories (<1.0x), so every valid prepared pair fits
+      # strictly below 64 MiB (67108864 bytes).
+      $maxInventoryBytes = 67108864
+      $rootPrefix = $root.Path + '\'
+      $nonEmptyParents = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+      $inventoryList = New-Object 'System.Collections.Generic.List[object]'
+      foreach ($record in $snapshot.Custody.ControlFiles) {
+        if (-not $record.Path.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw 'snapshot control file lies outside the provider root' }
+        $relPath = $record.Path.Substring($rootPrefix.Length).Replace('\', '/')
+        $inventoryList.Add([pscustomobject]@{ Path = $relPath; Length = [long]$record.ExpectedLength; Sha256 = [string]$record.ExpectedSha256 })
+        $slash = $relPath.LastIndexOf([char]'/')
+        if ($slash -gt 0) { $null = $nonEmptyParents.Add($relPath.Substring(0, $slash)) }
+      }
+      $ownedDirPaths = New-Object 'System.Collections.Generic.List[string]'
+      foreach ($dirRec in $snapshot.Custody.OwnedDirectories) {
+        if ([string]::Equals($dirRec.Path, $root.Path, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not $dirRec.Path.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw 'snapshot owned directory lies outside the provider root' }
+        $relDir = $dirRec.Path.Substring($rootPrefix.Length).Replace('\', '/')
+        $ownedDirPaths.Add($relDir)
+        $slash = $relDir.LastIndexOf([char]'/')
+        if ($slash -gt 0) { $null = $nonEmptyParents.Add($relDir.Substring(0, $slash)) }
+      }
+      $emptyDirs = New-Object 'System.Collections.Generic.List[string]'
+      foreach ($relDir in $ownedDirPaths) {
+        if (-not $nonEmptyParents.Contains($relDir)) { $emptyDirs.Add($relDir) }
+      }
+      $sortedInventory = $inventoryList.ToArray()
+      if ($sortedInventory.Length -gt 1) {
+        [Array]::Sort($sortedInventory, [Comparison[object]]{
+          param($left, $right)
+          return [StringComparer]::Ordinal.Compare([string]$left.Path, [string]$right.Path)
+        })
+      }
+      $sortedEmptyDirs = $emptyDirs.ToArray()
+      if ($sortedEmptyDirs.Length -gt 1) {
+        [Array]::Sort($sortedEmptyDirs, [StringComparer]::Ordinal)
+      }
+      $agentsDir = New-CrgPairedSnapshotOwnedDirectory -Custody $snapshot.Custody -Parent $root -Leaf '.agents' -Path (Join-Path $root.Path '.agents') -Label 'Gemini reviewer harness root'
+      $agentsSub = New-CrgPairedSnapshotOwnedDirectory -Custody $snapshot.Custody -Parent $agentsDir -Leaf 'agents' -Path (Join-Path $agentsDir.Path 'agents') -Label 'Gemini reviewer agent directory'
+      $reviewerDir = New-CrgPairedSnapshotOwnedDirectory -Custody $snapshot.Custody -Parent $agentsSub -Leaf 'crg-reviewer' -Path (Join-Path $agentsSub.Path 'crg-reviewer') -Label 'Gemini reviewer custom agent directory'
+      $pluginsDir = New-CrgPairedSnapshotOwnedDirectory -Custody $snapshot.Custody -Parent $agentsDir -Leaf 'plugins' -Path (Join-Path $agentsDir.Path 'plugins') -Label 'Gemini reviewer plugins directory'
+      $crgPluginDir = New-CrgPairedSnapshotOwnedDirectory -Custody $snapshot.Custody -Parent $pluginsDir -Leaf 'crg' -Path (Join-Path $pluginsDir.Path 'crg') -Label 'Gemini reviewer isolated MCP plugin directory'
+      $utf8NoBom = [Text.UTF8Encoding]::new($false, $true)
+      $invSb = New-Object System.Text.StringBuilder
+      [void]$invSb.Append("crg-gemini-snapshot-inventory v1`n")
+      [void]$invSb.Append('root ').Append($root.Path).Append("`n")
+      foreach ($item in $sortedInventory) {
+        [void]$invSb.Append('file ').Append($item.Length.ToString([Globalization.CultureInfo]::InvariantCulture)).Append(' ').Append($item.Sha256).Append(' ').Append($item.Path).Append("`n")
+      }
+      foreach ($dirPath in $sortedEmptyDirs) {
+        [void]$invSb.Append('dir ').Append($dirPath).Append("`n")
+      }
+      $inventoryBytes = $utf8NoBom.GetBytes($invSb.ToString())
+      $invSb = $null
+      if ($inventoryBytes.Length -gt $maxInventoryBytes) {
+        throw 'Gemini snapshot inventory exceeds the shared 64 MiB producer/consumer bound'
+      }
+      $inventoryPath = Join-Path $agentsDir.Path 'snapshot-inventory.txt'
+      $agentBody = ([string]$GeminiRuntimePaths['AgentSystemPrompt']).Replace("`r`n", "`n").TrimEnd()
+      # tools: [finish] omits every built-in filesystem/shell/web tool while keeping
+      # a non-empty list (agy treats an empty tools list as unrestricted defaults).
+      # inheritMcp: false plus an isolated local plugin loads only the pinned
+      # crg/search MCP server and prevents global or ambient MCP servers from loading.
+      $agentMd = @(
+        '---',
+        'name: crg-reviewer',
+        'description: Read-only adversarial reviewer for cross-review-gate.',
+        'excludeDefaultComponents: true',
+        'inheritCustomizations: false',
+        'inheritMcp: false',
+        'plugins:',
+        '  - ../../plugins/crg',
+        'hooks:',
+        '  - ../../hooks.json',
+        'tools:',
+        '  - finish',
+        'mainAgent: true',
+        'subagent: false',
+        'commandExecutionPolicy: off',
+        '---',
+        $agentBody
+      ) -join "`n"
+      $psPath = [string]$GeminiRuntimePaths['PowerShellExe']
+      $hookPath = [string]$GeminiRuntimePaths['HookScript']
+      $mcpPath = [string]$GeminiRuntimePaths['McpServerScript']
+      $sha = [Security.Cryptography.SHA256]::Create()
+      try {
+        $inventoryDigest = ([BitConverter]::ToString($sha.ComputeHash($inventoryBytes))).Replace('-', '').ToLowerInvariant()
+        $hooksObj = [ordered]@{
+          'crg-readonly-guard' = [ordered]@{
+            PreToolUse = @(
+              [ordered]@{
+                matcher = '.*'
+                hooks = @(
+                  [ordered]@{
+                    type = 'command'
+                    command = ('"' + $psPath + '" -NoProfile -ExecutionPolicy Bypass -File "' + $hookPath + '"')
+                    timeout = 15
+                  }
+                )
+              }
+            )
+          }
+        }
+        # Plugin name 'crg' + server name 'search' namespaces tools as
+        # mcp_crg_search_<tool> and permission scope mcp(crg_search/*).
+        $pluginManifestObj = [ordered]@{ name = 'crg' }
+        $mcpObj = [ordered]@{
+          mcpServers = [ordered]@{
+            search = [ordered]@{
+              command = $psPath
+              args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $mcpPath, '-ReviewRoot', $root.Path, '-InventoryPath', $inventoryPath, '-InventorySha256', $inventoryDigest)
+              tools = [ordered]@{
+                read_file = [ordered]@{ eager = $true }
+                grep_files = [ordered]@{ eager = $true }
+                list_files = [ordered]@{ eager = $true }
+              }
+            }
+          }
+        }
+        $harnessFiles = @(
+          @{ Parent = $agentsDir; Leaf = 'snapshot-inventory.txt'; Bytes = $inventoryBytes; Digest = $inventoryDigest },
+          @{ Parent = $reviewerDir; Leaf = 'agent.md'; Bytes = $utf8NoBom.GetBytes($agentMd + "`n"); Digest = $null },
+          @{ Parent = $agentsDir; Leaf = 'hooks.json'; Bytes = $utf8NoBom.GetBytes((ConvertTo-Json -InputObject $hooksObj -Depth 12).Replace("`r`n", "`n") + "`n"); Digest = $null },
+          @{ Parent = $crgPluginDir; Leaf = 'plugin.json'; Bytes = $utf8NoBom.GetBytes((ConvertTo-Json -InputObject $pluginManifestObj -Depth 4).Replace("`r`n", "`n") + "`n"); Digest = $null },
+          @{ Parent = $crgPluginDir; Leaf = 'mcp_config.json'; Bytes = $utf8NoBom.GetBytes((ConvertTo-Json -InputObject $mcpObj -Depth 12).Replace("`r`n", "`n") + "`n"); Digest = $null }
+        )
+        foreach ($hf in $harnessFiles) {
+          $digest = if ($null -ne $hf.Digest) { $hf.Digest } else { ([BitConverter]::ToString($sha.ComputeHash($hf.Bytes))).Replace('-', '').ToLowerInvariant() }
+          $null = New-CrgOwnedBinaryFile -Custody $snapshot.Custody -Parent $hf.Parent -Leaf $hf.Leaf -Bytes $hf.Bytes -ExpectedSha256 $digest
+        }
+      } finally { $sha.Dispose() }
     }
     $snapshot | Add-Member -NotePropertyName ProviderBackend -NotePropertyValue $Backend
     Assert-CrgPairedInputSnapshot -Snapshot $snapshot

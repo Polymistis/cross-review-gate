@@ -125,11 +125,9 @@ index copy (CrgCentralIndexCopy) and history control file
 executable lease (CrgProjectAdmissionOwners), private initialization's
 directory pins (CrgPrivateInitializationPins) and the paired diff's
 attribute-neutral context (CrgAttributeNeutralCustody). The launcher's runtime
-owners are kept at both ends, because an installed launcher's bytes stay fixed
-across activations while a newer launcher can still select an older compatible
-release: the release-local `Invoke-CrgCentralOperation` adds them as
-CrgCentralRuntimeOwners through the context's `RetainFailure` callback, and
-the launcher keeps them until its process ends when the failure it receives
+owners are kept at both ends: the release-local `Invoke-CrgCentralOperation`
+adds them as CrgCentralRuntimeOwners through the context's `RetainFailure`
+callback, and the launcher keeps them until its process ends when the failure it receives
 carries one of those markers.
 The marker travels on the exception or an inner exception of it. The paired
 diff capture (`Get-CrgPairedGitDiffEvidence`) reports failure as a result
@@ -204,9 +202,8 @@ commit stays reachable through the pair's own result-only ref: directly for an
 unchanged public side, as the sole parent of a changed result.
 Internal
 closed dispatch constructs no persisted completion pointer and supplies no
-approval authority. Prior runtime IDs may differ after an approved upgrade;
-predecessor identity checks do not replay historical provider execution or claim
-the older runtime is currently retained. Full reads require the receipt's exact
+approval authority. Predecessor identity checks do not replay historical
+provider execution. Full reads require the receipt's exact
 retained runtime/template. No fake ordinary parent or previous receipt adapts
 the first-origin record into the ordinary schema.
 

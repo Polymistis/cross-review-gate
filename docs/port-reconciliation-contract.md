@@ -81,6 +81,5 @@ steps around it, never the review wait.) A slice may port such budgets
 verbatim; it may not invent new ones without amending this contract first.
 
 **Versioning.** The reconciled line releases as v2.0.0 through the
-migration's versioning slice (VERSION stamp, upgrade mode, per-file hash
-manifest with refuse-on-local-drift). No consuming project re-vendors before
-that slice lands.
+migration's versioning slice (VERSION stamp, per-file hash
+manifest with refuse-on-local-drift).

@@ -41,11 +41,6 @@ work:
   codex CLI streams an event record per action into them already; a
   working pass grows its file, a stalled one does not.
 - claude: the streamed output file introduced by mechanism 2 below.
-- grok (central paired reviews): the CLI transport's per-pass
-  `streaming-messages-json` response file in the private attempt directory,
-  mapped to the Grok root process. The API transport is one non-streaming
-  request whose body arrives only at the end, so it runs the timer beat:
-  visible waiting with no stall inference.
 
 Sampling is PER FILE, never aggregate: codex passes run concurrently, and
 an aggregate delta stays nonzero while any one pass works -- hiding a
@@ -94,16 +89,12 @@ the escalation itself).
 The C# heartbeat helper is extended under a NEW versioned type name (a
 loaded type can never be redefined in-process). Since 2.4.4 it lives once,
 with the threshold resolver and the duration stamp, in
-`scripts/review-liveness.psm1`, which the Codex and Claude wrappers and the
-Grok adapter import; the earlier per-wrapper mirrored copies are gone. The
+`scripts/review-liveness.psm1`, which the Codex and Claude wrappers
+import; the earlier per-wrapper mirrored copies are gone. The
 module is review infrastructure: the retained payload of the release
 selected for the operation (for Resume, the release recorded in the
 handoff) carries it beside the wrappers, so a candidate edit to it never
-watches its own review. Grok
-passes follow the same rule as the others: the adapter's former 128-turn
-cap and one-hour CLI and API deadlines were removed in 2.4.4, and Grok
-liveness logs are retained per pass as
-`<stem>.pass-<n>.liveness.jsonl` in the private attempt directory.
+watches its own review.
 
 ### 2. Claude stream-visible output (the reviewer's activity transcript)
 
@@ -145,7 +136,7 @@ the flag to satisfy the combined print/stream/verbose contract. Stdout is redire
 
 ### 3. Effectiveness measurement and reviewer audits
 
-- Each reviewer host (both wrappers and the Grok adapter) stamps
+- Each reviewer host (both wrappers) stamps
   `REVIEW-DURATION-SECS:` in the verdict identity
   header block: one line, a base-10 NON-NEGATIVE INTEGER, the FLOOR of
   the invocation's wall-clock seconds (launch of the review children to
