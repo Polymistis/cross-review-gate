@@ -1,14 +1,7 @@
 # Review feedback v1: the non-blocking findings notice and the PASS line
 
-Audit source: a consumer project's corrective audit of 2026-10-07. It
-found that NOTE findings were not kept anywhere a later session would see
-them, that findings raised against a file were not shown to the next review
-of that file, and that a gate PASS was being read as approval of target
-behaviour or deployment. Section 3 answers the first: a review is for the
-session that submitted the change, so its findings are shown to that
-session and none is recorded as work for a later session. Section 2 says
-why the second stays so, and section 4 covers the third. The review prompt's change-propagation
-duties are separate and documented where they live.
+This document describes how a submitting session receives its review findings
+and what the PASS line establishes.
 
 ## Scope
 
@@ -51,7 +44,7 @@ finding lines exactly as
 the verdict classifier (`Get-VerdictExitCode`) counts them. The verdict text is
 split at line feeds only; one CR before a line feed is the line ending, and
 any other CR is part of its line. A finding line starts at column one with
-the exact, case-sensitive prefix `QUALITY:` (or legacy `NON-BLOCKER:`) or
+the exact, case-sensitive prefix `QUALITY:` or
 `NOTE:`; its indented explanation stays in the verdict file. Lines are never
 trimmed. A line that repeats an earlier one exactly (compared character by
 character, so a line differing only in letter case or trailing white space

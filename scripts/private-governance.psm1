@@ -1,4 +1,5 @@
 # Byte-buffer parsing and literal ownership only; no filesystem or commit authority.
+$script:CrgGovernanceUtf8 = [Text.UTF8Encoding]::new($false, $true)
 
 function Read-CrgGovernanceRecords {
   param([AllowNull()][byte[]]$Bytes, [int]$Maximum, [string]$Label)
@@ -9,8 +10,7 @@ function Read-CrgGovernanceRecords {
   foreach ($value in $Bytes) {
     if (($value -lt 32 -and $value -ne 10) -or $value -eq 127) { throw "$Label contains a prohibited control byte" }
   }
-  $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
-  try { $text = $utf8.GetString($Bytes) } catch { throw "$Label is not strict UTF-8" }
+  try { $text = $script:CrgGovernanceUtf8.GetString($Bytes) } catch { throw "$Label is not strict UTF-8" }
   [string[]]$records = $text.Substring(0, $text.Length - 1) -split "`n", 0
   if (@($records | Where-Object { $_.Length -eq 0 }).Count -ne 0) { throw "$Label contains a blank record" }
   return ,$records
@@ -275,19 +275,20 @@ function Read-CrgProjectConfigBytes {
 }
 
 function Add-CrgOwnershipSpelling {
-  param([string]$Path, [System.Collections.Generic.Dictionary[string,string]]$Spellings)
+  param([string]$Path, [System.Collections.Generic.Dictionary[string,string]]$Spellings, [switch]$CollectPrefixes)
   Assert-CrgGovernancePath -Path $Path
-  $utf8 = New-Object Text.UTF8Encoding($false, $true)
-  try { $null = $utf8.GetByteCount($Path) } catch { throw 'ownership path is not representable as strict UTF-8' }
-  $prefixes = New-Object 'System.Collections.Generic.List[string]'
+  try { $null = $script:CrgGovernanceUtf8.GetByteCount($Path) } catch { throw 'ownership path is not representable as strict UTF-8' }
+  if ($CollectPrefixes) { $prefixes = [System.Collections.Generic.List[string]]::new() }
   $prefix = ''
   foreach ($part in @($Path -split '/', 0)) {
     if ($prefix.Length -eq 0) { $prefix = $part } else { $prefix += '/' + $part }
-    if ($Spellings.ContainsKey($prefix) -and -not [string]::Equals($Spellings[$prefix], $prefix, [StringComparison]::Ordinal)) { throw "ownership path '$Path' has a Windows path or prefix case alias" }
-    if (-not $Spellings.ContainsKey($prefix)) { $Spellings.Add($prefix, $prefix) }
-    $prefixes.Add($prefix)
+    $previous = $null
+    if ($Spellings.TryGetValue($prefix, [ref]$previous)) {
+      if (-not [string]::Equals($previous, $prefix, [StringComparison]::Ordinal)) { throw "ownership path '$Path' has a Windows path or prefix case alias" }
+    } else { $Spellings.Add($prefix, $prefix) }
+    if ($CollectPrefixes) { $prefixes.Add($prefix) }
   }
-  return ,$prefixes.ToArray()
+  if ($CollectPrefixes) { return ,$prefixes.ToArray() }
 }
 
 function Read-CrgOwnershipInventory {
@@ -297,13 +298,13 @@ function Read-CrgOwnershipInventory {
   $privateFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
   foreach ($path in @($Config.PrivateFiles) + $MandatoryFiles) { $null = $privateFiles.Add($path) }
   foreach ($path in $Config.PrivateDirectories) {
-    $prefixes = Add-CrgOwnershipSpelling -Path $path -Spellings $Spellings
+    $prefixes = Add-CrgOwnershipSpelling -Path $path -Spellings $Spellings -CollectPrefixes
     foreach ($prefix in $prefixes) { $null = $directories.Add($prefix) }
   }
   $filePaths = @($privateFiles) + @($Config.Roles | ForEach-Object { $_.Path })
   if ($null -ne $Config.ConsistencyDocument) { $filePaths += $Config.ConsistencyDocument.Path }
   foreach ($path in $filePaths) {
-    $prefixes = Add-CrgOwnershipSpelling -Path $path -Spellings $Spellings
+    $prefixes = Add-CrgOwnershipSpelling -Path $path -Spellings $Spellings -CollectPrefixes
     for ($i = 0; $i -lt $prefixes.Count - 1; $i++) { $null = $directories.Add($prefixes[$i]) }
     $null = $files.Add($path)
   }
@@ -325,14 +326,16 @@ function Get-CrgPathOwnership {
     [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][byte[]]$CandidateConfigBytes,
     [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][string[]]$Paths)
   $governing = Read-CrgProjectConfigBytes -Bytes $GoverningConfigBytes
-  $candidate = Read-CrgProjectConfigBytes -Bytes $CandidateConfigBytes
+  $sameConfig = $null -ne $CandidateConfigBytes -and [Linq.Enumerable]::SequenceEqual($GoverningConfigBytes, $CandidateConfigBytes)
+  if (-not $sameConfig) { $candidate = Read-CrgProjectConfigBytes -Bytes $CandidateConfigBytes }
   if ($null -eq $Paths) { throw 'ownership paths must be an explicit array, not null' }
   $mandatoryFiles = @('AGENTS.md', 'CLAUDE.md', 'CROSS-REVIEW-VALUES.md', 'PROJECT-MODE.md', 'PLAN.md', 'History.md')
   $spellings = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
   $inventories = @(
-    (Read-CrgOwnershipInventory -Config $governing -MandatoryFiles $mandatoryFiles -Spellings $spellings),
-    (Read-CrgOwnershipInventory -Config $candidate -MandatoryFiles $mandatoryFiles -Spellings $spellings)
+    Read-CrgOwnershipInventory -Config $governing -MandatoryFiles $mandatoryFiles -Spellings $spellings
+    if (-not $sameConfig) { Read-CrgOwnershipInventory -Config $candidate -MandatoryFiles $mandatoryFiles -Spellings $spellings }
   )
+  $candidateIndex = $inventories.Count - 1
   $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
   foreach ($path in $Paths) {
     $null = Add-CrgOwnershipSpelling -Path $path -Spellings $spellings
@@ -349,8 +352,9 @@ function Get-CrgPathOwnership {
     }
     $mandatory = [System.Linq.Enumerable]::Contains([string[]]$mandatoryFiles, [string]$path, [StringComparer]::Ordinal) -or [string]::Equals($path, '.crg-project', [StringComparison]::Ordinal) -or $path.StartsWith('.crg-project/', [StringComparison]::Ordinal)
     $ownership = 'public'
-    if ($private[0] -or $private[1] -or $mandatory) { $ownership = 'private' }
-    $results.Add([pscustomobject]@{ Path = $path; Ownership = $ownership; GoverningPrivate = $private[0]; CandidatePrivate = $private[1]; MandatoryPrivate = $mandatory })
+    $candidatePrivate = $private[$candidateIndex]
+    if ($private[0] -or $candidatePrivate -or $mandatory) { $ownership = 'private' }
+    $results.Add([pscustomobject]@{ Path = $path; Ownership = $ownership; GoverningPrivate = $private[0]; CandidatePrivate = $candidatePrivate; MandatoryPrivate = $mandatory })
   }
   return ,$results.ToArray()
 }

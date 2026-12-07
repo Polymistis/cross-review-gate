@@ -1,6 +1,11 @@
 # Effective-config Git plumbing only. No review, attachment or publication grant.
 # Every child belongs to the existing native owner; caller custody remains borrowed.
 
+$script:CrgGitInventoryMaximumBytes = 16777216
+$script:CrgGitInventoryMaximumRecords = 100000
+# Git tags inventory records with one status byte and one space.
+$script:CrgGitInventoryTagBytes = 2
+
 function Get-CrgOperationGitCommand {
   param([object]$Runtime, [string]$Module, [string]$Name)
   $relative = 'scripts/' + $Module + '.psm1'
@@ -27,6 +32,32 @@ function Get-CrgOperationGitDigest {
     $null = $hash.TransformFinalBlock($Bytes, 0, $Bytes.Length)
     return ([BitConverter]::ToString($hash.Hash)).Replace('-', '').ToLowerInvariant()
   } finally { $hash.Dispose() }
+}
+
+function Read-CrgOperationGitTreeEntries {
+  param($Parser, [string]$ObjectFormat, [string]$Oid, [byte[]]$Bytes)
+  $entries = & $Parser -Bytes $Bytes -ObjectFormat $ObjectFormat
+  # ls-tree identifies the argument but does not authenticate storage content.
+  # Reconstruct each directory object from immediate children in Git order.
+  $trees = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+  $trees.Add('', @{ Oid = $Oid; Bytes = [IO.MemoryStream]::new() })
+  try {
+    foreach ($entry in $entries) {
+      $separator = $entry.Path.LastIndexOf([char]'/')
+      $parent = if ($separator -lt 0) { '' } else { $entry.Path.Substring(0, $separator) }
+      $stream = $trees[$parent].Bytes
+      $mode = $entry.Mode.TrimStart([char]'0')
+      $prefix = [Text.UTF8Encoding]::new($false,$true).GetBytes($mode + ' ' + $entry.Path.Substring($separator + 1) + [char]0)
+      $stream.Write($prefix, 0, $prefix.Length)
+      for ($i = 0; $i -lt $entry.Oid.Length; $i += 2) { $stream.WriteByte([Convert]::ToByte($entry.Oid.Substring($i,2),16)) }
+      if ($entry.Mode -ceq '040000') { $trees.Add($entry.Path, @{ Oid = $entry.Oid; Bytes = [IO.MemoryStream]::new() }) }
+    }
+    foreach ($tree in $trees.get_Values()) {
+      $digest = Get-CrgOperationGitDigest -Bytes $tree.Bytes.ToArray() -ObjectFormat $ObjectFormat -ObjectKind tree
+      if (-not [StringComparer]::Ordinal.Equals($digest, $tree.Oid)) { throw "tree listing differs from recorded object identity '$($tree.Oid)'" }
+    }
+  } finally { foreach ($tree in $trees.get_Values()) { $tree.Bytes.Dispose() } }
+  return ,$entries
 }
 
 function Assert-CrgOperationGitOid {
@@ -68,7 +99,7 @@ function Get-CrgOperationGitEnvironment {
 }
 
 function Open-CrgOperationGitState {
-  param([object]$ProjectContext, [object]$OperationLock, [string]$Domain, [string]$IndexPath)
+  param([object]$ProjectContext, [object]$OperationLock, [string]$Domain, [string]$IndexPath, [switch]$ReviewRead)
   if ($null -eq $ProjectContext -or $ProjectContext.Schema -ne 1 -or
       $ProjectContext.Domains -isnot [System.Collections.IDictionary] -or $ProjectContext.Domains.Count -ne 2 -or
       -not ([string]::Equals($Domain, 'public', [StringComparison]::Ordinal) -or [string]::Equals($Domain, 'private', [StringComparison]::Ordinal)) -or $null -eq $ProjectContext.Runtime -or
@@ -114,7 +145,8 @@ function Open-CrgOperationGitState {
   $native = $commands['New-CrgPairedIndexCopy'].Module
   $custody = @{ DirectoryPins = (New-Object 'System.Collections.Generic.List[object]'); OwnedDirectories = (New-Object 'System.Collections.Generic.List[object]'); ControlFiles = (New-Object 'System.Collections.Generic.List[object]') }
   $state = [pscustomobject]@{ ProjectContext = $ProjectContext; OperationLock = $OperationLock; Domain = $Domain; Commands = $commands
-    NativeModule = $native; Custody = $custody; EnvironmentEntries = $environment; GitFile = $gitFile; Directory = $null
+    NativeModule = $native; Custody = $custody; EnvironmentEntries = $environment; GitFile = $gitFile; Directory = $null; CandidateRepository = $null
+    CandidateAttributePins = [Collections.Generic.List[object]]::new(); InventoryGitDir = $null; InventorySettings = @()
     GitParent = $null; GitSha256 = (Get-CrgOperationGitDigest -Bytes $gitFile.Bytes)
     Session = $null; Transcript = $null; BorrowedTranscriptHandle = $null; TranscriptRecord = $null; TranscriptAddedRef = $false
     LfsExecutable = $null; LfsExecutableCommands = $null; InputStream = $null; InputHandle = $null; InputRecord = $null; InputAddedRef = $false
@@ -138,6 +170,13 @@ function Open-CrgOperationGitState {
       $leaf = '.crg-git-operation-' + [guid]::NewGuid().ToString('N')
       New-CrgAttributeNeutralOwnedDirectory -Custody $State.Custody -Parent $parent -Leaf $leaf -Path (Join-Path $parent.Path $leaf) -Label 'private effective Git operation'
     } $state
+    if ($ReviewRead) {
+      # Even read-only Git can open configured trace sinks or refresh a split
+      # backing file. Configuration discovery and namespace checks use an
+      # absent owned index before either kind of candidate storage exists.
+      $state.EnvironmentEntries = @($environment | Where-Object { $_ -inotmatch '\A(?:GIT_(?:INDEX_FILE|TRACE[^=]*|REDIRECT_STD(?:ERR|IN|OUT))|LANG|LC_ALL)=' }) +
+        @(('GIT_INDEX_FILE='+(Join-Path $state.Directory.Path 'unused-index')), 'LC_ALL=C', 'LANG=C','GIT_TRACE2=0','GIT_TRACE2_EVENT=0','GIT_TRACE2_PERF=0')
+    }
     return $state
   } catch { $null = & $native { param($Custody) Close-CrgAttributeNeutralContext -Custody $Custody } $custody; throw }
 }
@@ -167,6 +206,10 @@ function Assert-CrgOperationGitState {
         (Get-CrgOperationGitDigest -Bytes $State.GitFile.Bytes) -cne $State.GitSha256) { throw 'effective Git executable differs from the retained bytes' }
   } finally { if ($null -ne $probe) { $probe.Dispose() } }
   if ($null -ne $State.LfsExecutable) { & $State.LfsExecutableCommands.Assert -Owner $State.LfsExecutable }
+  foreach ($pin in $State.CandidateAttributePins) {
+    $errorCode = 0
+    if (-not [CrgAttributeNeutral.NativeV1]::PathNamesExactHandle($pin.Path,$pin.Handle,$false,[ref]$errorCode)) { throw 'candidate attributes lost their captured identity' }
+  }
 }
 
 function Close-CrgOperationGitTranscript {
@@ -175,6 +218,15 @@ function Close-CrgOperationGitTranscript {
   if ($null -ne $State.BorrowedTranscriptHandle) { $State.BorrowedTranscriptHandle.Dispose(); $State.BorrowedTranscriptHandle = $null }
   if ($State.TranscriptAddedRef) { $State.TranscriptRecord.Handle.DangerousRelease(); $State.TranscriptAddedRef = $false }
   $State.TranscriptRecord = $null
+}
+
+function Close-CrgOperationGitInput {
+  param([object]$State)
+  if ($null -ne $State.Session) { throw 'effective Git input release requires confirmed child quiescence' }
+  if ($null -ne $State.InputStream) { $State.InputStream.Dispose(); $State.InputStream = $null }
+  if ($null -ne $State.InputHandle) { $State.InputHandle.Dispose(); $State.InputHandle = $null }
+  if ($State.InputAddedRef) { $State.InputRecord.Handle.DangerousRelease(); $State.InputAddedRef = $false }
+  $State.InputRecord = $null
 }
 
 function Close-CrgOperationGitState {
@@ -196,18 +248,37 @@ function Close-CrgOperationGitState {
     }
   }
   Close-CrgOperationGitTranscript -State $State
-  if ($null -ne $State.InputStream) { $State.InputStream.Dispose(); $State.InputStream = $null }
-  if ($null -ne $State.InputHandle) { $State.InputHandle.Dispose(); $State.InputHandle = $null }
-  if ($State.InputAddedRef) { $State.InputRecord.Handle.DangerousRelease(); $State.InputAddedRef = $false }
+  Close-CrgOperationGitInput -State $State
   if ($null -ne $State.LfsExecutable) { & $State.LfsExecutableCommands.Close -Owner $State.LfsExecutable; $State.LfsExecutable = $null }
+  foreach ($pin in $State.CandidateAttributePins) { $pin.Handle.Dispose() }
   $closed = & $State.NativeModule { param($Custody) Close-CrgAttributeNeutralContext -Custody $Custody } $State.Custody
   $State.Closed = $true
   if (-not $closed.Ok) { throw "effective Git exact scratch cleanup failed: $($closed.Reason)" }
 }
 
+function Get-CrgOperationGitPrefix {
+  param([object]$State)
+  if ($null -ne $State.InventoryGitDir) {
+    return @('--no-pager', ('--git-dir='+$State.InventoryGitDir), ('--work-tree='+$State.ProjectContext.Root), '-c','core.fsmonitor=false',
+      '-c','core.splitIndex=false','-c','gc.auto=0','-c','maintenance.auto=false') + $State.InventorySettings
+  }
+  if ($null -ne $State.CandidateRepository) {
+    $repo = $State.CandidateRepository
+    return @('--no-pager', "--git-dir=$($repo.GitDir)", "--work-tree=$($repo.WorkTree)", '-c', ('core.hooksPath=' + $repo.Empty.Path),
+      '-c', 'core.fsmonitor=false', '-c', 'core.splitIndex=false', '-c', 'core.sparseCheckout=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false',
+      '-c', 'core.bigFileThreshold=2147483647')
+  }
+  $selected = $State.ProjectContext.Domains[$State.Domain]
+  # The outgoing-commit enumeration binds GIT_GRAFT_FILE to an owned empty
+  # file; Git 2.55 then prints a graft-deprecation hint on stderr even for an
+  # empty file, which the merged transcript would carry into every result.
+  return @('--no-pager', "--git-dir=$($selected.GitDir)", "--work-tree=$($State.ProjectContext.Root)",
+    '-c', 'core.fsmonitor=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'advice.graftFileDeprecated=false')
+}
+
 function Invoke-CrgOperationGitChild {
   param([object]$State, [string[]]$Arguments, [int]$Maximum = 65536,
-    [ValidateRange(1000, 600000)][int]$TimeoutMilliseconds = 10000, [switch]$LfsPrePush, [switch]$LfsPostCommit)
+    [ValidateRange(1000, 600000)][int]$TimeoutMilliseconds = 10000, [switch]$LfsPrePush, [switch]$LfsPostCommit, [object]$InputRecord)
   Assert-CrgOperationGitState -State $State
   if ($LfsPrePush -and $LfsPostCommit) { throw 'effective Git cannot select two Git LFS hook routes' }
   if ($null -ne $State.Session) { throw 'effective Git cannot launch over an outstanding child' }
@@ -228,14 +299,10 @@ function Invoke-CrgOperationGitChild {
   $verb = $Arguments[0]
   # Literal path selection is a Git global option, not the command.
   if ([string]::Equals($verb, '--literal-pathspecs', [StringComparison]::Ordinal)) { $verb = $Arguments[1] }
-  $prefix = @('--no-pager', "--git-dir=$($selected.GitDir)", "--work-tree=$($State.ProjectContext.Root)")
-  # The outgoing-commit enumeration binds GIT_GRAFT_FILE to an owned empty
-  # file; Git 2.55 then prints a graft-deprecation hint on stderr even for an
-  # empty file, which the merged transcript would carry into every result.
-  $prefix += @('-c', 'core.fsmonitor=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'advice.graftFileDeprecated=false')
+  $prefix = @(Get-CrgOperationGitPrefix -State $State)
   $hooksPath = $null
   $lfsHook = $LfsPrePush -or $LfsPostCommit
-  if ([System.Linq.Enumerable]::Contains([string[]]@('add', 'update-index', 'read-tree', 'update-ref'), [string]$verb, [StringComparer]::Ordinal) -or $lfsHook) {
+  if ($null -eq $State.CandidateRepository -and ([System.Linq.Enumerable]::Contains([string[]]@('add', 'update-index', 'read-tree', 'update-ref'), [string]$verb, [StringComparer]::Ordinal) -or $lfsHook)) {
     $binding = Get-CrgOperationGitCommand -Runtime $State.ProjectContext.Runtime -Module central-guards -Name Get-CrgCentralGuardBinding
     $hooksPath = & $binding -ProjectContext $State.ProjectContext -OperationLock $State.OperationLock -Domain $State.Domain
     $hookPattern = '\A' + [regex]::Escape((Join-Path $State.ProjectContext.Domains.private.GitDir '.crg-hooks-')) + '[0-9a-f]{32}\\' + $State.Domain + '\z'
@@ -244,8 +311,24 @@ function Invoke-CrgOperationGitChild {
   if ($null -ne $hooksPath) { $prefix += @('-c', ('core.hooksPath=' + $hooksPath)) }
   $launch = @{ ApplicationName = $State.ProjectContext.GitExe; Arguments = ($prefix + $Arguments)
     WorkingDirectory = $State.ProjectContext.Root; EnvironmentEntries = $State.EnvironmentEntries; TranscriptStream = $State.Transcript }
-  if ($LfsPrePush) {
-    if ($null -eq $State.InputStream -or -not $State.InputStream.CanRead -or $State.InputStream.SafeFileHandle.IsClosed) { throw 'effective Git input stream lost retained readable custody' }
+  if ($null -ne $State.CandidateRepository) { $launch.WorkingDirectory = [IO.Path]::GetPathRoot($State.Directory.Path) }
+  $batchCommit = $Arguments.Count -eq 2 -and [string]::Equals($Arguments[0], 'cat-file', [StringComparison]::Ordinal) -and [string]::Equals($Arguments[1], '--batch', [StringComparison]::Ordinal)
+  $landingIndexInput = $null -eq $State.CandidateRepository -and $Arguments.Count -eq 3 -and
+    [string]::Equals($Arguments[0],'update-index',[StringComparison]::Ordinal) -and
+    [string]::Equals($Arguments[1],'-z',[StringComparison]::Ordinal) -and [string]::Equals($Arguments[2],'--index-info',[StringComparison]::Ordinal)
+  if (($LfsPrePush -or $batchCommit -or $landingIndexInput) -ne ($null -ne $InputRecord)) { throw 'effective Git requires owned input for the selected command' }
+  if ($landingIndexInput) {
+    # Updating the publication projection must not expire the author's shared
+    # backing. Harden every structure this particular child can write.
+    $launch.Arguments = $prefix + @('-c','splitIndex.sharedIndexExpire=never','-c','splitIndex.maxPercentChange=100','-c','core.fsync=all') + $Arguments
+  }
+  if ($null -ne $InputRecord) {
+    if ($null -ne $State.InputRecord -or -not $State.Custody.ControlFiles.Contains($InputRecord)) { throw 'effective Git requires an available input owned by this operation' }
+    $State.InputRecord = $InputRecord
+    $added = $false; $InputRecord.Handle.DangerousAddRef([ref]$added); $State.InputAddedRef = $added
+    $State.InputHandle = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new($InputRecord.Handle.DangerousGetHandle(), $false)
+    $State.InputStream = [IO.FileStream]::new($State.InputHandle, [IO.FileAccess]::Read, 8192, $false)
+    if (-not $State.InputStream.CanRead -or $State.InputStream.SafeFileHandle.IsClosed) { throw 'effective Git input stream lost retained readable custody' }
     $State.InputStream.Position = 0
     $launch.InputStream = $State.InputStream
   }
@@ -293,8 +376,10 @@ function Invoke-CrgOperationGitChild {
       -not $completed[0].Quiescent -or -not $completed[0].Closed -or $completed[0].ActiveProcesses -ne 0 -or
       $null -ne $completed[0].Error -or $null -eq $completed[0].ExitCode) { throw 'effective Git lacks a complete owned child exit' }
   $State.Session = $null
+  if ($null -ne $InputRecord) { Close-CrgOperationGitInput -State $State }
   Assert-CrgOperationGitState -State $State
-  $State.Transcript.Flush($true); $State.Transcript.Position = 0
+  # Whole-job quiescence makes the owned scratch output ready for an in-process read.
+  $State.Transcript.Flush(); $State.Transcript.Position = 0
   if ($State.Transcript.Length -gt $Maximum) { throw 'effective Git merged output exceeds its completed bound' }
   $bytes = New-Object byte[] ([int]$State.Transcript.Length)
   $offset = 0
@@ -319,15 +404,19 @@ function Get-CrgOperationGitLine {
 function Assert-CrgOperationGitNamespace {
   param([object]$State)
   $selected = $State.ProjectContext.Domains[$State.Domain]
-  foreach ($probe in @(
-    @{ Args = @('rev-parse', '--path-format=absolute', '--git-common-dir'); Expected = $selected.CommonDir; Path = $true },
-    @{ Args = @('rev-parse', '--path-format=absolute', '--git-path', 'objects'); Expected = $selected.ObjectDir; Path = $true },
-    @{ Args = @('rev-parse', '--show-object-format'); Expected = $selected.ObjectFormat; Path = $false }
-  )) {
-    $line = Get-CrgOperationGitLine -Result (Invoke-CrgOperationGitChild -State $State -Arguments $probe.Args)
-    if ($probe.Path) { $line = $line.Replace('/', '\') }
-    if (-not [string]::Equals($line, $probe.Expected, [StringComparison]::Ordinal)) { throw 'effective Git namespace differs from the captured domain' }
+  $maximumLineBytes = 65536
+  $arguments = @('rev-parse', '--path-format=absolute', '--git-common-dir', '--git-path', 'objects', '--show-object-format')
+  $result = Invoke-CrgOperationGitChild -State $State -Arguments $arguments -Maximum (3 * $maximumLineBytes)
+  $encoding = [Text.UTF8Encoding]::new($false, $true)
+  $output = $encoding.GetString($result.Bytes)
+  if ($result.ExitCode -ne 0 -or $output -cnotmatch '\A(?:[^\x00-\x1f\x7f]+\n){3}\z') { throw 'effective Git returned failure or noncanonical merged output' }
+  $lines = $output.Substring(0, $output.Length - 1).Split([char]10)
+  foreach ($line in $lines) {
+    if ($encoding.GetByteCount($line) + 1 -gt $maximumLineBytes) { throw 'effective Git namespace line exceeds its acquisition bound' }
   }
+  if (-not [string]::Equals($lines[0].Replace('/', '\'), $selected.CommonDir, [StringComparison]::Ordinal) -or
+      -not [string]::Equals($lines[1].Replace('/', '\'), $selected.ObjectDir, [StringComparison]::Ordinal) -or
+      -not [string]::Equals($lines[2], $selected.ObjectFormat, [StringComparison]::Ordinal)) { throw 'effective Git namespace differs from the captured domain' }
   foreach ($leaf in @('alternates', 'http-alternates')) {
     $file = & $State.ProjectContext.Runtime.ReadFile -Path (Join-Path $selected.ObjectDir ('info/' + $leaf)) -Maximum 65536 -AllowAbsent
     if ($null -eq $file -or $file.Present -isnot [bool] -or $file.Present) { throw 'effective Git requires positively absent object alternates' }
@@ -337,6 +426,21 @@ function Assert-CrgOperationGitNamespace {
 function Read-CrgOperationGitRef {
   param([object]$State)
   $ref = $State.ProjectContext.Domains[$State.Domain].Ref
+  $retention = Get-CrgOperationGitCommand -Runtime $State.ProjectContext.Runtime -Module paired-retention -Name Read-CrgCompletedPairRetention
+  $probe = & $retention.Module {
+    param($ProjectContext, $Domain, $Ref)
+    Get-CrgDirectLooseRefProbe -ProjectContext $ProjectContext -Domain $Domain -Ref $Ref
+  } $State.ProjectContext $State.Domain $ref
+  if ($null -ne $probe) {
+    $direct = Invoke-CrgOperationGitChild -State $State -Arguments $probe.Arguments
+    if ($direct.ExitCode -ne 0) { throw 'effective Git direct-ref probe failed' }
+    $text = [Text.UTF8Encoding]::new($false, $true).GetString($direct.Bytes)
+    if ($text -cmatch ($probe.RowPattern + '\n\z')) {
+      $oid = [string]$Matches[1]
+      Assert-CrgOperationGitOid -Oid $oid -ObjectFormat $State.ProjectContext.Domains[$State.Domain].ObjectFormat
+      return $oid
+    }
+  }
   $symbolic = Invoke-CrgOperationGitChild -State $State -Arguments @('symbolic-ref', '--quiet', '--no-recurse', $ref)
   if ($symbolic.ExitCode -ne 1 -or $symbolic.Bytes.Length -ne 0) { throw 'effective Git branch is symbolic or indeterminate' }
   $exists = Invoke-CrgOperationGitChild -State $State -Arguments @('show-ref', '--verify', '--quiet', $ref)
@@ -353,9 +457,24 @@ function Read-CrgOperationGitCommit {
   param([object]$State, [string]$Oid)
   $format = $State.ProjectContext.Domains[$State.Domain].ObjectFormat
   Assert-CrgOperationGitOid -Oid $Oid -ObjectFormat $format
-  if (-not [string]::Equals((Get-CrgOperationGitLine -Result (Invoke-CrgOperationGitChild -State $State -Arguments @('cat-file', '-t', $Oid))), 'commit', [StringComparison]::Ordinal)) { throw 'effective Git result is not an actual commit object' }
-  $result = Invoke-CrgOperationGitChild -State $State -Arguments @('cat-file', 'commit', $Oid) -Maximum 2097152
-  if ($result.ExitCode -ne 0 -or (Get-CrgOperationGitDigest -Bytes $result.Bytes -ObjectFormat $format) -cne $Oid) { throw 'effective Git raw commit differs from its object identity' }
+  $request = [Text.Encoding]::ASCII.GetBytes($Oid + [char]10)
+  $inputRecord = & $State.NativeModule {
+    param($State, $Bytes, $Digest)
+    New-CrgOwnedBinaryFile -Custody $State.Custody -Parent $State.Directory -Leaf ('commit-' + $State.Observations.Count + '.stdin') -Bytes $Bytes -ExpectedSha256 $Digest -CachedFlush
+  } $State $request (Get-CrgOperationGitDigest -Bytes $request)
+  $maximum = 2097152
+  $prefix = $Oid + ' commit '
+  $maxHeader = $prefix.Length + $maximum.ToString([Globalization.CultureInfo]::InvariantCulture).Length
+  $frame = Invoke-CrgOperationGitChild -State $State -Arguments @('cat-file', '--batch') -InputRecord $inputRecord -Maximum ($maxHeader + 1 + $maximum + 1)
+  $end = [Array]::IndexOf($frame.Bytes, [byte]10, 0, [Math]::Min($frame.Bytes.Length, $maxHeader + 1))
+  $length = $frame.Bytes.Length - $end - 2
+  if ($frame.ExitCode -ne 0 -or $end -lt 0 -or $length -lt 0 -or $length -gt $maximum -or $frame.Bytes[-1] -ne 10 -or
+      -not [string]::Equals([Text.Encoding]::ASCII.GetString($frame.Bytes, 0, $end), $prefix + $length.ToString([Globalization.CultureInfo]::InvariantCulture), [StringComparison]::Ordinal)) { throw 'effective Git requires one complete batch record for the exact commit' }
+  # Preserve the merged transcript in the observation and expose only object bytes to the commit parser.
+  $result = $frame.PSObject.Copy()
+  $result.Bytes = New-Object byte[] $length
+  [Array]::Copy($frame.Bytes, $end + 1, $result.Bytes, 0, $length)
+  if ((Get-CrgOperationGitDigest -Bytes $result.Bytes -ObjectFormat $format) -cne $Oid) { throw 'effective Git raw commit differs from its object identity' }
   $separator = -1
   for ($i = 0; $i -lt $result.Bytes.Length - 1; $i++) { if ($result.Bytes[$i] -eq 10 -and $result.Bytes[$i + 1] -eq 10) { $separator = $i; break } }
   if ($separator -lt 0) { throw 'effective Git commit lacks its raw message boundary' }
@@ -536,17 +655,24 @@ function Assert-CrgOperationGitLiteralPaths {
 }
 
 function Read-CrgOperationGitInventory {
-  param([object]$State, [object]$Result, [string]$Kind)
+  param([object]$State, [object]$Result, [string]$Kind, [switch]$IncludeVisibility)
   if ($Result.ExitCode -ne 0 -or ($Result.Bytes.Length -gt 0 -and $Result.Bytes[$Result.Bytes.Length - 1] -ne 0)) { throw 'staging inventory failed or lacks its final NUL' }
   $text = [Text.UTF8Encoding]::new($false, $true).GetString($Result.Bytes)
   $entries = [Collections.Generic.List[object]]::new(); $leaves = [Collections.Generic.List[string]]::new()
   $records = if ($text.Length -eq 0) { @() } else { @($text.Substring(0, $text.Length - 1).Split([char]0)) }
-  if ($records.Count -gt 100000) { throw 'staging inventory exceeds the bounded literal path count' }
+  if ($records.Count -gt $script:CrgGitInventoryMaximumRecords) { throw 'staging inventory exceeds the record limit' }
+  if ($IncludeVisibility -and $Result.Bytes.Length - ($script:CrgGitInventoryTagBytes * $records.Count) -gt $script:CrgGitInventoryMaximumBytes) { throw 'combined staging inventory exceeds the acquisition bound' }
   $width = if ([string]::Equals($State.ProjectContext.Domains[$State.Domain].ObjectFormat, 'sha1', [StringComparison]::Ordinal)) { 40 } else { 64 }
   foreach ($record in $records) {
     if ([string]::Equals($Kind, 'Tracked', [StringComparison]::Ordinal)) {
+      $flag = 'H'
+      if ($IncludeVisibility) {
+        if ($record -cnotmatch '\A([HShs]) ') { throw 'staging index visibility is unmerged or unsupported' }
+        $flag = [string]$Matches[1]
+        $record = $record.Substring($script:CrgGitInventoryTagBytes)
+      }
       if ($record -cnotmatch ('\A(100644|100755|120000|160000) ([0-9a-f]{' + $width + '}) 0\t(.+)\z')) { throw 'staging refuses unmerged or malformed index entries' }
-      $entries.Add([pscustomobject]@{ Path = [string]$Matches[3]; Mode = [string]$Matches[1]; Oid = [string]$Matches[2]; SkipWorktree = $false; AssumeUnchanged = $false })
+      $entries.Add([pscustomobject]@{ Path = [string]$Matches[3]; Mode = [string]$Matches[1]; Oid = [string]$Matches[2]; SkipWorktree = $flag -cin @('S', 's'); AssumeUnchanged = $flag -cin @('h', 's') })
       $leaves.Add([string]$Matches[3])
     } elseif ($record.EndsWith('/', [StringComparison]::Ordinal)) {
       # Without --directory, ls-files --others returns a folder as one
@@ -575,38 +701,133 @@ function Read-CrgOperationGitInventory {
   return ,$entries.ToArray()
 }
 
+function Read-CrgOperationGitPublicInventory {
+  param([object]$State, [object]$Result)
+  # Each listing keeps the original record and byte limits. Git prefixes
+  # untracked names (including opaque folders) with "? "; tracked records
+  # already carry the visibility tag needed by the staged-entry parser.
+  if ($result.ExitCode -ne 0) { throw 'staging cannot acquire public inventory' }
+  $bytes = $result.Bytes
+  $tracked = [IO.MemoryStream]::new(); $untracked = [IO.MemoryStream]::new()
+  $trackedCount = 0; $untrackedCount = 0
+  try {
+    for ($start = 0; $start -lt $bytes.Length; $start = $end + 1) {
+      $end = [Array]::IndexOf($bytes, [byte]0, $start)
+      $payloadStart = $start + $script:CrgGitInventoryTagBytes
+      if ($end -le $payloadStart -or $bytes[$payloadStart - 1] -ne 32) { throw 'staging public inventory has a malformed tagged record' }
+      if ($bytes[$start] -eq 63) {
+        $length = $end - $payloadStart + 1
+        $untrackedCount++
+        if ($untrackedCount -gt $script:CrgGitInventoryMaximumRecords -or $untracked.Length + $length -gt $script:CrgGitInventoryMaximumBytes) { throw 'untracked staging inventory exceeds the acquisition bound' }
+        $untracked.Write($bytes, $payloadStart, $length)
+      } else {
+        $length = $end - $start + 1
+        $trackedCount++
+        if ($trackedCount -gt $script:CrgGitInventoryMaximumRecords -or
+            $tracked.Length + $length - $script:CrgGitInventoryTagBytes * $trackedCount -gt $script:CrgGitInventoryMaximumBytes) { throw 'tracked staging inventory exceeds the acquisition bound' }
+        $tracked.Write($bytes, $start, $length)
+      }
+    }
+    $value = @{}
+    foreach ($kind in @('Tracked', 'Untracked')) {
+      $isTracked = [string]::Equals($kind, 'Tracked', [StringComparison]::Ordinal)
+      $stream = if ($isTracked) { $tracked } else { $untracked }
+      $entries = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+      Add-CrgOperationGitInventory -State $State -Result @{ ExitCode = 0; Bytes = $stream.ToArray() } -Kind $kind -IncludeVisibility:$isTracked -Entries $entries
+      $value[$kind] = @($entries.get_Values() | ForEach-Object { $_ })
+    }
+    return $value
+  } finally { $tracked.Dispose(); $untracked.Dispose() }
+}
+
 function Get-CrgPairedGitStageInventory {
   [CmdletBinding()]
   param([Parameter(Mandatory = $true)][object]$ProjectContext, [Parameter(Mandatory = $true)][object]$OperationLock,
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:public|private)\z', Options = 'None')][string]$Domain,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:Tracked|Untracked|Ignored)\z', Options = 'None')][string]$Kind,
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:Tracked|Untracked|Ignored|PublicInventory)\z', Options = 'None')][string]$Kind,
     [AllowEmptyCollection()][string[]]$Paths = @())
-  Assert-CrgOperationGitLiteralPaths -Runtime $ProjectContext.Runtime -Paths $Paths
-  if ([string]::Equals($Kind, 'Ignored', [StringComparison]::Ordinal) -and $Paths.Count -eq 0) { throw 'ignored private inventory requires explicit private selectors' }
+  Assert-CrgOperationGitInventoryRequest $ProjectContext $Domain $Kind $Paths
   $state = Open-CrgOperationGitState -ProjectContext $ProjectContext -OperationLock $OperationLock -Domain $Domain -IndexPath $ProjectContext.Domains[$Domain].IndexPath
   try {
     Assert-CrgOperationGitNamespace -State $state
-    $entries = Read-CrgOperationGitLiteralInventory -State $state -Kind $Kind -Paths $Paths
-    if ([string]::Equals($Kind, 'Tracked', [StringComparison]::Ordinal)) {
-      $flags = Invoke-CrgOperationGitChild -State $state -Arguments @('--literal-pathspecs', 'ls-files', '-v', '-z') -Maximum 16777216 -TimeoutMilliseconds 120000
-      if ($flags.ExitCode -ne 0 -or ($flags.Bytes.Length -gt 0 -and $flags.Bytes[$flags.Bytes.Length - 1] -ne 0)) { throw 'staging cannot acquire index visibility flags' }
-      $flagsText = [Text.UTF8Encoding]::new($false, $true).GetString($flags.Bytes)
-      $flagged = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-      if ($flagsText.Length -gt 0) {
-        foreach ($record in $flagsText.Substring(0, $flagsText.Length - 1).Split([char]0)) {
-          if ($record -cnotmatch '\A([HShs]) (.+)\z') { throw 'staging index visibility is unmerged or unsupported' }
-          $flag = [string]$Matches[1]; $path = [string]$Matches[2]
-          if ($entries.ContainsKey($path)) {
-            if (-not $flagged.Add($path)) { throw 'staging index visibility repeats a tracked path' }
-            $entries[$path].SkipWorktree = $flag -cin @('S', 's'); $entries[$path].AssumeUnchanged = $flag -cin @('h', 's')
-          }
-        }
-      }
-      if ($flagged.Count -ne $entries.get_Count()) { throw 'tracked index inventory changed before visibility acquisition' }
-    }
-    return [pscustomobject]@{ Domain = $Domain; Kind = $Kind; Value = @($entries.get_Values() | ForEach-Object { $_ }); Checks = $state.Observations.ToArray(); ReadyForPublication = $false }
+    return Read-CrgOperationGitStageInventory -State $state -Kind $Kind -Paths $Paths
   } catch { $_.Exception.Data['CrgPairedGitObservations'] = $state.Observations.ToArray(); throw }
   finally { Close-CrgOperationGitState -State $state }
+}
+
+function Assert-CrgOperationGitInventoryRequest {
+  param($ProjectContext,[string]$Domain,[string]$Kind,[AllowEmptyCollection()][string[]]$Paths)
+  Assert-CrgOperationGitLiteralPaths -Runtime $ProjectContext.Runtime -Paths $Paths
+  if ([string]::Equals($Kind, 'Ignored', [StringComparison]::Ordinal) -and $Paths.Count -eq 0) { throw 'ignored private inventory requires explicit private selectors' }
+  $combinedPublic = [string]::Equals($Kind, 'PublicInventory', [StringComparison]::Ordinal)
+  if ($combinedPublic -and (-not [string]::Equals($Domain, 'public', [StringComparison]::Ordinal) -or $Paths.Count -ne 0)) { throw 'combined staging inventory requires the whole public worktree' }
+}
+
+function Read-CrgOperationGitStageInventory {
+  param($State,[string]$Kind,[AllowEmptyCollection()][string[]]$Paths)
+  $Domain=$State.Domain
+  if ([string]::Equals($Kind,'PublicInventory',[StringComparison]::Ordinal)) {
+    # Allow the tagged byte budget and acquisition time of both listings.
+    $maximum = 2 * ($script:CrgGitInventoryMaximumBytes + $script:CrgGitInventoryTagBytes * $script:CrgGitInventoryMaximumRecords)
+    $result = Invoke-CrgOperationGitChild -State $state -Arguments @('--literal-pathspecs', 'ls-files', '-v', '--stage', '--others', '--exclude-standard', '-z', '--') -Maximum $maximum -TimeoutMilliseconds 240000
+    $value = Read-CrgOperationGitPublicInventory -State $state -Result $result
+    return [pscustomobject]@{ Domain = $Domain; Kind = $Kind; Value = $value; Checks = $state.Observations.ToArray(); ReadyForPublication = $false }
+  }
+  $entries = Read-CrgOperationGitLiteralInventory -State $state -Kind $Kind -Paths $Paths
+  # A scoped inventory still checks whole-index visibility, including entries
+  # outside its pathspecs.
+  if ([string]::Equals($Kind, 'Tracked', [StringComparison]::Ordinal) -and $Paths.Count -gt 0) {
+    $flags = Invoke-CrgOperationGitChild -State $state -Arguments @('--literal-pathspecs', 'ls-files', '-v', '-z') -Maximum $script:CrgGitInventoryMaximumBytes -TimeoutMilliseconds 120000
+    if ($flags.ExitCode -ne 0 -or ($flags.Bytes.Length -gt 0 -and $flags.Bytes[$flags.Bytes.Length - 1] -ne 0)) { throw 'staging cannot acquire index visibility flags' }
+    $flagsText = [Text.UTF8Encoding]::new($false, $true).GetString($flags.Bytes)
+    $flagged = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    if ($flagsText.Length -gt 0) {
+      foreach ($record in $flagsText.Substring(0, $flagsText.Length - 1).Split([char]0)) {
+        if ($record -cnotmatch '\A([HShs]) (.+)\z') { throw 'staging index visibility is unmerged or unsupported' }
+        $flag = [string]$Matches[1]; $path = [string]$Matches[2]
+        if ($entries.ContainsKey($path)) {
+          if (-not $flagged.Add($path)) { throw 'staging index visibility repeats a tracked path' }
+          $entries[$path].SkipWorktree = $flag -cin @('S', 's'); $entries[$path].AssumeUnchanged = $flag -cin @('h', 's')
+        }
+      }
+    }
+    if ($flagged.Count -ne $entries.get_Count()) { throw 'tracked index inventory changed before visibility acquisition' }
+  }
+  return [pscustomobject]@{ Domain = $Domain; Kind = $Kind; Value = @($entries.get_Values() | ForEach-Object { $_ }); Checks = $state.Observations.ToArray(); ReadyForPublication = $false }
+}
+
+function Get-CrgOperationGitCommandBound {
+  param([object]$State, [string[]]$Arguments, [switch]$IndexWrite)
+  $prefix = @($State.ProjectContext.GitExe) + @(Get-CrgOperationGitPrefix -State $State)
+  if ($IndexWrite) {
+    # The write child admits only a hook projection of this exact name shape.
+    $hookPathShape = (Join-Path $State.ProjectContext.Domains.private.GitDir '.crg-hooks-') + ('0' * 32) + '\' + $State.Domain
+    $prefix += @('-c', "core.hooksPath=$hookPathShape")
+  }
+  # Windows quoting at most doubles each UTF-16 argument, plus two quotes and a space.
+  $bound = 0
+  foreach ($argument in $prefix + $Arguments) { $bound += 2 * $argument.Length + 3 }
+  return $bound
+}
+
+function Remove-CrgOperationGitIndexPaths {
+  param([object]$State, [string[]]$Paths)
+  $command = @('--literal-pathspecs', 'update-index', '--force-remove', '--')
+  $commandBound = Get-CrgOperationGitCommandBound -State $State -Arguments $command -IndexWrite
+  $start = 0
+  while ($start -lt $Paths.Count) {
+    $end = $start
+    $bound = $commandBound
+    do {
+      $bound += 2 * $Paths[$end].Length + 3
+      # The native launcher remains authoritative if a singleton's bound exceeds the limit.
+      if ($end -gt $start -and $bound -ge 32767) { break }
+      $end++
+    } while ($end -lt $Paths.Count -and ($end - $start) * 10000 -lt 600000)
+    $result = Invoke-CrgOperationGitChild -State $State -Arguments ($command + $Paths[$start..($end - 1)]) -TimeoutMilliseconds (($end - $start) * 10000)
+    if ($result.ExitCode -ne 0 -or $result.Bytes.Length -ne 0) { throw 'index removal failed; inspect both actual indexes before continuing' }
+    $start = $end
+  }
 }
 
 function Remove-CrgPairedGitIndexPaths {
@@ -619,10 +840,7 @@ function Remove-CrgPairedGitIndexPaths {
   $state = Open-CrgOperationGitState -ProjectContext $ProjectContext -OperationLock $OperationLock -Domain $Domain -IndexPath $ProjectContext.Domains[$Domain].IndexPath
   try {
     Assert-CrgOperationGitNamespace -State $state
-    foreach ($path in $Paths) {
-      $result = Invoke-CrgOperationGitChild -State $state -Arguments @('--literal-pathspecs', 'update-index', '--force-remove', '--', $path)
-      if ($result.ExitCode -ne 0 -or $result.Bytes.Length -ne 0) { throw 'index removal failed; inspect both actual indexes before continuing' }
-    }
+    Remove-CrgOperationGitIndexPaths -State $state -Paths $Paths
     return [pscustomobject]@{ Domain = $Domain; RemovedPaths = [string[]]$Paths.Clone(); Checks = $state.Observations.ToArray(); ReadyForPublication = $false }
   } catch { $_.Exception.Data['CrgPairedGitObservations'] = $state.Observations.ToArray(); throw }
   finally { Close-CrgOperationGitState -State $state }
@@ -646,44 +864,98 @@ function Set-CrgPairedGitPrivateIndex {
   $state = Open-CrgOperationGitState -ProjectContext $ProjectContext -OperationLock $OperationLock -Domain private -IndexPath $ProjectContext.Domains.private.IndexPath
   try {
     Assert-CrgOperationGitNamespace -State $state
+    $hashCommand = @('hash-object', '-w', '--no-filters', '--')
+    $cacheInfoCommand = @('update-index', '--add')
+    $batch = [Collections.Generic.List[object]]::new()
+    $removals = [Collections.Generic.List[string]]::new()
+    $entryTimeout = 10000
+    $maxBatchEntries = [int](600000 / $entryTimeout)
+    $format = $ProjectContext.Domains.private.ObjectFormat
+    $oidWidth = if ([string]::Equals($format, 'sha1', [StringComparison]::Ordinal)) { 40 } else { 64 }
+
+    $hashCommandBound = Get-CrgOperationGitCommandBound -State $state -Arguments $hashCommand
+    $cacheInfoCommandBound = Get-CrgOperationGitCommandBound -State $state -Arguments $cacheInfoCommand -IndexWrite
+    $flushBatch = {
+      if ($batch.Count -eq 0) { return }
+      $paths = [Collections.Generic.List[string]]::new()
+      $cacheInfo = [Collections.Generic.List[string]]::new()
+      $expectedOutput = [Text.StringBuilder]::new()
+      foreach ($blob in $batch) {
+        $paths.Add($blob.BlobPath)
+        $null = $expectedOutput.Append($blob.Oid).Append("`n")
+        # Repeated cacheinfo callbacks retain the per-leaf conflict checks in
+        # one index transaction. Stdin index-info would enable replacement.
+        $cacheInfo.AddRange([string[]]@('--cacheinfo', $blob.Mode, $blob.Oid, $blob.Path))
+      }
+      $timeout = $batch.Count * $entryTimeout
+      $result = Invoke-CrgOperationGitChild -State $state -Arguments ($hashCommand + $paths.ToArray()) -Maximum ($expectedOutput.Length + 65536) -TimeoutMilliseconds $timeout
+      if ($result.ExitCode -ne 0) { throw "private raw blob batch Git hash-object failed (exit code $($result.ExitCode))" }
+      $output = [Text.UTF8Encoding]::new($false, $true).GetString($result.Bytes)
+      if (-not [string]::Equals($output, $expectedOutput.ToString(), [StringComparison]::Ordinal)) {
+        throw 'private raw blob batch differs from captured working bytes'
+      }
+      $result = Invoke-CrgOperationGitChild -State $state -Arguments ($cacheInfoCommand + $cacheInfo.ToArray()) -TimeoutMilliseconds $timeout
+      if ($result.ExitCode -ne 0 -or $result.Bytes.Length -ne 0) { throw 'private index update failed; inspect both actual indexes before continuing' }
+      $batch.Clear()
+    }
+
+    $hashArgumentBound = 0
+    $cacheInfoArgumentBound = 0
     $position = 0
     foreach ($entry in $captured) {
       if ($entry.Mode -ceq '0') {
-        $result = Invoke-CrgOperationGitChild -State $state -Arguments @('--literal-pathspecs', 'update-index', '--force-remove', '--', $entry.Path)
+        & $flushBatch
+        $hashArgumentBound = 0
+        $cacheInfoArgumentBound = 0
+        $removals.Add($entry.Path)
       } else {
+        if ($removals.Count -gt 0) {
+          Remove-CrgOperationGitIndexPaths -State $state -Paths $removals.ToArray()
+          $removals.Clear()
+        }
+        $leaf = 'blob-' + $position + '.bin'
+        $predictedPath = Join-Path $state.Directory.Path $leaf
+        $hashEntryBound = 2 * $predictedPath.Length + 3
+        $cacheInfoEntryBound = 2 * ('--cacheinfo'.Length + $entry.Mode.Length + $oidWidth + $entry.Path.Length) + 12
+        if ($batch.Count -gt 0 -and ($batch.Count -ge $maxBatchEntries -or
+            $hashCommandBound + $hashArgumentBound + $hashEntryBound -ge 32767 -or
+            $cacheInfoCommandBound + $cacheInfoArgumentBound + $cacheInfoEntryBound -ge 32767)) {
+          & $flushBatch
+          $hashArgumentBound = 0
+          $cacheInfoArgumentBound = 0
+        }
         $digest = Get-CrgOperationGitDigest -Bytes $entry.Bytes
         $owned = & $state.NativeModule {
           param($State, $Bytes, $Digest, $Leaf)
           New-CrgOwnedBinaryFile -Custody $State.Custody -Parent $State.Directory -Leaf $Leaf -Bytes $Bytes -ExpectedSha256 $Digest
-        } $state $entry.Bytes $digest ('blob-' + $position + '.bin')
-        $oid = Get-CrgOperationGitLine -Result (Invoke-CrgOperationGitChild -State $state -Arguments @('hash-object', '-w', '--no-filters', '--', $owned.Path))
-        $expected = Get-CrgOperationGitDigest -Bytes $entry.Bytes -ObjectFormat $ProjectContext.Domains.private.ObjectFormat -ObjectKind blob
-        if (-not [string]::Equals($oid, $expected, [StringComparison]::Ordinal)) { throw 'private raw blob differs from captured working bytes' }
-        $result = Invoke-CrgOperationGitChild -State $state -Arguments @('update-index', '--add', '--cacheinfo', $entry.Mode, $oid, $entry.Path)
+        } $state $entry.Bytes $digest $leaf
+        if (-not [string]::Equals($predictedPath, $owned.Path, [StringComparison]::Ordinal)) {
+          throw 'private raw blob path differs from the path used to bound the Git command'
+        }
+        $expected = Get-CrgOperationGitDigest -Bytes $entry.Bytes -ObjectFormat $format -ObjectKind blob
+        $batch.Add([pscustomobject]@{ BlobPath = $owned.Path; Mode = $entry.Mode; Oid = $expected; Path = $entry.Path })
+        $hashArgumentBound += $hashEntryBound
+        $cacheInfoArgumentBound += $cacheInfoEntryBound
       }
-      if ($result.ExitCode -ne 0 -or $result.Bytes.Length -ne 0) { throw 'private index update failed; inspect both actual indexes before continuing' }
       $position++
     }
+    & $flushBatch
+    if ($removals.Count -gt 0) { Remove-CrgOperationGitIndexPaths -State $state -Paths $removals.ToArray() }
     return [pscustomobject]@{ Domain = 'private'; UpdatedPaths = @($captured | ForEach-Object { $_.Path }); Checks = $state.Observations.ToArray(); ReadyForPublication = $false }
   } catch { $_.Exception.Data['CrgPairedGitObservations'] = $state.Observations.ToArray(); throw }
   finally { Close-CrgOperationGitState -State $state }
 }
 
-# The one literal ls-files reader: every inventory (whole index when Paths is
-# empty, literal selection otherwise) shares the argument batching, the
-# combined acquisition bound and the first-wins dedup, so none of those can
-# drift between callers. The batch list stays a List and is iterated here
-# rather than returned: PowerShell unrolls a returned array one level, which
-# would turn one empty batch into zero children and a single batch into one
-# child per path.
+# Single-kind inventories can span several literal argument batches, so the
+# acquisition byte bound covers all batches together.
+# The batch list stays local because PowerShell unrolls returned
+# arrays, losing an empty batch or splitting a single batch into separate paths.
 # The result is keyed by path. PowerShell resolves a member name on a
 # dictionary to a key of that name before the property, so a path named
 # Values, Keys or Count shadows the property: read those through get_Values(),
 # get_Keys() and get_Count().
-function Read-CrgOperationGitLiteralInventory {
-  param([object]$State, [ValidatePattern('\A(?:Tracked|Untracked|Ignored)\z', Options = 'None')][string]$Kind, [AllowEmptyCollection()][string[]]$Paths)
-  $arguments = @('--literal-pathspecs', 'ls-files', '-z')
-  if ([string]::Equals($Kind, 'Tracked', [StringComparison]::Ordinal)) { $arguments += '--stage' } else { $arguments += '--others'; if ([string]::Equals($Kind, 'Untracked', [StringComparison]::Ordinal)) { $arguments += '--exclude-standard' } }
+function Get-CrgOperationGitLiteralBatches {
+  param([AllowEmptyCollection()][string[]]$Paths)
   $batches = [Collections.Generic.List[object]]::new(); $batch = [Collections.Generic.List[string]]::new(); $length = 0
   foreach ($path in $Paths) {
     if ($path.Length -gt 8000) { throw 'staging literal path exceeds the native argument bound' }
@@ -691,20 +963,41 @@ function Read-CrgOperationGitLiteralInventory {
     $batch.Add($path); $length += $path.Length + 4
   }
   if ($batch.Count -gt 0 -or $batches.Count -eq 0) { $batches.Add($batch.ToArray()) }
+  return ,$batches
+}
+
+function Read-CrgOperationGitLiteralInventory {
+  param([object]$State, [ValidatePattern('\A(?:Tracked|Untracked|Ignored)\z', Options = 'None')][string]$Kind, [AllowEmptyCollection()][string[]]$Paths)
+  $arguments = @('--literal-pathspecs', 'ls-files', '-z')
+  $includeVisibility = [string]::Equals($Kind, 'Tracked', [StringComparison]::Ordinal) -and $Paths.Count -eq 0
+  $maximum = $script:CrgGitInventoryMaximumBytes
+  if ([string]::Equals($Kind, 'Tracked', [StringComparison]::Ordinal)) { $arguments += '--stage' } else { $arguments += '--others'; if ([string]::Equals($Kind, 'Untracked', [StringComparison]::Ordinal)) { $arguments += '--exclude-standard' } }
+  if ($includeVisibility) {
+    # One index snapshot binds visibility to the exact staged entry. Allow its
+    # tag and space per bounded record, then enforce the original staged bound.
+    $arguments += '-v'
+    $maximum += $script:CrgGitInventoryTagBytes * $script:CrgGitInventoryMaximumRecords
+  }
+  $batches = Get-CrgOperationGitLiteralBatches $Paths
   $entries = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
   $totalBytes = 0
   foreach ($pathsBatch in $batches) {
-    $result = Invoke-CrgOperationGitChild -State $State -Arguments ($arguments + @('--') + $pathsBatch) -Maximum 16777216 -TimeoutMilliseconds 120000
+    $result = Invoke-CrgOperationGitChild -State $State -Arguments ($arguments + @('--') + $pathsBatch) -Maximum $maximum -TimeoutMilliseconds 120000
     $totalBytes += $result.Bytes.Length
-    if ($totalBytes -gt 16777216) { throw 'combined staging inventory exceeds the acquisition bound' }
-    foreach ($entry in (Read-CrgOperationGitInventory -State $State -Result $result -Kind $Kind)) {
-      if (-not $entries.ContainsKey($entry.Path)) { $entries.Add($entry.Path, $entry) }
-      # First-wins dedup must not drop a folder record behind a file record of
-      # the same name, or the reverse: no listing of one folder returns both.
-      elseif (-not [string]::Equals($Kind, 'Tracked', [StringComparison]::Ordinal) -and $entries[$entry.Path].FolderRecord -ne $entry.FolderRecord) { throw 'staging inventory lists one name as both a file and a folder record' }
-    }
+    if ($totalBytes -gt $maximum) { throw 'combined staging inventory exceeds the acquisition bound' }
+    Add-CrgOperationGitInventory -State $State -Result $result -Kind $Kind -IncludeVisibility:$includeVisibility -Entries $entries
   }
   return $entries
+}
+
+function Add-CrgOperationGitInventory {
+  param([object]$State, [object]$Result, [string]$Kind, [switch]$IncludeVisibility, [Collections.Generic.Dictionary[string,object]]$Entries)
+  foreach ($entry in (Read-CrgOperationGitInventory -State $State -Result $Result -Kind $Kind -IncludeVisibility:$IncludeVisibility)) {
+    if (-not $Entries.ContainsKey($entry.Path)) { $Entries.Add($entry.Path, $entry) }
+    # First-wins dedup must not drop a folder record behind a file record of
+    # the same name, or the reverse: no listing of one folder returns both.
+    elseif (-not [string]::Equals($Kind, 'Tracked', [StringComparison]::Ordinal) -and $Entries[$entry.Path].FolderRecord -ne $entry.FolderRecord) { throw 'staging inventory lists one name as both a file and a folder record' }
+  }
 }
 
 function Read-CrgOperationGitStagedLiteralMap {
@@ -1075,17 +1368,13 @@ function Invoke-CrgPairedGitLfsPrePush {
     Assert-CrgOperationGitNamespace -State $state
     Open-CrgOperationGitLfsExecutable -State $state
     $digest = Get-CrgOperationGitDigest -Bytes $InputBytes
-    $state.InputRecord = & $state.NativeModule {
+    $inputRecord = & $state.NativeModule {
       param($State, $Bytes, $Digest)
       New-CrgOwnedBinaryFile -Custody $State.Custody -Parent $State.Directory -Leaf 'lfs-pre-push.stdin' -Bytes $Bytes -ExpectedSha256 $Digest
     } $state $InputBytes $digest
-    $added = $false; $state.InputRecord.Handle.DangerousAddRef([ref]$added); $state.InputAddedRef = $added
-    $state.InputHandle = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new($state.InputRecord.Handle.DangerousGetHandle(), $false)
-    $state.InputStream = [IO.FileStream]::new($state.InputHandle, [IO.FileAccess]::Read, 8192, $false)
-    $state.InputStream.Position = 0
-    $result = Invoke-CrgOperationGitChild -State $state -Arguments @('pre-push', '--', $RemoteName, $RemoteLocation) -Maximum 16777216 -LfsPrePush
+    $result = Invoke-CrgOperationGitChild -State $state -Arguments @('pre-push', '--', $RemoteName, $RemoteLocation) -Maximum 16777216 -LfsPrePush -InputRecord $inputRecord
     if ($result.ExitCode -ne 0) { throw "Git LFS pre-push failed with exit code $($result.ExitCode); public push is refused" }
-    $actual = & $state.NativeModule { param($Record) Get-CrgOwnedBinaryFileDigest -Record $Record } $state.InputRecord
+    $actual = & $state.NativeModule { param($Record) Get-CrgOwnedBinaryFileDigest -Record $Record } $inputRecord
     if ($actual.Length -ne $InputBytes.Length -or $actual.Sha256 -cne $digest -or (Get-CrgOperationGitDigest -Bytes $InputBytes) -cne $digest) { throw 'Git LFS pre-push input differs from the validated captured bytes' }
     Assert-CrgOperationGitNamespace -State $state
     Write-Host '[paired-push] Git LFS pre-push completed.'
@@ -1116,3 +1405,731 @@ function Invoke-CrgPairedGitLfsPostCommit {
 }
 
 Export-ModuleMember -Function Invoke-CrgPairedGitLfsPrePush, Invoke-CrgPairedGitLfsPostCommit
+
+# The public token is resolved by reference. Paths and object identities exposed
+# for readers never select an operation, a destination or a cleanup handle.
+$script:CrgWorktreeCandidates = [Collections.Generic.Dictionary[object,object]]::new()
+
+function New-CrgCandidateDirectory {
+  param($State, $Parent, [string]$Leaf)
+  return & $State.NativeModule {
+    param($Custody,$Parent,$Leaf)
+    New-CrgPairedSnapshotOwnedDirectory -Custody $Custody -Parent $Parent -Leaf $Leaf -Path (Join-Path $Parent.Path $Leaf) -Label 'owned worktree candidate directory'
+  } $State.Custody $Parent $Leaf
+}
+
+function New-CrgCandidateControl {
+  param($State, $Parent, [string]$Leaf, [AllowEmptyCollection()][byte[]]$Bytes)
+  return & $State.NativeModule {
+    param($Custody,$Parent,$Leaf,$Bytes,$Digest)
+    New-CrgOwnedBinaryFile -Custody $Custody -Parent $Parent -Leaf $Leaf -Bytes $Bytes -ExpectedSha256 $Digest -CachedFlush
+  } $State.Custody $Parent $Leaf $Bytes (Get-CrgOperationGitDigest -Bytes $Bytes)
+}
+
+function Read-CrgCandidateGitSettings {
+  param($State)
+  # Only native conversion settings and clean-driver declarations enter the
+  # projection. In particular include, alias, fsmonitor, hooks, smudge and
+  # LFS extension command lines never become executable configuration.
+  $pattern = '^(core\.(autocrlf|eol|safecrlf|checkroundtripencoding|bigfilethreshold|attributesfile|ignorecase|filemode|symlinks|longpaths)|filter\..*\.(clean|process|required)|lfs\.extension\..*\.clean)$'
+  $result = Invoke-CrgOperationGitChild -State $State -Arguments @('config','--null','--get-regexp',$pattern) -Maximum 1048576
+  $map = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+  if ($result.ExitCode -eq 1 -and $result.Bytes.Length -eq 0) { return ,$map }
+  if ($result.ExitCode -ne 0 -or $result.Bytes.Length -eq 0 -or $result.Bytes[-1] -ne 0) { throw 'candidate Git settings are unavailable' }
+  $text = [Text.UTF8Encoding]::new($false,$true).GetString($result.Bytes,0,$result.Bytes.Length-1)
+  foreach ($entry in $text.Split([char]0)) {
+    $split = $entry.IndexOf([char]10)
+    $key = if ($split -lt 0) { $entry } else { $entry.Substring(0,$split) }
+    $value = if ($split -lt 0) { 'true' } else { $entry.Substring($split+1) }
+    if ($key -cnotmatch $pattern) { throw 'candidate Git setting has an unexpected name' }
+    $map[$key] = $value
+  }
+  return ,$map
+}
+
+function Get-CrgCandidateConfigText {
+  param($State, $Settings, $LfsDirectory)
+  $format = $State.ProjectContext.Domains[$State.Domain].ObjectFormat
+  $text = [Text.StringBuilder]::new()
+  $version = if ($format -ceq 'sha256') { 1 } else { 0 }
+  $null = $text.Append("[core]`n repositoryformatversion = $version`n bare = false`n")
+  foreach ($key in $Settings.get_Keys()) {
+    if (-not $key.StartsWith('core.',[StringComparison]::Ordinal)) { continue }
+    $value = $Settings[$key]
+    if ($value -match '[\x00-\x1f\x7f]') { throw "unsupported control character in Git normalization setting '$key'" }
+    $value = $value.Replace('\','\\').Replace('"','\"')
+    $null = $text.Append(' ').Append($key.Substring(5)).Append(' = "').Append($value).Append('"').Append([char]10)
+  }
+  if ($version -eq 1) { $null = $text.Append("[extensions]`n objectFormat = sha256`n") }
+  $drivers = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($key in $Settings.get_Keys()) {
+    if ($key -cmatch '^filter\.(.*)\.(clean|process|required)$') { $null = $drivers.Add($Matches[1]) }
+  }
+  foreach ($driver in $drivers) {
+    $prefix = 'filter.' + $driver + '.'
+    $clean = $null; $process = $null; $required = $null
+    $null = $Settings.TryGetValue($prefix+'clean',[ref]$clean)
+    $null = $Settings.TryGetValue($prefix+'process',[ref]$process)
+    $null = $Settings.TryGetValue($prefix+'required',[ref]$required)
+    if ($driver -match '[\x00-\x1f\x7f]') { throw 'invalid Git clean driver name' }
+    $name = $driver.Replace('\','\\').Replace('"','\"')
+    $null = $text.Append('[filter "').Append($name).Append('"]').Append([char]10)
+    if ($driver -ceq 'lfs' -and
+        (([string]::Equals($process,'git-lfs filter-process',[StringComparison]::Ordinal)) -or
+         ([string]::IsNullOrEmpty($process) -and [string]::Equals($clean,'git-lfs clean -- %f',[StringComparison]::Ordinal))) -and
+        -not @($Settings.get_Keys() | Where-Object { $_ -cmatch '^lfs\.extension\.' -and $Settings[$_].Length -gt 0 }).Count) {
+      Open-CrgOperationGitLfsExecutable -State $State
+      $exe = $State.LfsExecutable.Record.Path.Replace('\','/')
+      if ($exe -match "['`"\x00-\x1f]") { throw 'stock Git LFS executable path cannot be represented in a confined clean command' }
+      $command = if ($process) { 'process' } else { 'clean' }
+      $verb = if ($process) { 'filter-process' } else { 'clean -- %f' }
+      $null = $text.Append(" $command = `"'$exe' $verb`"`n required = true`n[lfs]`n storage = `"").Append($LfsDirectory.Path.Replace('\','/')).Append("`"`n")
+    } elseif ($clean -or $process) {
+      # A required driver with no program makes Git itself refuse only a leaf
+      # to which the effective attributes actually assign this external driver.
+      $null = $text.Append(" required = true`n")
+    } elseif ($null -ne $required) {
+      if ($required -notmatch '\A(?:true|false|yes|no|on|off|[+-]?[0-9]+|)\z') { throw 'malformed required clean-driver flag' }
+      $null = $text.Append(" required = $required`n")
+    }
+  }
+  return $text.ToString()
+}
+
+function New-CrgCandidateRepository {
+  param($State,[switch]$NormalizePublicFiles)
+  $source = $State.ProjectContext.Domains[$State.Domain]
+  Assert-CrgOperationGitNamespace -State $State
+  $gitDir = New-CrgCandidateDirectory $State $State.Directory 'gitdir'
+  $empty = New-CrgCandidateDirectory $State $State.Directory 'empty'
+  $objects = New-CrgCandidateDirectory $State $gitDir 'objects'
+  $objectInfo = New-CrgCandidateDirectory $State $objects 'info'
+  $alternateFile = & $State.NativeModule {
+    param($Custody,$Parent)
+    New-CrgAttributeNeutralControlFile -Custody $Custody -Parent $Parent -Leaf 'alternates' -Path (Join-Path $Parent.Path 'alternates') -Text '' -Label 'candidate object read sources'
+  } $State.Custody $objectInfo
+  $info = New-CrgCandidateDirectory $State $gitDir 'info'
+  $null = New-CrgCandidateDirectory $State $gitDir 'refs'
+  $lfs = New-CrgCandidateDirectory $State $State.Directory 'lfs'
+  $settings = if ($NormalizePublicFiles) { Read-CrgCandidateGitSettings $State } else { [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal) }
+  $utf8 = [Text.UTF8Encoding]::new($false,$true)
+  $null = New-CrgCandidateControl $State $gitDir 'HEAD' $utf8.GetBytes($source.Parent + [char]10)
+  $null = New-CrgCandidateControl $State $gitDir 'commondir' $utf8.GetBytes(".`n")
+  $disableSystemAttributes = $false
+  if ($NormalizePublicFiles) {
+    $attr = & $State.ProjectContext.Runtime.ReadFile -Path (Join-Path $source.CommonDir 'info/attributes') -Maximum 16777216 -AllowAbsent
+    if ($attr.Present) { $null = New-CrgCandidateControl $State $info 'attributes' $attr.Bytes }
+    foreach ($name in @('GIT_ATTR_GLOBAL','GIT_ATTR_SYSTEM')) {
+      $result=Invoke-CrgOperationGitChild -State $State -Arguments @('var',$name)
+      if ($result.ExitCode -eq 129) {
+        # The system attributes pathname is a Git build-time choice. An
+        # installation-prefix guess cannot establish custody of that file.
+        throw "Normalizing selected public worktree files requires Git to report both attribute paths through git var GIT_ATTR_GLOBAL and git var GIT_ATTR_SYSTEM (Git 2.42+). This build does not recognize $name."
+      }
+      if ($result.ExitCode -eq 1 -and $result.Bytes.Length -eq 0) {
+        if ($name -ceq 'GIT_ATTR_GLOBAL') { $settings['core.attributesfile']=(New-CrgCandidateControl $State $State.Directory 'empty-global-attributes' ([byte[]]@())).Path }
+        else { $disableSystemAttributes=$true }
+        continue
+      }
+      $path=Get-CrgOperationGitLine -Result $result
+      if (-not [IO.Path]::IsPathRooted($path)) { $path=Join-Path $State.ProjectContext.Root $path }
+      $path=[IO.Path]::GetFullPath($path.Replace('/','\'))
+      # The ordinary project reader intentionally excludes the Git installation
+      # and user settings directories. Pin exactly Git's two effective
+      # attribute sources. No external data becomes a candidate file.
+      & $State.Commands['Read-CrgAttachmentBytes'].Module { param($Path) Assert-CrgGovernancePath -Path $Path -Absolute -AllowGitMetadata } $path
+      $present = & $State.NativeModule {
+        param($State,$Path)
+        $root=[IO.Path]::GetPathRoot($Path)
+        $parent=Enter-CrgAttributeNeutralDirectoryChain -Path $root -Pins $State.Custody.DirectoryPins
+        $parts=$Path.Substring($root.Length).Split([char]'\')
+        for ($i=0;$i -lt $parts.Length;$i++) {
+          $errorCode=0; $last=$i -eq $parts.Length-1
+          $handle=if ($last) { [CrgAttributeNeutral.NativeV1]::OpenReadFileRelative($parent.Handle,$parts[$i],[ref]$errorCode) }
+            else { [CrgAttributeNeutral.NativeV1]::OpenHeldDirectoryRelative($parent.Handle,$parts[$i],[ref]$errorCode) }
+          if ($null -eq $handle -or $handle.IsInvalid) {
+            if ($null -ne $handle) { $handle.Dispose() }
+            if ($errorCode -in @(2,3)) { return $false }
+            throw "Git attribute source cannot be held without following links (Win32 $errorCode)"
+          }
+          $record=[pscustomobject]@{ Path=(Join-Path $parent.Path $parts[$i]); Handle=$handle; Label='effective Git attribute source'; DeniesRename=$true }
+          if ($last) {
+            if (-not [CrgAttributeNeutral.NativeV1]::IsOrdinarySingleLinkFile($handle)) { $handle.Dispose(); throw 'effective Git attribute source is not an ordinary single-link file' }
+            $State.CandidateAttributePins.Add($record)
+          } else {
+            if (-not [CrgAttributeNeutral.NativeV1]::IsOrdinaryDirectory($handle)) { $handle.Dispose(); throw 'effective Git attribute directory is a reparse point' }
+            $State.Custody.DirectoryPins.Add($record); $parent=$record
+          }
+        }
+        return $true
+      } $State $path
+      if ($name -ceq 'GIT_ATTR_GLOBAL') {
+        $settings['core.attributesfile']=if ($present) { $path } else { (New-CrgCandidateControl $State $State.Directory 'empty-global-attributes' ([byte[]]@())).Path }
+      } else { $disableSystemAttributes=-not $present }
+    }
+  }
+  $configText = Get-CrgCandidateConfigText $State $settings $lfs
+  $null = New-CrgCandidateControl $State $gitDir 'config' $utf8.GetBytes($configText)
+  $repo = [pscustomobject]@{ GitDir=$gitDir.Path; GitRecord=$gitDir; WorkTree=$State.ProjectContext.Root; Empty=$empty
+    ObjectDir=$objects.Path; Objects=$objects; AlternateFile=$alternateFile; Lfs=$lfs; SourceObjectDir=$source.ObjectDir
+    Format=$source.ObjectFormat; IndexPath=(Join-Path $gitDir.Path 'index'); IndexRecord=$null; Tree=$null
+    OutputDirectories=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    OutputFiles=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    LooseObjects=[Collections.Generic.List[object]]::new(); LfsObjects=[Collections.Generic.List[object]]::new() }
+  $State.CandidateRepository = $repo
+  $environment = [Collections.Generic.List[string]]::new()
+  foreach ($name in @('SYSTEMROOT','WINDIR','COMSPEC','PATHEXT','HOME','USERPROFILE','XDG_CONFIG_HOME','HOMEDRIVE','HOMEPATH','LOCALAPPDATA','APPDATA')) {
+    $value = [Environment]::GetEnvironmentVariable($name)
+    if ($null -ne $value) { $environment.Add($name+'='+$value) }
+  }
+  $environment.Add('Path='+[IO.Path]::GetDirectoryName($State.ProjectContext.GitExe))
+  foreach ($entry in @(('TEMP='+$State.Directory.Path),('TMP='+$State.Directory.Path),('GIT_INDEX_FILE='+$repo.IndexPath),
+    'GIT_CONFIG_NOSYSTEM=1','GIT_CONFIG_GLOBAL=NUL','GIT_NO_REPLACE_OBJECTS=1','GIT_NO_LAZY_FETCH=1','GIT_OPTIONAL_LOCKS=0','GIT_TERMINAL_PROMPT=0')) { $environment.Add($entry) }
+  if ($disableSystemAttributes) { $environment.Add('GIT_ATTR_NOSYSTEM=1') }
+  $State.EnvironmentEntries = $environment.ToArray()
+  # Git 2.56 refreshes an identical source loose object's mtime when a
+  # write finds it through an alternate. Only read-tree (without -u) sees
+  # the source. All blob and tree writes run against the standalone ODB.
+  $alternate = $source.ObjectDir.Replace('\','/')
+  if ($alternate.IndexOfAny([char[]]@(';','"',10,13)) -ge 0) { throw 'source alternate cannot be represented in the candidate Git environment' }
+  $State.EnvironmentEntries += 'GIT_ALTERNATE_OBJECT_DIRECTORIES='+$alternate
+  try {
+    $seed = Invoke-CrgOperationGitChild -State $State -Arguments @('read-tree','--no-sparse-checkout',$source.ParentTree)
+    if ($seed.ExitCode -ne 0 -or $seed.Bytes.Length -ne 0) { throw 'candidate could not seed the captured parent tree' }
+  } finally { $State.EnvironmentEntries = $environment.ToArray() }
+  return $repo
+}
+
+function Register-CrgCandidateOutput {
+  param($State,$Parent,[string]$Leaf,[switch]$Directory)
+  $repo = $State.CandidateRepository
+  $path = Join-Path $Parent.Path $Leaf
+  $records = if ($Directory) { $repo.OutputDirectories } else { $repo.OutputFiles }
+  if ($records.ContainsKey($path)) { return $records[$path] }
+  $errorCode = 0
+  if ($Directory) {
+    $handle = [CrgAttributeNeutral.NativeV1]::OpenHeldDirectoryRelative($Parent.Handle,$Leaf,[ref]$errorCode)
+    if ($null -eq $handle -or $handle.IsInvalid -or -not [CrgAttributeNeutral.NativeV1]::IsOrdinaryDirectory($handle)) {
+      if ($null -ne $handle) { $handle.Dispose() }; throw "candidate output directory lost no-follow custody '$path' (Win32 $errorCode)"
+    }
+    $record = [pscustomobject]@{ Path=$path; Handle=$handle; Label='candidate Git output directory'; DeferredCleanup=$true; CleanupIdentityBridge=$null; CleanupOwner=$null }
+    $State.Custody.OwnedDirectories.Add($record)
+  } else {
+    $handle = [CrgAttributeNeutral.NativeV1]::OpenReadFileRelative($Parent.Handle,$Leaf,[ref]$errorCode)
+    if ($null -eq $handle -or $handle.IsInvalid -or -not [CrgAttributeNeutral.NativeV1]::IsOrdinarySingleLinkFile($handle)) {
+      if ($null -ne $handle) { $handle.Dispose() }; throw "candidate output file lost single-link custody '$path' (Win32 $errorCode)"
+    }
+    $record = [pscustomobject]@{ Path=$path; Handle=$handle; Label='candidate Git output'; Sha256=$null; Length=0L }
+    $State.Custody.ControlFiles.Add($record)
+    $actual = & $State.NativeModule { param($Record) Get-CrgOwnedBinaryFileDigest -Record $Record } $record
+    $record.Sha256 = $actual.Sha256; $record.Length = $actual.Length
+    # Git creates loose objects read-only on Windows. Holding the no-follow
+    # single-link identity excludes rename and replacement during cleanup.
+    $attributes = [IO.File]::GetAttributes($path)
+    if (($attributes -band [IO.FileAttributes]::ReadOnly) -ne 0) { [IO.File]::SetAttributes($path,($attributes -band (-bnot [IO.FileAttributes]::ReadOnly))) }
+  }
+  $records.Add($path,$record)
+  return $record
+}
+
+function Complete-CrgCandidateOutputs {
+  param($State)
+  $repo = $State.CandidateRepository
+  if ($null -eq $repo) { return }
+  if ($null -ne $State.Session) { throw 'candidate output admission requires a quiescent Git child' }
+  foreach ($path in [IO.Directory]::EnumerateFileSystemEntries($repo.Objects.Path)) {
+    $name = [IO.Path]::GetFileName($path)
+    if ($name -ceq 'info') { continue }
+    if ($name -cnotmatch '\A[0-9a-f]{2}\z') { throw "unexpected candidate object directory '$name'" }
+    $folder = Register-CrgCandidateOutput $State $repo.Objects $name -Directory
+    foreach ($entryPath in [IO.Directory]::EnumerateFileSystemEntries($folder.Path)) {
+      $leaf = [IO.Path]::GetFileName($entryPath); $oid = $name+$leaf
+      Assert-CrgOperationGitOid -Oid $oid -ObjectFormat $repo.Format
+      if (-not $repo.OutputFiles.ContainsKey($entryPath)) {
+        $record = Register-CrgCandidateOutput $State $folder $leaf
+        $repo.LooseObjects.Add([pscustomobject]@{ Oid=$oid; Path=$record.Path; Length=$record.Length; Sha256=$record.Sha256 })
+      }
+    }
+  }
+  if ([IO.File]::Exists($repo.IndexPath)) { $repo.IndexRecord = Register-CrgCandidateOutput $State $repo.GitRecord 'index' }
+  # Stock LFS clean installs stock hooks on first use. Its hooksPath points
+  # at this owned directory and none of its hook events runs during capture.
+  foreach ($path in [IO.Directory]::EnumerateFileSystemEntries($repo.Empty.Path)) {
+    $leaf=[IO.Path]::GetFileName($path)
+    if ($leaf -cnotmatch '\A(?:pre-push|post-checkout|post-merge|post-commit)\z') { throw "unrecognized candidate hook output '$leaf'" }
+    $null=Register-CrgCandidateOutput $State $repo.Empty $leaf
+  }
+  foreach ($leaf in @('index.lock')) {
+    if ([IO.File]::Exists((Join-Path $repo.GitDir $leaf))) { $null = Register-CrgCandidateOutput $State $repo.GitRecord $leaf }
+  }
+  # Only the stock process owns this subtree. Every step of enumeration opens
+  # the immediate child relative to its held ordinary parent before descending.
+  $pending = [Collections.Generic.Queue[object]]::new(); $pending.Enqueue($repo.Lfs)
+  while ($pending.Count -gt 0) {
+    $parent = $pending.Dequeue()
+    foreach ($path in [IO.Directory]::EnumerateFileSystemEntries($parent.Path)) {
+      $leaf = [IO.Path]::GetFileName($path)
+      if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::Directory) {
+        $folder = Register-CrgCandidateOutput $State $parent $leaf -Directory; $pending.Enqueue($folder)
+      } elseif (-not $repo.OutputFiles.ContainsKey($path)) {
+        $record = Register-CrgCandidateOutput $State $parent $leaf
+        if ($path.Substring($repo.Lfs.Path.Length+1) -cmatch '\Aobjects\\([a-f0-9]{2})\\([a-f0-9]{2})\\([a-f0-9]{64})\z') {
+          $oid = $Matches[3]
+          if (-not $oid.StartsWith($Matches[1]+$Matches[2],[StringComparison]::Ordinal) -or $record.Sha256 -cne $oid) { throw 'stock Git LFS payload differs from its object address' }
+          $repo.LfsObjects.Add([pscustomobject]@{ Oid=$oid; Sha256=$oid; Path=$path; Length=$record.Length })
+        }
+      }
+    }
+  }
+}
+
+function Write-CrgCandidateRawBlobs {
+  param($State,[object[]]$Entries,[switch]$SetIndex)
+  $index = 0
+  while ($index -lt $Entries.Count) {
+    $hash = [Collections.Generic.List[string]]::new()
+    $cache = [Collections.Generic.List[string]]::new()
+    $expected = [Text.StringBuilder]::new()
+    $bound = 0
+    do {
+      $entry = $Entries[$index]
+      $leaf = 'raw-'+$State.Observations.Count+'-'+$index+'.bin'
+      $path = Join-Path $State.Directory.Path $leaf
+      $cost = 2*($path.Length+([string]$entry.Path).Length+96)+12
+      if ($hash.Count -gt 0 -and $bound+$cost -gt 28000) { break }
+      $bound += $cost
+      $oid = Get-CrgOperationGitDigest -Bytes $entry.Bytes -ObjectFormat $State.CandidateRepository.Format -ObjectKind blob
+      if ($null -ne $entry.PSObject.Properties['Oid'] -and $entry.Oid -cne $oid) { throw 'candidate baseline blob differs from its verified object identity' }
+      $record = New-CrgCandidateControl $State $State.Directory $leaf $entry.Bytes
+      $hash.Add($record.Path); $null = $expected.Append($oid).Append([char]10)
+      if ($SetIndex) { foreach ($value in @('--cacheinfo',$entry.Mode,$oid,$entry.Path)) { $cache.Add($value) } }
+      $index++
+    } while ($index -lt $Entries.Count -and $hash.Count -lt 60)
+    $result = Invoke-CrgOperationGitChild -State $State -Arguments (@('hash-object','-w','--no-filters','--')+$hash.ToArray()) -TimeoutMilliseconds 600000
+    if ($result.ExitCode -ne 0 -or -not [string]::Equals([Text.Encoding]::ASCII.GetString($result.Bytes),$expected.ToString(),[StringComparison]::Ordinal)) { throw 'candidate raw blob write failed exact identity verification' }
+    if ($SetIndex) {
+      $result = Invoke-CrgOperationGitChild -State $State -Arguments (@('update-index','--add')+$cache.ToArray()) -TimeoutMilliseconds 600000
+      if ($result.ExitCode -ne 0 -or $result.Bytes.Length -ne 0) { throw 'candidate private index update failed' }
+    }
+  }
+}
+
+function Read-CrgCandidateGitlink {
+  param($State,$Selection,[string]$Relative)
+  $working = $Selection.WorkingReads
+  $root = Join-Path $State.ProjectContext.Root $Relative
+  $dotGit = Join-Path $root '.git'
+  $reader = Get-CrgOperationGitCommand -Runtime $State.ProjectContext.Runtime -Module paired-operation -Name Open-CrgPairedOperationReads
+  $directory = & $reader.Module {
+    param($Owner,$Root,$DotGit)
+    $readState=Get-CrgOperationReadState -Owner $Owner
+    $parent=Get-CrgOperationReadDirectory -State $readState -Path $Root
+    $errorCode=0
+    $handle=[CrgAttributeNeutral.NativeV1]::OpenReadDirectoryRelative($parent.Handle,'.git',[ref]$errorCode)
+    try {
+      if ($null -ne $handle -and -not $handle.IsInvalid) {
+        if (-not [CrgAttributeNeutral.NativeV1]::IsOrdinaryDirectory($handle)) { throw 'submodule metadata directory is a reparse point' }
+        $pin=Get-CrgOperationReadDirectory -State $readState -Path $DotGit
+        if (-not [CrgAttributeNeutral.NativeV1]::SameIdentity($handle,$pin.Handle)) { throw 'submodule metadata directory changed at capture' }
+        return $true
+      }
+      if ($errorCode -notin @(2,3,267)) { throw "submodule metadata cannot be classified (Win32 $errorCode)" }
+      return $false
+    } finally { if ($null -ne $handle) { $handle.Dispose() } }
+  } $working $root $dotGit
+  $gitDir=$dotGit
+  if (-not $directory) {
+    $file=& $working.Runtime.ReadFile -Path $dotGit -Maximum 16384 -AllowAbsent
+    if (-not $file.Present) { return $null }
+    $text=[Text.UTF8Encoding]::new($false,$true).GetString($file.Bytes)
+    if ($text -cnotmatch '\Agitdir: ([^\x00-\x1f]+)\r?\n?\z') { throw "gitlink '$Relative' has a malformed Git directory pointer" }
+    $target=$Matches[1].Replace('/','\')
+    if (-not [IO.Path]::IsPathRooted($target)) { $target=Join-Path $root $target }
+    $gitDir=[IO.Path]::GetFullPath($target)
+    $modules=(Join-Path $State.ProjectContext.Domains.public.CommonDir 'modules')+'\'
+    if (-not $gitDir.StartsWith($modules,[StringComparison]::OrdinalIgnoreCase)) { throw "gitlink '$Relative' points outside the attached submodule database" }
+  }
+  $admin = & $reader.Module {
+    param($Owner,$GitDir)
+    Get-CrgOperationReadDirectory -State (Get-CrgOperationReadState -Owner $Owner) -Path $GitDir
+  } $working $gitDir
+  $commonRecord=& $working.Runtime.ReadFile -Path (Join-Path $admin.Path 'commondir') -Maximum 16384 -AllowAbsent
+  $common=$admin.Path
+  if ($commonRecord.Present) {
+    $text=[Text.UTF8Encoding]::new($false,$true).GetString($commonRecord.Bytes)
+    if ($text -cnotmatch '\A([^\x00-\x1f]+)\r?\n?\z') { throw 'submodule common directory pointer is malformed' }
+    $target=$Matches[1].Replace('/','\')
+    if (-not [IO.Path]::IsPathRooted($target)) { $target=Join-Path $admin.Path $target }
+    $common=[IO.Path]::GetFullPath($target)
+    $modules=(Join-Path $State.ProjectContext.Domains.public.CommonDir 'modules')+'\'
+    if (-not $common.StartsWith($modules,[StringComparison]::OrdinalIgnoreCase) -and -not [string]::Equals($common,$dotGit,[StringComparison]::OrdinalIgnoreCase)) { throw "gitlink '$Relative' uses an external common directory" }
+  }
+  foreach ($path in @((Join-Path $admin.Path 'HEAD'),(Join-Path $common 'config'))) {
+    $null=& $working.Runtime.ReadFile -Path $path -Maximum 1048576
+  }
+  foreach ($leaf in @('alternates','http-alternates')) {
+    $file=& $working.Runtime.ReadFile -Path (Join-Path $common ('objects/info/'+$leaf)) -Maximum 65536 -AllowAbsent
+    if ($file.Present) { throw "gitlink '$Relative' uses an additional object database" }
+  }
+  $prefix=@(('--git-dir='+$admin.Path),('--work-tree='+$root))
+  $oid=Get-CrgOperationGitLine -Result (Invoke-CrgOperationGitChild -State $State -Arguments ($prefix+@('rev-parse','--verify','--end-of-options','HEAD^{commit}')))
+  Assert-CrgOperationGitOid -Oid $oid -ObjectFormat $State.CandidateRepository.Format
+  $commit=Invoke-CrgOperationGitChild -State $State -Arguments ($prefix+@('cat-file','commit',$oid)) -Maximum 2097152
+  if ($commit.ExitCode -ne 0 -or (Get-CrgOperationGitDigest -Bytes $commit.Bytes -ObjectFormat $State.CandidateRepository.Format) -cne $oid) { throw 'submodule HEAD differs from the captured raw commit' }
+  return $oid
+}
+
+function Set-CrgCandidatePublicEntries {
+  param($State,$Selection)
+  $paths = $Selection.PublicPaths
+  Assert-CrgOperationGitLiteralPaths -Runtime $State.ProjectContext.Runtime -Paths $paths
+  Assert-CrgOperationGitLiteralPaths -Runtime $State.ProjectContext.Runtime -Paths $Selection.PublicRemovedPaths
+  Assert-CrgOperationGitLiteralPaths -Runtime $State.ProjectContext.Runtime -Paths $Selection.PrivateExclusions
+  if ($Selection.PublicRemovedPaths.Count) { Remove-CrgOperationGitIndexPaths $State $Selection.PublicRemovedPaths }
+  if ($paths.Count -eq 0) { return }
+  if ($Selection.PublicEntries.Count -ne $paths.Count -or $Selection.PrivateExclusions.Count -eq 0) { throw 'candidate public paths lack exact kinds or private exclusions' }
+  $excluded = [Collections.Generic.HashSet[string]]::new([string[]]$Selection.PrivateExclusions,[StringComparer]::OrdinalIgnoreCase)
+  $regular = [Collections.Generic.List[string]]::new()
+  $attributes = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $needed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  for ($index=0; $index -lt $paths.Count; $index++) {
+    $path=$paths[$index]; $entry=$Selection.PublicEntries[$index]
+    if (-not [string]::Equals($entry.Path,$path,[StringComparison]::Ordinal)) { throw 'candidate public path kind is not bound to the selected path' }
+    $prefix=$path
+    while ($true) {
+      if ($excluded.Contains($prefix)) { throw "candidate public path '$path' is privately reserved" }
+      $last=$prefix.LastIndexOf([char]'/')
+      if ($last -lt 0) { break }
+      $prefix=$prefix.Substring(0,$last); $null=$attributes.Add($prefix+'/.gitattributes')
+    }
+    if ($entry.Kind -ceq 'directory' -and $entry.Mode -ceq '160000') {
+      $oid=Read-CrgCandidateGitlink $State $Selection $path
+      if ($null -ne $oid) {
+        $result=Invoke-CrgOperationGitChild -State $State -Arguments @('update-index','--add','--cacheinfo','160000',$oid,$path)
+        if ($result.ExitCode -ne 0 -or $result.Bytes.Length -ne 0) { throw "candidate gitlink update failed for '$path'" }
+      }
+      # Ordinary add preserves the parent gitlink for a deinitialized folder
+      # with no nested Git directory, even if ordinary files occupy the folder.
+      continue
+    }
+    if ($entry.Kind -cne 'file' -or $entry.Mode -cnotmatch '\A100(?:644|755)\z') { throw 'candidate public selection contains a nonregular path' }
+    $regular.Add($path); $null=$needed.Add($path)
+  }
+  if ($regular.Count -eq 0) { return }
+  $null = $attributes.Add('.gitattributes')
+  $fallback = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($path in $attributes) {
+    $record = & $Selection.WorkingReads.Runtime.ReadFile -Path (Join-Path $State.ProjectContext.Root $path) -Maximum 16777216 -AllowAbsent
+    if (-not $record.Present) { $null = $fallback.Add($path) }
+  }
+  # The index EOL field uses Git's binary/CRLF classifier. Only crlf and
+  # mixed keep text=auto from converting a selected worktree file. The
+  # formatter requests no working-tree statistics or object writes.
+  $old = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+  $classify = [Collections.Generic.List[string]]::new()
+  foreach ($entry in $Selection.GoverningSource.PublicEntries) {
+    if ($entry.Mode -cnotmatch '\A100(?:644|755)\z') { continue }
+    if ($fallback.Contains($entry.Path)) { $old.Add($entry.Path,$entry) }
+    elseif ($needed.Contains($entry.Path)) { $old.Add($entry.Path,$entry); $classify.Add($entry.Path) }
+  }
+  $wanted = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($path in $fallback) { if ($old.ContainsKey($path)) { $null=$wanted.Add($old[$path].Oid) } }
+  if ($classify.Count) {
+    $saved=$State.EnvironmentEntries
+    $State.EnvironmentEntries=$saved+('GIT_ALTERNATE_OBJECT_DIRECTORIES='+$State.CandidateRepository.SourceObjectDir.Replace('\','/'))
+    try {
+      foreach ($batch in (Get-CrgOperationGitLiteralBatches $classify.ToArray())) {
+        $result=Invoke-CrgOperationGitChild -State $State -Arguments (@('--literal-pathspecs','ls-files','-z','--format=%(eolinfo:index)%x09%(objectname)%x09%(path)','--')+$batch) -Maximum $script:CrgGitInventoryMaximumBytes -TimeoutMilliseconds 120000
+        if ($result.ExitCode -ne 0 -or $result.Bytes.Length -eq 0 -or $result.Bytes[-1] -ne 0) { throw 'candidate baseline EOL inventory is incomplete' }
+        $rows=[Text.UTF8Encoding]::new($false,$true).GetString($result.Bytes,0,$result.Bytes.Length-1).Split([char]0)
+        $pending=[Collections.Generic.HashSet[string]]::new([string[]]$batch,[StringComparer]::Ordinal)
+        foreach ($row in $rows) {
+          if ($row -cnotmatch '\A(lf|crlf|mixed|none|-text)\t([0-9a-f]+)\t([^\x00-\x1f]+)\z') { throw 'candidate baseline EOL inventory contains an invalid row' }
+          $kind=$Matches[1]; $oid=$Matches[2]; $path=$Matches[3]
+          if (-not $pending.Remove($path) -or -not [string]::Equals($old[$path].Oid,$oid,[StringComparison]::Ordinal)) { throw 'candidate EOL classification differs from the captured parent' }
+          if ($kind -ceq 'crlf' -or $kind -ceq 'mixed') { $null=$wanted.Add($oid) }
+        }
+        if ($pending.Count) { throw 'candidate baseline EOL classification omitted a selected entry' }
+      }
+    } finally { $State.EnvironmentEntries=$saved }
+  }
+  $read = Get-CrgOperationGitCommand -Runtime $State.ProjectContext.Runtime -Module central-context -Name Read-CrgCentralObjectBatch
+  $requests = [Collections.Generic.List[object]]::new()
+  foreach ($oid in $wanted) {
+    $requests.Add([pscustomobject]@{ Oid=$oid; Type='blob'; Maximum=[int]::MaxValue })
+    if ($requests.Count -ge 32) {
+      $data = & $read -ProjectContext $State.ProjectContext -Domain public -Requests $requests.ToArray()
+      Write-CrgCandidateRawBlobs $State @(foreach ($key in $data.get_Keys()) { [pscustomobject]@{ Oid=$key; Path=''; Bytes=$data[$key] } })
+      $requests.Clear()
+    }
+  }
+  if ($requests.Count -gt 0) {
+    $data = & $read -ProjectContext $State.ProjectContext -Domain public -Requests $requests.ToArray()
+    Write-CrgCandidateRawBlobs $State @(foreach ($key in $data.get_Keys()) { [pscustomobject]@{ Oid=$key; Path=''; Bytes=$data[$key] } })
+  }
+  $specs = [Text.UTF8Encoding]::new($false,$true).GetBytes(($regular.ToArray() -join [char]0)+[char]0)
+  $record = New-CrgCandidateControl $State $State.Directory 'selected-paths' $specs
+  # Nested Git calls made by the pinned LFS clean process see only these
+  # explicit selectors. Both Git and LFS can read the selected held leaves
+  # directly; neither receives the author's index, Git dir or object store.
+  $environment=$State.EnvironmentEntries
+  $repo=$State.CandidateRepository
+  if ($null -ne $State.LfsExecutable) {
+    $null=& $Selection.WorkingReads.Runtime.ReadFile -Path (Join-Path $State.ProjectContext.Root '.lfsconfig') -Maximum 16777216 -AllowAbsent
+  }
+  $State.EnvironmentEntries=$environment+@( ('GIT_DIR='+$repo.GitDir),('GIT_COMMON_DIR='+$repo.GitDir),('GIT_WORK_TREE='+$repo.WorkTree),
+    ('GIT_OBJECT_DIRECTORY='+$repo.ObjectDir),'GIT_CONFIG_COUNT=2','GIT_CONFIG_KEY_0=core.hooksPath',('GIT_CONFIG_VALUE_0='+$repo.Empty.Path),
+    'GIT_CONFIG_KEY_1=lfs.storage',('GIT_CONFIG_VALUE_1='+$repo.Lfs.Path))
+  try {
+    $result = Invoke-CrgOperationGitChild -State $State -Arguments @('--literal-pathspecs','add','--force',('--pathspec-from-file='+$record.Path),'--pathspec-file-nul') -Maximum 1048576 -TimeoutMilliseconds 600000
+  } finally { $State.EnvironmentEntries=$environment }
+  if ($result.ExitCode -ne 0) { throw ('candidate public normalization failed: '+[Text.UTF8Encoding]::new($false,$false).GetString($result.Bytes)) }
+  $updated = Read-CrgOperationGitStagedLiteralMap -State $State -Paths $regular.ToArray()
+  foreach ($path in $regular) { if (-not $updated.ContainsKey($path)) { throw "candidate normalization omitted '$path'" } }
+}
+
+function Close-CrgCandidateStates {
+  param($States)
+  foreach ($state in $States.Values) {
+    if ($null -ne $state.Session) {
+      # The normal close owns the stop/quiescence decision. Do not inspect
+      # output names while a Git child can still create or replace them.
+      $result = @(& $state.Commands['Stop-CrgPairedReviewProcess'] -Session $state.Session -TimeoutMilliseconds 10000)
+      if ($result.Count -ne 1 -or -not $result[0].Quiescent -or $null -ne $result[0].Error) { throw 'candidate child cleanup is unconfirmed' }
+      $result = @(& $state.Commands['Close-CrgPairedReviewProcess'] -Session $state.Session)
+      if ($result.Count -ne 1 -or -not $result[0].Closed -or -not $result[0].Quiescent -or $null -ne $result[0].Error) { throw 'candidate child close is unconfirmed' }
+      $state.Session=$null
+    }
+    if (-not $state.Closed) {
+      Complete-CrgCandidateOutputs $state
+      Close-CrgOperationGitState -State $state
+    }
+  }
+}
+
+function Open-CrgPairedWorktreeCandidate {
+  [CmdletBinding()]
+  param([Parameter(Mandatory=$true)]$ProjectContext,[Parameter(Mandatory=$true)]$OperationLock,[Parameter(Mandatory=$true)]$Selection)
+  if ($null -eq $Selection.WorkingReads -or $Selection.WorkingReads.Runtime.ReadFile -isnot [scriptblock] -or
+      -not [string]::Equals($Selection.GoverningSource.PublicTreeOid,$ProjectContext.Domains.public.ParentTree,[StringComparison]::Ordinal) -or
+      -not [string]::Equals($Selection.GoverningSource.PrivateTreeOid,$ProjectContext.Domains.private.ParentTree,[StringComparison]::Ordinal)) { throw 'candidate requires selection from the captured attached parents' }
+  $assertReads = Get-CrgOperationGitCommand -Runtime $ProjectContext.Runtime -Module paired-operation -Name Assert-CrgPairedOperationReads
+  & $assertReads -Owner $Selection.WorkingReads
+  $states = @{}; $domains=@{}
+  try {
+    $normalizePublic=$false
+    foreach ($entry in $Selection.PublicEntries) {
+      if ([string]::Equals($entry.Kind,'file',[StringComparison]::Ordinal)) { $normalizePublic=$true; break }
+    }
+    foreach ($name in @('private','public')) {
+      $state = Open-CrgOperationGitState -ProjectContext $ProjectContext -OperationLock $OperationLock -Domain $name -ReviewRead
+      $states.Add($name,$state)
+      $repo = New-CrgCandidateRepository $state -NormalizePublicFiles:($name -ceq 'public' -and $normalizePublic)
+      if ($name -ceq 'private') {
+        Assert-CrgOperationGitLiteralPaths -Runtime $ProjectContext.Runtime -Paths @($Selection.PrivateEntries | ForEach-Object { $_.Path })
+        $remove = [Collections.Generic.List[string]]::new(); $add = [Collections.Generic.List[object]]::new()
+        foreach ($entry in $Selection.PrivateEntries) {
+          if ($entry.Mode -ceq '0' -and $null -eq $entry.Bytes) { $remove.Add($entry.Path) }
+          elseif ($entry.Mode -cmatch '\A100(?:644|755)\z' -and $entry.Bytes -is [byte[]] -and $entry.Bytes.Length -le 16777216) { $add.Add($entry) }
+          else { throw 'candidate private entry is not a raw regular leaf or explicit removal' }
+        }
+        if ($remove.Count) { Remove-CrgOperationGitIndexPaths $state $remove.ToArray() }
+        Write-CrgCandidateRawBlobs $state $add.ToArray() -SetIndex
+      } else { Set-CrgCandidatePublicEntries $state $Selection }
+      $repo.Tree = Get-CrgOperationGitLine -Result (Invoke-CrgOperationGitChild -State $state -Arguments @('write-tree','--missing-ok') -TimeoutMilliseconds 600000)
+      Assert-CrgOperationGitOid -Oid $repo.Tree -ObjectFormat $repo.Format
+      Complete-CrgCandidateOutputs $state
+      if ($null -eq $repo.IndexRecord) { throw 'candidate Git index is absent after tree capture' }
+      $source = $ProjectContext.Domains[$name]
+      # Readers now need both unchanged parent objects and this overlay. From
+      # this point onward the candidate repository has no writable Git child.
+      $alternate=$source.ObjectDir.Replace('\','/')+[char]10
+      $code=0
+      if (-not [CrgAttributeNeutral.NativeV1]::WriteUtf8Exact($repo.AlternateFile.Handle,$alternate,[ref]$code) -or
+          -not [string]::Equals([CrgAttributeNeutral.NativeV1]::ReadUtf8Exact($repo.AlternateFile.Handle,[ref]$code),$alternate,[StringComparison]::Ordinal)) { throw 'candidate object read source could not be sealed' }
+      $domain = [pscustomobject]@{ GitDir=$repo.GitDir; CommonDir=$repo.GitDir; ObjectDir=$repo.ObjectDir; SourceObjectDir=$source.ObjectDir
+        Parent=$source.Parent; ParentTree=$source.ParentTree; Tree=$repo.Tree; ObjectFormat=$repo.Format; Ref=$source.Ref; IndexPath=$repo.IndexPath
+        IndexSha256=$repo.IndexRecord.Sha256; LooseObjects=@($repo.LooseObjects | ForEach-Object { $_.PSObject.Copy() })
+        LfsObjects=@($repo.LfsObjects | ForEach-Object { $_.PSObject.Copy() }) }
+      $domains.Add($name,$domain)
+    }
+    & $assertReads -Owner $Selection.WorkingReads
+    $token = [pscustomobject]@{ ProjectContext=$ProjectContext; Root=$states.private.Directory.Path; Domains=$domains }
+    $script:CrgWorktreeCandidates.Add($token,[pscustomobject]@{ States=$states; ProjectContext=$ProjectContext })
+    return $token
+  } catch {
+    try { Close-CrgCandidateStates $states }
+    catch {
+      $_.Exception.Data['CrgPairedGitOperationState']=$states
+      foreach ($state in $states.Values) { if ($null -ne $state.Session) { $_.Exception.Data['CrgPairedProcessSession']=$state.Session; break } }
+      throw
+    }
+    throw
+  }
+}
+
+function Assert-CrgPairedWorktreeCandidate {
+  [CmdletBinding()]
+  param([Parameter(Mandatory=$true)]$Candidate)
+  $owner=$null
+  if (-not $script:CrgWorktreeCandidates.TryGetValue($Candidate,[ref]$owner) -or
+      -not [object]::ReferenceEquals($Candidate.ProjectContext,$owner.ProjectContext) -or
+      -not [string]::Equals($Candidate.Root,$owner.States.private.Directory.Path,[StringComparison]::Ordinal) -or
+      $Candidate.Domains -isnot [Collections.IDictionary] -or $Candidate.Domains.Count -ne 2) { throw 'worktree candidate owner is absent or changed' }
+  foreach ($name in @('public','private')) {
+    $state=$owner.States[$name]; $repo=$state.CandidateRepository; $source=$owner.ProjectContext.Domains[$name]; $view=$Candidate.Domains[$name]
+    Assert-CrgOperationGitState -State $state
+    $expected=@{ GitDir=$repo.GitDir; CommonDir=$repo.GitDir; ObjectDir=$repo.ObjectDir; SourceObjectDir=$repo.SourceObjectDir; Parent=$source.Parent
+      ParentTree=$source.ParentTree; Tree=$repo.Tree; ObjectFormat=$repo.Format; Ref=$source.Ref; IndexPath=$repo.IndexPath; IndexSha256=$repo.IndexRecord.Sha256 }
+    foreach ($key in $expected.Keys) {
+      if (-not [string]::Equals($view.$key,$expected[$key],[StringComparison]::Ordinal)) { throw "candidate $name $key changed after capture" }
+    }
+    foreach ($kind in @('LooseObjects','LfsObjects')) {
+      if ($view.$kind -isnot [object[]] -or $view.$kind.Length -ne $repo.$kind.Count) { throw 'candidate object inventory changed after capture' }
+      for ($i=0;$i -lt $view.$kind.Length;$i++) {
+        $entry=$view.$kind[$i]; $record=$repo.OutputFiles[$repo.$kind[$i].Path]
+        if (-not [string]::Equals($entry.Path,$record.Path,[StringComparison]::Ordinal) -or $entry.Length -ne $record.Length -or
+            -not [string]::Equals($entry.Sha256,$record.Sha256,[StringComparison]::Ordinal)) { throw 'candidate output identity changed after capture' }
+        $oid=if ($kind -ceq 'LfsObjects') { $record.Sha256 } else { [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($record.Path))+[IO.Path]::GetFileName($record.Path) }
+        if (-not [string]::Equals($entry.Oid,$oid,[StringComparison]::Ordinal)) { throw 'candidate object address changed after capture' }
+      }
+    }
+  }
+}
+
+function Close-CrgPairedWorktreeCandidate {
+  [CmdletBinding()]
+  param([Parameter(Mandatory=$true)]$Candidate)
+  $owner=$null
+  if (-not $script:CrgWorktreeCandidates.TryGetValue($Candidate,[ref]$owner)) { throw 'candidate has no active owner' }
+  try { Close-CrgCandidateStates $owner.States }
+  catch { $_.Exception.Data['CrgPairedWorktreeCandidate']=$Candidate; throw }
+  $null=$script:CrgWorktreeCandidates.Remove($Candidate)
+}
+
+Export-ModuleMember -Function Open-CrgPairedWorktreeCandidate, Assert-CrgPairedWorktreeCandidate, Close-CrgPairedWorktreeCandidate
+
+$script:CrgWorktreeInventories = [Collections.Generic.Dictionary[object,object]]::new()
+
+function Initialize-CrgWorktreeInventoryDomain {
+  param($State)
+  $source=$State.ProjectContext.Domains[$State.Domain]
+  Assert-CrgOperationGitNamespace -State $State
+  $directory=New-CrgCandidateDirectory $State $State.Directory 'inventory'
+  $copied=& $State.ProjectContext.Runtime.ReadFile -Path $source.IndexPath -Maximum 67108864
+  $null=New-CrgCandidateControl $State $directory 'index' $copied.Bytes
+  foreach ($file in @('HEAD','config.worktree','info/sparse-checkout')) {
+    $sourceFile=& $State.ProjectContext.Runtime.ReadFile -Path (Join-Path $source.GitDir $file) -Maximum 16777216 -AllowAbsent
+    if (-not $sourceFile.Present) { if ($file -ceq 'HEAD') { throw 'inventory requires the captured Git HEAD' }; continue }
+    if ($file -ceq 'info/sparse-checkout') {
+      $info=New-CrgCandidateDirectory $State $directory 'info'
+      $null=New-CrgCandidateControl $State $info 'sparse-checkout' $sourceFile.Bytes
+    } else { $null=New-CrgCandidateControl $State $directory $file $sourceFile.Bytes }
+  }
+  # Conditional config includes depend on the original Git directory. Freeze
+  # effective listing options there before attaching the scratch gitdir to the
+  # real common directory for info/exclude, sparse trees and ordinary objects.
+  $settingsPattern='^core\.(excludesfile|ignorecase|filemode|symlinks|precomposeunicode|sparsecheckout|sparsecheckoutcone|untrackedcache|ignorestat|checkstat|trustctime|longpaths)$'
+  $settings=Invoke-CrgOperationGitChild -State $State -Arguments @('config','--null','--get-regexp',$settingsPattern) -Maximum 1048576
+  if ($settings.ExitCode -eq 0) {
+    if ($settings.Bytes.Length -eq 0 -or $settings.Bytes[-1] -ne 0) { throw 'inventory settings are incomplete' }
+    $rows=[Text.UTF8Encoding]::new($false,$true).GetString($settings.Bytes,0,$settings.Bytes.Length-1).Split([char]0)
+    foreach ($row in $rows) {
+      $split=$row.IndexOf([char]10)
+      $key=if ($split -ge 0) { $row.Substring(0,$split) } else { $row }
+      $value=if ($split -ge 0) { $row.Substring($split+1) } else { 'true' }
+      if ($key -cnotmatch $settingsPattern) { throw 'inventory received an unexpected Git setting' }
+      $State.InventorySettings+=@('-c',($key+'='+$value))
+    }
+  } elseif ($settings.ExitCode -ne 1 -or $settings.Bytes.Length -ne 0) { throw 'effective inventory configuration is unavailable' }
+  $State.InventoryGitDir=$directory.Path
+  $State.EnvironmentEntries=@($State.EnvironmentEntries | Where-Object { $_ -inotmatch '\AGIT_INDEX_FILE=' })+
+    @(('GIT_COMMON_DIR='+$source.CommonDir),('GIT_INDEX_FILE='+(Join-Path $directory.Path 'index')))
+  # With splitIndex=false Git suppresses the result even after reading a
+  # real backing. With true, a plain index can report the zero placeholder.
+  $probe=@('-c','core.splitIndex=true','rev-parse','--path-format=absolute','--shared-index-path')
+  $result=Invoke-CrgOperationGitChild -State $State -Arguments $probe
+  $utf8=[Text.UTF8Encoding]::new($false,$true)
+  $text=$utf8.GetString($result.Bytes)
+  if ($result.ExitCode -eq 0 -and ($text.Length -eq 0 -or [string]::Equals($text,"`n",[StringComparison]::Ordinal))) { return }
+  $width=if ($source.ObjectFormat -ceq 'sha256') { 64 } else { 40 }
+  $zero=(Join-Path $directory.Path ('sharedindex.'+('0'*$width)))+"`n"
+  if ($result.ExitCode -eq 0 -and [string]::Equals($text.Replace('/','\'),$zero,[StringComparison]::Ordinal)) { return }
+  # Ask Git to decode its own index format with BOTH search directories
+  # confined to scratch. Discover only the missing exact backing identity.
+  # Never ask rev-parse on the author's index: like ls-files it freshens the
+  # real backing mtime, even with optional locks disabled (Git 2.56).
+  $pattern='\Afatal: '+[regex]::Escape($directory.Path.Replace('\','/'))+'/(sharedindex\.[0-9a-f]{'+$width+'}): index file open failed: No such file or directory\r?\n\z'
+  $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  if ($result.ExitCode -eq 128 -and $text.Replace('\','/') -cmatch $pattern) { $null=$names.Add($Matches[1]) }
+  elseif ($result.ExitCode -ne 0) {
+    # Other supported Git builds may phrase a missing-file error differently.
+    # Copy only canonical OID names also present as possible link-extension
+    # identities in the captured bytes. A fresh native probe decides which
+    # backing (if any) the actual index requires.
+    $latin=[Text.Encoding]::GetEncoding(28591).GetString($copied.Bytes)
+    $offset=0
+    while (($offset=$latin.IndexOf('link',$offset,[StringComparison]::Ordinal)) -ge 0) {
+      if ($offset+8+$width/2 -le $copied.Bytes.Length) {
+        $oid=[BitConverter]::ToString($copied.Bytes,$offset+8,([int]($width/2))).Replace('-','').ToLowerInvariant()
+        if ($oid -cnotmatch '\A0+\z') { $null=$names.Add('sharedindex.'+$oid) }
+      }
+      $offset++
+    }
+  } else { throw 'plain inventory unexpectedly resolved a shared index before the backing copy' }
+  $found=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($leaf in $names) {
+    # Git first tries the original gitdir, then the directory of the fixed
+    # index (the public worktree metadata for the paired private index).
+    $path=Join-Path $source.GitDir $leaf
+    $backing=& $State.ProjectContext.Runtime.ReadFile -Path $path -Maximum 67108864 -AllowAbsent
+    $other=Join-Path ([IO.Path]::GetDirectoryName($source.IndexPath)) $leaf
+    if (-not $backing.Present -and -not [string]::Equals($other,$path,[StringComparison]::OrdinalIgnoreCase)) {
+      $backing=& $State.ProjectContext.Runtime.ReadFile -Path $other -Maximum 67108864 -AllowAbsent
+    }
+    if (-not $backing.Present) { continue }
+    $null=New-CrgCandidateControl $State $directory $leaf $backing.Bytes
+    $null=$found.Add((Join-Path $directory.Path $leaf))
+  }
+  $line=(Get-CrgOperationGitLine -Result (Invoke-CrgOperationGitChild -State $State -Arguments $probe)).Replace('/','\')
+  if (-not $found.Contains($line)) { throw 'split inventory could not confirm its exact owned backing file' }
+}
+
+function Open-CrgPairedWorktreeInventory {
+  [CmdletBinding()]
+  param([Parameter(Mandatory=$true)]$ProjectContext,[Parameter(Mandatory=$true)]$OperationLock)
+  if ($script:CrgWorktreeInventories.ContainsKey($OperationLock)) { throw 'review inventory already belongs to this operation' }
+  $token=[pscustomobject]@{ OperationLock=$OperationLock }
+  $owner=[pscustomobject]@{ Token=$token; Project=$ProjectContext; States=@{} }
+  $script:CrgWorktreeInventories.Add($OperationLock,$owner)
+  return $token
+}
+
+function Get-CrgPairedGitWorktreeInventory {
+  [CmdletBinding()]
+  param([Parameter(Mandatory=$true)]$ProjectContext,[Parameter(Mandatory=$true)]$OperationLock,
+    [Parameter(Mandatory=$true)][ValidatePattern('\A(?:public|private)\z',Options='None')][string]$Domain,
+    [Parameter(Mandatory=$true)][ValidatePattern('\A(?:Tracked|Untracked|Ignored|PublicInventory)\z',Options='None')][string]$Kind,
+    [AllowEmptyCollection()][string[]]$Paths=@())
+  $owner=$null
+  if (-not $script:CrgWorktreeInventories.TryGetValue($OperationLock,[ref]$owner) -or -not [object]::ReferenceEquals($ProjectContext,$owner.Project)) { throw 'review inventory needs the original project and operation owners' }
+  Assert-CrgOperationGitInventoryRequest $ProjectContext $Domain $Kind $Paths
+  if (-not $owner.States.ContainsKey($Domain)) {
+    $state=Open-CrgOperationGitState -ProjectContext $ProjectContext -OperationLock $OperationLock -Domain $Domain -ReviewRead
+    $owner.States.Add($Domain,$state)
+    Initialize-CrgWorktreeInventoryDomain $state
+  }
+  return Read-CrgOperationGitStageInventory -State $owner.States[$Domain] -Kind $Kind -Paths $Paths
+}
+
+function Close-CrgPairedWorktreeInventory {
+  [CmdletBinding()]
+  param([Parameter(Mandatory=$true)]$Inventory)
+  $owner=$null
+  if (-not $script:CrgWorktreeInventories.TryGetValue($Inventory.OperationLock,[ref]$owner) -or -not [object]::ReferenceEquals($Inventory,$owner.Token)) { throw 'review inventory owner is absent' }
+  try { foreach ($state in $owner.States.Values) { if (-not $state.Closed) { Close-CrgOperationGitState -State $state } } }
+  catch { $_.Exception.Data['CrgPairedWorktreeInventory']=$Inventory; throw }
+  $null=$script:CrgWorktreeInventories.Remove($Inventory.OperationLock)
+}
+
+Export-ModuleMember -Function Open-CrgPairedWorktreeInventory, Get-CrgPairedGitWorktreeInventory, Close-CrgPairedWorktreeInventory

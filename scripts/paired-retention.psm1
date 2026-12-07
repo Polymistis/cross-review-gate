@@ -1,5 +1,11 @@
 # Immutable closed-origin storage only. No branch, handoff or completed-pair activation.
 
+$script:RetentionCommitMaximum = 2097152
+$script:RetentionTreeMaximum = 16384
+$script:RetentionReceiptMaximum = 65536
+$script:RetentionReceiptLeaf = 'receipt.txt'
+$script:DirectRefFormat = '--format=%(refname) %(objectname) %(symref) %(objecttype) %(flag)'
+
 # Windows PowerShell's Process.Start builds a redirected child's input writer
 # from the cached [Console]::InputEncoding, and PowerShell decodes native
 # output with the cached [Console]::OutputEncoding. The public setters also
@@ -210,7 +216,7 @@ function Test-CrgGitChildQuiescent {
 
 function Invoke-CrgRetentionGit {
   param([object]$ProjectContext, [string]$Domain, [string[]]$Arguments,
-    [int]$Maximum = 16384, [byte[]]$InputBytes, [int[]]$AllowedExitCodes = @(0))
+    [int]$Maximum = 16384, [byte[]]$InputBytes, [int[]]$AllowedExitCodes = @(0), [int]$CompletionSeconds = 10)
   $prefix = Get-CrgRetentionGitArguments -ProjectContext $ProjectContext -Domain $Domain
   $quoted = foreach ($argument in (@('--no-pager') + $prefix + @('-c', 'core.fsmonitor=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false') + $Arguments)) {
     if ($null -eq $argument -or $argument.Contains([char]0)) { throw 'retention Git argument is invalid' }
@@ -249,7 +255,7 @@ function Invoke-CrgRetentionGit {
       try { $process.StandardInput.BaseStream.Write($InputBytes, 0, $InputBytes.Length) }
       finally { $process.StandardInput.Close() }
     }
-    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    $deadline = [DateTime]::UtcNow.AddSeconds($CompletionSeconds)
     while (-not $process.WaitForExit(50)) {
       if ($output.Exceeded -or $errors.Exceeded -or [DateTime]::UtcNow -ge $deadline) { break }
     }
@@ -344,9 +350,19 @@ function Open-CrgRetentionContext {
   try {
     foreach ($domain in @('public', 'private')) {
       $selected = $ProjectContext.Domains[$domain]
-      $common = (Get-CrgRetentionGitLine -ProjectContext $ProjectContext -Domain $domain -Arguments @('rev-parse', '--path-format=absolute', '--git-common-dir')).Replace('/', '\')
-      $objects = (Get-CrgRetentionGitLine -ProjectContext $ProjectContext -Domain $domain -Arguments @('rev-parse', '--path-format=absolute', '--git-path', 'objects')).Replace('/', '\')
-      $format = Get-CrgRetentionGitLine -ProjectContext $ProjectContext -Domain $domain -Arguments @('rev-parse', '--show-object-format')
+      $lineLimit = 16384
+      $namespace = Invoke-CrgRetentionGit -ProjectContext $ProjectContext -Domain $domain -Maximum (3 * $lineLimit) -Arguments @(
+        'rev-parse', '--path-format=absolute', '--git-common-dir', '--git-path', 'objects', '--show-object-format')
+      $utf8 = [Text.UTF8Encoding]::new($false, $true)
+      $response = [regex]::Match($utf8.GetString($namespace.Bytes), '\A([^\r\n]+\r?\n)([^\r\n]+\r?\n)([^\r\n]+(?:\r?\n)?)\z')
+      if (-not $response.Success) { throw 'retention Git namespace did not return three complete values' }
+      $lines = foreach ($record in $response.Groups[1..3]) {
+        if ($utf8.GetByteCount($record.Value) -gt $lineLimit) { throw 'retention Git namespace line exceeds its byte bound' }
+        $record.Value.TrimEnd([char[]]@(13, 10))
+      }
+      $common = $lines[0].Replace('/', '\')
+      $objects = $lines[1].Replace('/', '\')
+      $format = $lines[2]
       if (-not [string]::Equals($common, $selected.CommonDir, [StringComparison]::OrdinalIgnoreCase) -or
           -not [string]::Equals($objects, $selected.ObjectDir, [StringComparison]::OrdinalIgnoreCase) -or -not [string]::Equals($format, $selected.ObjectFormat, [StringComparison]::Ordinal)) { throw 'retention Git namespace changed under custody' }
       foreach ($leaf in @('alternates', 'http-alternates')) {
@@ -362,11 +378,12 @@ function Open-CrgRetentionContext {
 }
 
 function Read-CrgRetentionObjects {
-  param([object]$ProjectContext, [string]$Domain, [object[]]$Requests, [long]$MaximumAggregate, [switch]$ValidationOnly)
+  param([object]$ProjectContext, [string]$Domain, [object[]]$Requests, [long]$MaximumAggregate,
+    [switch]$DiscardTreeBytes)
   $reader = Get-CrgRetentionCommand -Module central-context -Name Read-CrgCentralObjectBatch
   $aggregateArguments = @{}
   if ($PSBoundParameters.ContainsKey('MaximumAggregate')) { $aggregateArguments.MaximumAggregate = $MaximumAggregate }
-  return & $reader -ProjectContext $ProjectContext -Domain $Domain -Requests $Requests -ValidationOnly:$ValidationOnly @aggregateArguments
+  return & $reader -ProjectContext $ProjectContext -Domain $Domain -Requests $Requests -DiscardTreeBytes:$DiscardTreeBytes @aggregateArguments
 }
 
 function Read-CrgRetentionObject {
@@ -404,12 +421,66 @@ function Read-CrgRetentionCommitBytes {
 
 function Read-CrgRetentionCommit {
   param([object]$ProjectContext, [string]$Domain, [string]$Oid)
-  $bytes = Read-CrgRetentionObject -ProjectContext $ProjectContext -Domain $Domain -Oid $Oid -Type commit -Maximum 2097152
+  $bytes = Read-CrgRetentionObject -ProjectContext $ProjectContext -Domain $Domain -Oid $Oid -Type commit -Maximum $script:RetentionCommitMaximum
   return Read-CrgRetentionCommitBytes -Bytes $bytes -ObjectFormat $ProjectContext.Domains[$Domain].ObjectFormat
+}
+
+function Get-CrgDirectLooseRefProbe {
+  param([object]$ProjectContext, [string]$Domain, [string]$Ref)
+  # The path hint keeps ordinary packed or absent refs on the existing lookup
+  # sequence. A packed row can be shadowed by a differently cased loose ref
+  # on Windows, so only an exact Git row with an empty flag can qualify.
+  if ($Ref -cmatch '\Arefs/(?:heads|crg-pairs|crg-results)/[A-Za-z0-9_-]+(?:[./][A-Za-z0-9_-]+)*\z' -and
+      $Ref -inotmatch '/(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:[./]|\z)') {
+    $null = Get-CrgRetentionGitArguments -ProjectContext $ProjectContext -Domain $Domain
+    $selected = $ProjectContext.Domains[$Domain]
+    # Table-backed refs also report an empty flag for direct records.
+    if ([IO.File]::Exists([IO.Path]::Combine($selected.CommonDir, $Ref)) -and
+        -not [IO.Directory]::Exists([IO.Path]::Combine($selected.CommonDir, 'reftable'))) {
+      return [pscustomobject]@{
+        Arguments = @('for-each-ref', '--count=2', $script:DirectRefFormat, '--', $Ref)
+        RowPattern = '\A' + [regex]::Escape($Ref) + ' ([0-9a-f]+)  (?:commit|tree|blob|tag) '
+      }
+    }
+  }
+}
+
+function Get-CrgAdmissionPublicLooseRefs {
+  param([object]$ProjectContext, [string]$BranchRef, [string]$ResultRef)
+  if (-not $BranchRef.StartsWith('refs/heads/', [StringComparison]::Ordinal) -or
+      -not $ResultRef.StartsWith('refs/crg-results/', [StringComparison]::Ordinal)) { return }
+  $branch = Get-CrgDirectLooseRefProbe -ProjectContext $ProjectContext -Domain public -Ref $BranchRef
+  if ($null -eq $branch) { return }
+  $result = Get-CrgDirectLooseRefProbe -ProjectContext $ProjectContext -Domain public -Ref $ResultRef
+  if ($null -eq $result) { return }
+
+  # Disjoint namespaces fix the order under bytewise refname sorting. The extra
+  # row exposes prefix matches so only the exact pair can skip individual reads.
+  $git = Invoke-CrgRetentionGit -ProjectContext $ProjectContext -Domain public -Maximum 32768 -Arguments @(
+    'for-each-ref', '--count=3', '--sort=refname', $script:DirectRefFormat, '--', $ResultRef, $BranchRef)
+  $rows = [Text.Encoding]::ASCII.GetString($git.Bytes).Split([char]10)
+  if ($rows.Length -ne 3 -or $rows[2].Length -ne 0 -or $rows[0].Length -ge 16384 -or $rows[1].Length -ge 16384) { return }
+  if ($rows[0] -cnotmatch ($result.RowPattern + '\r?\z')) { return }
+  $resultOid = [string]$Matches[1]
+  if ($rows[1] -cnotmatch ($branch.RowPattern + '\r?\z')) { return }
+  $branchOid = [string]$Matches[1]
+  Assert-CrgRetentionOid -Oid $branchOid -ObjectFormat $ProjectContext.Domains.public.ObjectFormat
+  Assert-CrgRetentionOid -Oid $resultOid -ObjectFormat $ProjectContext.Domains.public.ObjectFormat
+  return [pscustomobject]@{ Branch = $branchOid; Result = $resultOid }
 }
 
 function Get-CrgRetentionRef {
   param([object]$ProjectContext, [string]$Domain, [string]$Ref)
+  $probe = Get-CrgDirectLooseRefProbe -ProjectContext $ProjectContext -Domain $Domain -Ref $Ref
+  if ($null -ne $probe) {
+    $result = Invoke-CrgRetentionGit -ProjectContext $ProjectContext -Domain $Domain -Arguments $probe.Arguments
+    $text = [Text.Encoding]::ASCII.GetString($result.Bytes)
+    if ($text -cmatch ($probe.RowPattern + '\r?\n\z')) {
+      $oid = [string]$Matches[1]
+      Assert-CrgRetentionOid -Oid $oid -ObjectFormat $ProjectContext.Domains[$Domain].ObjectFormat
+      return $oid
+    }
+  }
   $symbolic = Invoke-CrgRetentionGit -ProjectContext $ProjectContext -Domain $Domain -Arguments @('symbolic-ref', '--quiet', '--no-recurse', $Ref) -AllowedExitCodes @(0, 1)
   if ($symbolic.ExitCode -eq 0) { throw 'retention ref must be direct, including when its symbolic target is absent' }
   $exists = Invoke-CrgRetentionGit -ProjectContext $ProjectContext -Domain $Domain -Arguments @('show-ref', '--verify', '--quiet', $Ref) -AllowedExitCodes @(0, 1)
@@ -487,7 +558,7 @@ function New-CrgRetentionRef {
 
 function Get-CrgRetentionLeafBounds {
   param([object]$Receipt)
-  $bounds = [ordered]@{ 'receipt.txt' = 65536; 'prepared-pair.txt' = 16384; 'public.tree' = 16777216; 'private.tree' = 16777216 }
+  $bounds = [ordered]@{ ($script:RetentionReceiptLeaf) = $script:RetentionReceiptMaximum; 'prepared-pair.txt' = 16384; 'public.tree' = 16777216; 'private.tree' = 16777216 }
   foreach ($name in @('review-unit.txt', 'governing.preparation', 'candidate.preparation', 'public.patch', 'private.patch',
       'PLAN-CONSISTENCY-REPORT.md', 'COMMIT-MESSAGE.txt', 'context-inventory.txt', 'DIFF.patch', 'SCOPE.md', 'PROMPT.md',
       'PROJECT-MODE.txt', 'public.stat', 'private.stat', 'public.name-status', 'private.name-status', 'COMMIT-LOG.txt')) {
@@ -506,24 +577,57 @@ function Get-CrgRetentionLeafBounds {
 }
 
 function Read-CrgRetentionTree {
-  param([object]$ProjectContext, [string]$TreeOid)
-  $null = Read-CrgRetentionObject -ProjectContext $ProjectContext -Domain private -Oid $TreeOid -Type tree -Maximum 16384
-  # Without --full-tree, ls-tree lists only the part of the tree under the
-  # child's directory inside the work tree. This child inherits the Windows
-  # process directory (not the PowerShell location), so a gate started from a
-  # project subfolder read every flat retention tree as empty (2026-10-02).
-  $result = Invoke-CrgRetentionGit -ProjectContext $ProjectContext -Domain private -Arguments @('ls-tree', '--full-tree', '-z', $TreeOid) -Maximum 16384
-  $text = [Text.UTF8Encoding]::new($false, $true).GetString($result.Bytes)
+  param([object]$ProjectContext, [string]$TreeOid,
+    [Parameter(Mandatory = $true)][AllowEmptyCollection()][byte[]]$VerifiedBytes, [switch]$DeferGitListing)
+  $format = $ProjectContext.Domains.private.ObjectFormat
+  Assert-CrgRetentionOid -Oid $TreeOid -ObjectFormat $format
+  if ($VerifiedBytes.Length -gt $script:RetentionTreeMaximum -or
+      -not [string]::Equals((Get-CrgRetentionDigest -Bytes $VerifiedBytes -ObjectFormat $format -Type tree), $TreeOid, [StringComparison]::Ordinal)) {
+    throw 'retention tree bytes exceed the bound or differ from the requested tree identity'
+  }
+  $null = Get-CrgRetentionGitArguments -ProjectContext $ProjectContext -Domain private
+  # Only the literal regular-file mode and fixed ASCII names have this exact
+  # ls-tree rendering. Leave Git's normalization of other encodings to Git.
+  $oidBytes = [int]($TreeOid.Length / 2)
+  $listing = [Text.StringBuilder]::new()
+  $offset = 0
+  while ($offset -lt $VerifiedBytes.Length) {
+    $end = [Array]::IndexOf($VerifiedBytes, [byte]0, $offset)
+    if ($end -lt 0 -or $end + 1 + $oidBytes -gt $VerifiedBytes.Length) { break }
+    $header = [Text.Encoding]::ASCII.GetString($VerifiedBytes, $offset, $end - $offset)
+    if ($header -cnotmatch '\A100644 ([A-Za-z0-9][A-Za-z0-9.-]*)\z') { break }
+    $oid = [BitConverter]::ToString($VerifiedBytes, $end + 1, $oidBytes).Replace('-', '').ToLowerInvariant()
+    $null = $listing.Append("100644 blob $oid`t").Append($Matches[1]).Append([char]0)
+    if ($listing.Length -gt $script:RetentionTreeMaximum) { throw 'retention tree listing exceeds its byte bound' }
+    $offset = $end + 1 + $oidBytes
+  }
+  if ($offset -eq $VerifiedBytes.Length) { $text = $listing.ToString() }
+  # A fallback child must have sole custody of the outstanding Git read.
+  elseif ($DeferGitListing) { return $null }
+  else {
+    # Without --full-tree, ls-tree lists only the part of the tree under the
+    # child's directory inside the work tree. This child inherits the Windows
+    # process directory (not the PowerShell location), so a gate started from a
+    # project subfolder read every flat retention tree as empty (2026-10-02).
+    $result = Invoke-CrgRetentionGit -ProjectContext $ProjectContext -Domain private -Arguments @('ls-tree', '--full-tree', '-z', $TreeOid) -Maximum $script:RetentionTreeMaximum
+    $text = [Text.UTF8Encoding]::new($false, $true).GetString($result.Bytes)
+  }
   if ($text.Length -eq 0 -or $text[$text.Length - 1] -ne [char]0) { throw 'retention metadata tree is empty or truncated' }
   $entries = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
   foreach ($line in ($text.Substring(0, $text.Length - 1) -split [char]0, 0)) {
     if ($line -cnotmatch '\A100644 blob ([0-9a-f]+)\t([A-Za-z0-9][A-Za-z0-9.-]*)\z') { throw 'retention tree contains a non-fixed regular leaf' }
     $oid = [string]$Matches[1]; $name = [string]$Matches[2]
-    Assert-CrgRetentionOid -Oid $oid -ObjectFormat $ProjectContext.Domains.private.ObjectFormat
+    Assert-CrgRetentionOid -Oid $oid -ObjectFormat $format
     if ($entries.ContainsKey($name)) { throw 'retention tree contains duplicate leaf names' }
     $entries.Add($name, $oid)
   }
   return ,$entries
+}
+
+function Get-CrgRetentionReceiptRequest {
+  param([System.Collections.Generic.Dictionary[string,string]]$Entries)
+  if (-not $Entries.ContainsKey($script:RetentionReceiptLeaf)) { throw 'retention tree lacks the immutable receipt' }
+  return [pscustomobject]@{ Oid = $Entries[$script:RetentionReceiptLeaf]; Type = 'blob'; Maximum = $script:RetentionReceiptMaximum }
 }
 
 function Read-CrgRetentionRecord {
@@ -532,10 +636,37 @@ function Read-CrgRetentionRecord {
   $ref = 'refs/crg-pairs/' + $ReceiptSha256
   $oid = Get-CrgRetentionRef -ProjectContext $ProjectContext -Domain private -Ref $ref
   if ($null -eq $oid) { throw 'required private pair retention reference is absent' }
-  $commit = Read-CrgRetentionCommit -ProjectContext $ProjectContext -Domain private -Oid $oid
-  $entries = Read-CrgRetentionTree -ProjectContext $ProjectContext -TreeOid $commit.TreeOid
-  if (-not $entries.ContainsKey('receipt.txt')) { throw 'retention tree lacks the immutable receipt' }
-  $bytes = Read-CrgRetentionObject -ProjectContext $ProjectContext -Domain private -Oid $entries['receipt.txt'] -Type blob -Maximum 65536
+  $reader = Get-CrgRetentionCommand -Module central-context -Name Read-CrgCentralObjectBatch
+  if (-not [StringComparer]::Ordinal.Equals($reader.Module.Path, (Join-Path $PSScriptRoot 'central-context.psm1'))) { throw 'retention record requires the object reader from the same release' }
+  $metadata = [pscustomobject]@{ Project = $ProjectContext; Commit = $null; Entries = $null; ReceiptBytes = $null; FallbackTreeBytes = $null }
+  $commitRequest = [pscustomobject]@{ Oid = $oid; Type = 'commit'; Maximum = $script:RetentionCommitMaximum }
+  $nextRequest = $ExecutionContext.SessionState.Module.NewBoundScriptBlock({
+    param($Record, $Request, $Bytes)
+    if ([string]::Equals($Request.Type, 'commit', [StringComparison]::Ordinal)) {
+      $Record.Commit = Read-CrgRetentionCommitBytes -Bytes $Bytes -ObjectFormat $Record.Project.Domains.private.ObjectFormat
+      return [pscustomobject]@{ Oid = $Record.Commit.TreeOid; Type = 'tree'; Maximum = $script:RetentionTreeMaximum }
+    }
+    if ([string]::Equals($Request.Type, 'tree', [StringComparison]::Ordinal)) {
+      $Record.Entries = Read-CrgRetentionTree -ProjectContext $Record.Project -TreeOid $Request.Oid -VerifiedBytes $Bytes -DeferGitListing
+      if ($null -eq $Record.Entries) { $Record.FallbackTreeBytes = $Bytes; return }
+      return Get-CrgRetentionReceiptRequest -Entries $Record.Entries
+    }
+    $Record.ReceiptBytes = $Bytes
+  })
+  $null = & $reader.Module {
+    param($Project, $Request, $NextRequest, $Metadata)
+    $prefix = Get-CrgContextObjectArguments -ProjectContext $Project -Domain private -Oid $Request.Oid
+    $ordered = New-Object 'System.Collections.Generic.List[object]'
+    $ordered.Add($Request)
+    Read-CrgCentralGitObjectBatch -GitExe $Project.GitExe -Prefix $prefix -OidWidth $Request.Oid.Length -Ordered $ordered `
+      -NextRequest $NextRequest -RequestContext $Metadata
+  } $ProjectContext $commitRequest $nextRequest $metadata
+  $commit = $metadata.Commit; $entries = $metadata.Entries; $bytes = $metadata.ReceiptBytes
+  if ($null -ne $metadata.FallbackTreeBytes) {
+    $entries = Read-CrgRetentionTree -ProjectContext $ProjectContext -TreeOid $commit.TreeOid -VerifiedBytes $metadata.FallbackTreeBytes
+    $request = Get-CrgRetentionReceiptRequest -Entries $entries
+    $bytes = Read-CrgRetentionObject -ProjectContext $ProjectContext -Domain private -Oid $request.Oid -Type $request.Type -Maximum $request.Maximum
+  }
   $separator = [Array]::IndexOf($bytes, [byte]10)
   if ($separator -lt 0 -or $separator -gt 64) { throw 'retained receipt lacks a bounded closed-origin header' }
   $header = [Text.Encoding]::ASCII.GetString($bytes, 0, $separator)
@@ -562,7 +693,7 @@ function Get-CrgRetentionFiles {
   param([object]$Receipt, [byte[]]$ReceiptBytes, [byte[]]$DescriptorBytes,
     [System.Collections.IDictionary]$Buffers, [System.Collections.IDictionary]$TreeBytes, [object[]]$ReviewAttempts)
   $files = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
-  $files.Add('receipt.txt', $ReceiptBytes); $files.Add('prepared-pair.txt', $DescriptorBytes)
+  $files.Add($script:RetentionReceiptLeaf, $ReceiptBytes); $files.Add('prepared-pair.txt', $DescriptorBytes)
   $files.Add('public.tree', $TreeBytes.public); $files.Add('private.tree', $TreeBytes.private)
   foreach ($name in $Buffers.Keys) {
     if ($name -isnot [string]) { throw 'retention buffer names must be exact strings' }
@@ -606,23 +737,40 @@ function Assert-CrgRetentionAttachment {
 }
 
 function Read-CrgRetentionDomainResult {
-  param([object]$ProjectContext, [string]$Domain, [System.Collections.IDictionary]$Fields, [string]$Origin)
-  $parent = $null
-  if ([string]::Equals($Fields[$Domain + '-parent'], 'absent', [StringComparison]::Ordinal)) {
+  param([object]$ProjectContext, [string]$Domain, [System.Collections.IDictionary]$Fields, [string]$Origin, [switch]$VerifyPrivateMessage)
+  if ($VerifyPrivateMessage -and -not [string]::Equals($Domain, 'private', [StringComparison]::Ordinal)) { throw 'private message verification requires the private domain' }
+  $parentOid = $Fields[$Domain + '-parent']; $resultOid = $Fields[$Domain + '-result']
+  $absent = [string]::Equals($parentOid, 'absent', [StringComparison]::Ordinal)
+  $requests = @([pscustomobject]@{ Oid = $resultOid; Type = 'commit'; Maximum = $script:RetentionCommitMaximum })
+  if ($absent) {
     if (-not [string]::Equals($Origin, 'first-attachment-v1', [StringComparison]::Ordinal) -or -not [string]::Equals($Domain, 'private', [StringComparison]::Ordinal)) { throw 'only initial private ancestry admits absent parent' }
-    $result = Read-CrgRetentionCommit -ProjectContext $ProjectContext -Domain $Domain -Oid $Fields[$Domain + '-result']
+  } elseif ($parentOid -cne $resultOid) {
+    $requests += [pscustomobject]@{ Oid = $parentOid; Type = 'commit'; Maximum = $script:RetentionCommitMaximum }
+  }
+  if ($VerifyPrivateMessage) {
+    $messageOid = $Fields['message-private-blob']
+    $requests += [pscustomobject]@{ Oid = $messageOid; Type = 'blob'; Maximum = 1048576 }
+  }
+  # ls-tree accepts tree-ish objects. Authenticate the receipt's literal root
+  # here before listing the tree named by the verified result commit.
+  $requests += [pscustomobject]@{ Oid = $Fields[$Domain + '-tree']; Type = 'tree'; Maximum = [int]16777216 }
+  $objects = Read-CrgRetentionObjects -ProjectContext $ProjectContext -Domain $Domain -Requests $requests -DiscardTreeBytes
+  $format = $ProjectContext.Domains[$Domain].ObjectFormat
+  $result = Read-CrgRetentionCommitBytes -Bytes $objects[$resultOid] -ObjectFormat $format
+  $parent = $null
+  if ($absent) {
     if ($result.Parents.Count -ne 0 -or (Get-CrgRetentionDigest -Bytes $result.MessageBytes) -cne $Fields['message-sha256']) { throw 'new private result must be an actual root commit with the exact agreed message' }
+  } elseif ($parentOid -cne $resultOid) {
+    $parent = Read-CrgRetentionCommitBytes -Bytes $objects[$parentOid] -ObjectFormat $format
+    if ($result.Parents.Count -ne 1 -or $result.Parents[0] -cne $parentOid -or
+        (Get-CrgRetentionDigest -Bytes $result.MessageBytes) -cne $Fields['message-sha256']) { throw 'changed result differs from the sole parent or exact agreed message' }
+    if ($result.TreeOid -ceq $parent.TreeOid) { throw 'an unchanged domain cannot introduce an empty companion commit' }
   } else {
-    $parent = Read-CrgRetentionCommit -ProjectContext $ProjectContext -Domain $Domain -Oid $Fields[$Domain + '-parent']
-    $result = $parent
-    if ($Fields[$Domain + '-result'] -cne $Fields[$Domain + '-parent']) {
-      $result = Read-CrgRetentionCommit -ProjectContext $ProjectContext -Domain $Domain -Oid $Fields[$Domain + '-result']
-      if ($result.Parents.Count -ne 1 -or $result.Parents[0] -cne $Fields[$Domain + '-parent'] -or
-          (Get-CrgRetentionDigest -Bytes $result.MessageBytes) -cne $Fields['message-sha256']) { throw 'changed result differs from the sole parent or exact agreed message' }
-      if ($result.TreeOid -ceq $parent.TreeOid) { throw 'an unchanged domain cannot introduce an empty companion commit' }
-    }
+    $parent = $result
   }
   if ($result.TreeOid -cne $Fields[$Domain + '-tree']) { throw 'retained result tree differs from the reviewed candidate' }
+  if ($VerifyPrivateMessage -and ($objects[$messageOid] -isnot [byte[]] -or
+      (Get-CrgRetentionDigest -Bytes $objects[$messageOid]) -cne $Fields['message-sha256'])) { throw 'retained private message differs from the receipt digest' }
   return [pscustomobject]@{ Parent = $parent; Result = $result }
 }
 
@@ -653,37 +801,45 @@ function Get-CrgRetentionPayload {
       $null -eq $ReviewAttempts -or $ReviewAttempts.Count -ne $receipt.ReviewAttempts.Count) { throw 'retention payload has incomplete input or attempt buffers' }
   $files = Get-CrgRetentionFiles -Receipt $receipt -ReceiptBytes $ReceiptBytes -DescriptorBytes $DescriptorBytes -Buffers $Buffers -TreeBytes $TreeBytes -ReviewAttempts $ReviewAttempts
   $results = [ordered]@{}; $contextBlobs = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
-  $readTree = Get-CrgRetentionCommand -Module central-context -Name Read-CrgCentralTreeBytes
-  $parseTree = Get-CrgRetentionCommand -Module paired-tree -Name Read-CrgGitTreeBytes
+  $contextModule = (Get-CrgRetentionCommand -Module central-context -Name Read-CrgCentralPreparationSource).Module
+  $readListing = $contextModule.NewBoundScriptBlock({
+    param($ProjectContext, $Domain, $TreeOid)
+    return ,(Read-CrgCentralTreeListingBytes -ProjectContext $ProjectContext -Domain $Domain -TreeOid $TreeOid -AuthenticatedRoot)
+  })
+  $readTree = Get-CrgRetentionCommand -Module paired-tree -Name Read-CrgGitTreeBytes
+  $resultCaptures = @{}
+  $resultBlobs = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
   [long]$contextTotal = 0
   foreach ($domain in @('public', 'private')) {
-    $commits = Read-CrgRetentionDomainResult -ProjectContext $ProjectContext -Domain $domain -Fields $fields -Origin $Origin
+    $commits = Read-CrgRetentionDomainResult -ProjectContext $ProjectContext -Domain $domain -Fields $fields -Origin $Origin -VerifyPrivateMessage:($domain -ceq 'private')
     $parent = $commits.Parent; $result = $commits.Result
     $treeOids = @($result.TreeOid)
     if ($null -ne $parent) { $treeOids += $parent.TreeOid }
-    foreach ($treeOid in $treeOids) {
-      $null = Read-CrgRetentionObject -ProjectContext $ProjectContext -Domain $domain -Oid $treeOid -Type tree -Maximum 16777216
-    }
-    $actual = & $readTree -ProjectContext $ProjectContext -Domain $domain -TreeOid $result.TreeOid
-    if ((Get-CrgRetentionDigest -Bytes $actual) -cne (Get-CrgRetentionDigest -Bytes $TreeBytes[$domain])) { throw 'retention tree listing differs from the actual result tree' }
-    $entries = & $parseTree -Bytes $actual -ObjectFormat $ProjectContext.Domains[$domain].ObjectFormat
-    $directories = New-Object 'System.Collections.Generic.List[object]'
+    $listing = & $readListing $ProjectContext $domain $result.TreeOid
+    if ((Get-CrgRetentionDigest -Bytes $listing) -cne (Get-CrgRetentionDigest -Bytes $TreeBytes[$domain])) { throw 'retention tree listing differs from the actual result tree' }
+    $entries = & $readTree -Bytes $listing -ObjectFormat $ProjectContext.Domains[$domain].ObjectFormat
+    $resultCaptures[$domain] = [pscustomobject]@{ Bytes = $listing; Entries = $entries }
     $regular = New-Object 'System.Collections.Generic.List[object]'
+    $requests = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($treeOid in $treeOids) {
+      $requests.Add([pscustomobject]@{ Oid = $treeOid; Type = 'tree'; Maximum = [int]16777216 })
+    }
     foreach ($entry in $entries) {
       if ($entry.Mode -ceq '040000') {
-        $directories.Add($entry)
+        $requests.Add([pscustomobject]@{ Oid = $entry.Oid; Type = 'tree'; Maximum = [int]16777216 })
         continue
       }
       if ($entry.Mode -cnotin @('100644', '100755')) { throw 'retention requires the supported regular-file review context' }
       $regular.Add($entry)
     }
-    $directoryRequests = @(foreach ($entry in $directories) { [pscustomobject]@{ Oid = $entry.Oid; Type = 'tree'; Maximum = [int]16777216 } })
-    # Array Count is Int32; widen before multiplication so the aggregate is the
-    # exact sum of existing per-tree limits without adding a lower total cap.
-    [long]$directoryMaximum = [long]$directoryRequests.Count * [long]16777216
-    $null = Read-CrgRetentionObjects -ProjectContext $ProjectContext -Domain $domain -Requests $directoryRequests -MaximumAggregate $directoryMaximum -ValidationOnly
-    $requests = @(foreach ($entry in $regular) { [pscustomobject]@{ Oid = $entry.Oid; Type = 'blob'; Maximum = [int]33554432 } })
-    $batch = Read-CrgRetentionObjects -ProjectContext $ProjectContext -Domain $domain -Requests @($requests)
+    foreach ($entry in $regular) {
+      $requests.Add([pscustomobject]@{ Oid = $entry.Oid; Type = 'blob'; Maximum = [int]33554432 })
+    }
+    # The per-tree bounds imply the sum of those bounds, leaving the full
+    # blob context free of a separate aggregate quota.
+    $batch = Read-CrgRetentionObjects -ProjectContext $ProjectContext -Domain $domain -Requests $requests.ToArray() -DiscardTreeBytes
+    if ($batch -isnot [System.Collections.IDictionary]) { throw 'retention requires a verified result blob batch for each domain' }
+    $resultBlobs.Add($domain, $batch)
     foreach ($entry in $regular) {
       $blob = $batch[$entry.Oid]
       if ($blob -isnot [byte[]]) { throw 'retention batch omitted a regular context blob' }
@@ -693,21 +849,39 @@ function Get-CrgRetentionPayload {
     }
     $results.Add($domain, [pscustomobject]@{ Parent = $parent; Result = $result })
   }
-  $readSource = Get-CrgRetentionCommand -Module central-context -Name Read-CrgCentralPreparationSource
-  $newPreparation = Get-CrgRetentionCommand -Module project-preparation -Name New-CrgProjectPreparationBytes
+  $initial = [string]::Equals($Origin, 'first-attachment-v1', [StringComparison]::Ordinal)
+  if ($initial) { $newPreparation = Get-CrgRetentionCommand -Module project-preparation -Name New-CrgProjectPreparationBytes }
   $sources = [ordered]@{}
   foreach ($kind in @('governing', 'candidate')) {
-    if ([string]::Equals($Origin, 'first-attachment-v1', [StringComparison]::Ordinal) -and [string]::Equals($kind, 'governing', [StringComparison]::Ordinal)) {
+    if ($initial -and [string]::Equals($kind, 'governing', [StringComparison]::Ordinal)) {
       $newBootstrap = Get-CrgRetentionCommand -Module project-preparation -Name New-CrgBootstrapProjectPreparationBytes
       $readBootstrap = Get-CrgRetentionCommand -Module project-preparation -Name Read-CrgBootstrapProjectPreparationBytes
       $compiled = & $newBootstrap -RuntimeSha256 $runtime.Id -TemplateBytes $runtime.Payloads[$templateName].Bytes
       $source = & $readBootstrap -Bytes $compiled -ExpectedRuntimeSha256 $runtime.Id -TemplateBytes $runtime.Payloads[$templateName].Bytes
     } else {
-      $state = if ($kind -ceq 'governing') { 'Parent' } else { 'Result' }
-      $source = & $readSource -ProjectContext $ProjectContext -PublicTreeOid $results.public.$state.TreeOid -PrivateTreeOid $results.private.$state.TreeOid
-      $compiled = & $newPreparation -Kind $kind -RuntimeSha256 $runtime.Id -ConfigBytes $source.ConfigBytes -ValuesBytes $source.ValuesBytes -ModePresent $source.ModePresent -ModeBytes $source.ModeBytes -TemplateBytes $runtime.Payloads[$templateName].Bytes
+      $source = & $contextModule {
+        param($ProjectContext, $Results, $Captures, $PrivateBlobs, [bool]$UseParents, [scriptblock]$ReadListing, $ReadTree)
+        $oids = @{}; $trees = @{}; $entries = @{}
+        foreach ($domain in @('public', 'private')) {
+          $resultOid = $Results[$domain].Result.TreeOid
+          $treeOid = if ($UseParents) { $Results[$domain].Parent.TreeOid } else { $resultOid }
+          $capture = $Captures[$domain]
+          # Reuse stays inside this validation pass and follows the actual domain tree.
+          if (-not [string]::Equals($treeOid, $resultOid, [StringComparison]::Ordinal)) {
+            # The completed result batch also authenticated this literal parent root.
+            $listing = & $ReadListing $ProjectContext $domain $treeOid
+            $capture = [pscustomobject]@{ Bytes = $listing; Entries = (& $ReadTree -Bytes $listing -ObjectFormat $ProjectContext.Domains[$domain].ObjectFormat) }
+            if ([string]::Equals($domain, 'private', [StringComparison]::Ordinal)) { $PrivateBlobs = $null }
+          }
+          $oids[$domain] = $treeOid; $trees[$domain] = $capture.Bytes; $entries[$domain] = $capture.Entries
+        }
+        New-CrgCentralPreparationSource -ProjectContext $ProjectContext -PublicTreeOid $oids.public -PrivateTreeOid $oids.private -Trees $trees -Entries $entries -VerifiedPrivateBlobs $PrivateBlobs
+      } $ProjectContext $results $resultCaptures $resultBlobs['private'] ($kind -ceq 'governing') $readListing $readTree
+      if ($initial) {
+        $compiled = & $newPreparation -Kind $kind -RuntimeSha256 $runtime.Id -ConfigBytes $source.ConfigBytes -ValuesBytes $source.ValuesBytes -ModePresent $source.ModePresent -ModeBytes $source.ModeBytes -TemplateBytes $runtime.Payloads[$templateName].Bytes
+      }
     }
-    if ((Get-CrgRetentionDigest -Bytes $compiled) -cne $fields[$kind + '-preparation-sha256']) { throw 'retained preparation differs from exact recorded-domain source compilation' }
+    if ($initial -and (Get-CrgRetentionDigest -Bytes $compiled) -cne $fields[$kind + '-preparation-sha256']) { throw 'retained preparation differs from exact recorded-domain source compilation' }
     $sources.Add($kind, $source)
   }
   if ([string]::Equals($Origin, 'first-attachment-v1', [StringComparison]::Ordinal)) {
@@ -733,13 +907,34 @@ function Get-CrgRetentionPayload {
   }
   $readBundle = Get-CrgRetentionCommand -Module paired-review-input -Name $originCommands.Bundle
   $descriptorSha = Get-CrgRetentionDigest -Bytes $DescriptorBytes
-  $metadata = & $readBundle -DescriptorBytes $DescriptorBytes -ExpectedDescriptorSha256 $descriptorSha -Buffers $Buffers -GoverningConfigBytes $sources.governing.ConfigBytes -CandidateConfigBytes $sources.candidate.ConfigBytes -PublicTreeBytes $TreeBytes.public -PrivateTreeBytes $TreeBytes.private -RuntimeTemplateBytes $runtime.Payloads[$templateName].Bytes -ContextBlobBuffers $contextBlobs
+  $bundleArguments = @{ DescriptorBytes = $DescriptorBytes; ExpectedDescriptorSha256 = $descriptorSha; Buffers = $Buffers
+    GoverningConfigBytes = $sources.governing.ConfigBytes; CandidateConfigBytes = $sources.candidate.ConfigBytes
+    PublicTreeBytes = $TreeBytes.public; PrivateTreeBytes = $TreeBytes.private; RuntimeTemplateBytes = $runtime.Payloads[$templateName].Bytes
+    ContextBlobBuffers = $contextBlobs; Origin = $Origin; VerifiedResultBlobs = $resultBlobs }
+  $metadata = & $readBundle.Module { param($BundleArguments) Read-CrgPreparedBundleCore @BundleArguments } $bundleArguments
   if ($metadata.ReviewUnit.ReviewUnitSha256 -cne $fields['review-unit-sha256'] -or
       -not [string]::Equals($metadata.Descriptor.Fields['public-object-format'], $formats.PublicObjectFormat, [StringComparison]::Ordinal) -or
       -not [string]::Equals($metadata.Descriptor.Fields['private-object-format'], $formats.PrivateObjectFormat, [StringComparison]::Ordinal)) { throw 'retention bundle differs from the receipt unit or domain formats' }
+  if (-not $initial) {
+    # The bundle reader already verified canonical recompilation. Bind those inputs to the
+    # actual parent and result trees before the writer can create any retention objects.
+    foreach ($kind in @('governing', 'candidate')) {
+      $source = $sources[$kind]; $preparation = $metadata.Preparations[$kind]
+      if (-not [string]::Equals($preparation.Kind, $kind, [StringComparison]::Ordinal) -or
+          -not [string]::Equals($preparation.RuntimeSha256, $runtime.Id, [StringComparison]::Ordinal) -or
+          -not [string]::Equals($metadata.BufferDigests[$kind + '.preparation'], $fields[$kind + '-preparation-sha256'], [StringComparison]::Ordinal) -or
+          $source.ModePresent -isnot [bool] -or $preparation.ModePresent -isnot [bool] -or $source.ModePresent -ne $preparation.ModePresent) {
+        throw "retained $kind preparation differs from the recorded identity or mode presence"
+      }
+      foreach ($name in @('ConfigBytes', 'ValuesBytes', 'ModeBytes')) {
+        if ($source.$name -isnot [byte[]] -or $preparation.$name -isnot [byte[]] -or
+            -not [Linq.Enumerable]::SequenceEqual([byte[]]$source.$name, [byte[]]$preparation.$name)) {
+          throw "retained $kind preparation differs from the recorded domain source at '$name'"
+        }
+      }
+    }
+  }
   if ([string]::Equals($Origin, 'first-attachment-v1', [StringComparison]::Ordinal) -and $metadata.ReviewUnit.RequiresReview -ne $true) { throw 'initial retention cannot omit mandatory review for unchanged adoption' }
-  $message = Read-CrgRetentionObject -ProjectContext $ProjectContext -Domain private -Oid $fields['message-private-blob'] -Type blob -Maximum 1048576
-  if ((Get-CrgRetentionDigest -Bytes $message) -cne $fields['message-sha256']) { throw 'retained private message differs from the receipt digest' }
   $pins = @{ ReviewUnitBytes = $Buffers['review-unit.txt']; DescriptorSha256 = $descriptorSha
     DisplayDiffSha256 = $metadata.Descriptor.Fields['display-diff-sha256']; PublicObjectFormat = $formats.PublicObjectFormat; PrivateObjectFormat = $formats.PrivateObjectFormat }
   foreach ($name in @($originCommands.SuccessfulArtifact, $originCommands.Artifact, $originCommands.Exhaustion)) { $null = Get-CrgRetentionCommand -Module paired-governance -Name $name }
@@ -798,11 +993,14 @@ function Read-CrgRetentionCore {
   param([Parameter(Mandatory = $true)][object]$ProjectContext,
     [Parameter(Mandatory = $true)][string]$ReceiptSha256,
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:paired-v1|first-attachment-v1)\z', Options = 'None')][string]$Origin,
-    [byte[]]$AttachmentBytes)
+    [byte[]]$AttachmentBytes, [System.Collections.Generic.Dictionary[string,object]]$ExpectedFiles,
+    [object]$CreatePublicRefLock)
+  if ($null -ne $CreatePublicRefLock -and $null -eq $ExpectedFiles) { throw 'public retention creation requires exact requested evidence' }
   $custody = Open-CrgRetentionContext -ProjectContext $ProjectContext -Origin $Origin
   $preserveCustody = $false
   try {
     $record = Read-CrgRetentionRecord -ProjectContext $ProjectContext -ReceiptSha256 $ReceiptSha256 -ExpectedOrigin $Origin
+    if ($null -ne $ExpectedFiles -and $record.Entries.Count -ne $ExpectedFiles.Count) { throw 'private retention differs from the requested evidence leaf set' }
     $files = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
     $requests = @(foreach ($name in $record.Entries.Keys) {
       [pscustomobject]@{ Oid = $record.Entries[$name]; Type = 'blob'; Maximum = [int]$record.Bounds[$name] }
@@ -811,11 +1009,18 @@ function Read-CrgRetentionCore {
     foreach ($name in $record.Entries.Keys) {
       $bytes = $batch[$record.Entries[$name]]
       if ($bytes -isnot [byte[]]) { throw 'retention evidence batch omitted a declared leaf' }
+      if ($null -ne $ExpectedFiles) {
+        $requested = $ExpectedFiles[$name]
+        if ($requested -isnot [byte[]]) { throw 'requested evidence lacks a declared retention leaf' }
+        # LINQ SequenceEqual on a retained transcript was slower than hashing both buffers
+        # under Windows PowerShell (2026-12-05). Keep digest comparison for large leaves.
+        if ((Get-CrgRetentionDigest -Bytes $bytes) -cne (Get-CrgRetentionDigest -Bytes $requested)) { throw 'private retention differs from the exact requested evidence' }
+      }
       $files.Add($name, $bytes)
     }
     $buffers = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
     foreach ($name in $files.Keys) {
-      if ($name -cnotin @('receipt.txt', 'prepared-pair.txt', 'public.tree', 'private.tree') -and -not $name.StartsWith('leg-', [StringComparison]::Ordinal)) { $buffers.Add($name, $files[$name]) }
+      if ($name -cnotin @($script:RetentionReceiptLeaf, 'prepared-pair.txt', 'public.tree', 'private.tree') -and -not $name.StartsWith('leg-', [StringComparison]::Ordinal)) { $buffers.Add($name, $files[$name]) }
     }
     $attempts = foreach ($attempt in $record.Receipt.ReviewAttempts) {
       $stem = 'leg-' + $attempt.Leg + '-attempt-' + $attempt.Attempt
@@ -823,6 +1028,11 @@ function Read-CrgRetentionCore {
     }
     $payload = Get-CrgRetentionPayload -ProjectContext $ProjectContext -ReceiptBytes $record.ReceiptBytes -DescriptorBytes $files['prepared-pair.txt'] -Buffers $buffers -TreeBytes @{ public = $files['public.tree']; private = $files['private.tree'] } -ReviewAttempts @($attempts) -Origin $Origin -AttachmentBytes $AttachmentBytes
     $publicRef = 'refs/crg-results/' + $record.Receipt.Fields['public-result']
+    # A writer retry may complete a missing result ref only after the durable
+    # private record satisfies the requested evidence and full payload checks.
+    if ($null -ne $CreatePublicRefLock) {
+      New-CrgRetentionRef -ProjectContext $ProjectContext -OperationLock $CreatePublicRefLock -Domain public -Ref $publicRef -Oid $record.Receipt.Fields['public-result']
+    }
     if ((Get-CrgRetentionRef -ProjectContext $ProjectContext -Domain public -Ref $publicRef) -cne $record.Receipt.Fields['public-result'] -or
         (Get-CrgRetentionRef -ProjectContext $ProjectContext -Domain private -Ref $record.Ref) -cne $record.CommitOid) { throw 'pair retention references failed exact final reread' }
     $validation = if ([string]::Equals($Origin, 'paired-v1', [StringComparison]::Ordinal)) { 'retained-ordinary-pair-identity' } else { 'retained-first-attachment-identity' }
@@ -839,6 +1049,64 @@ function Read-CrgRetentionCore {
   return $result
 }
 
+function Write-CrgRetentionBlobBatch {
+  param([object]$ProjectContext, [System.Collections.IDictionary]$Files, [string[]]$Names, [int]$MaximumBytes)
+  $scratch = @{
+    DirectoryPins = [Collections.Generic.List[object]]::new()
+    OwnedDirectories = [Collections.Generic.List[object]]::new()
+    ControlFiles = [Collections.Generic.List[object]]::new()
+  }
+  $owner = Get-CrgRetentionCommand -Module paired-diff -Name New-CrgPairedIndexCopy
+  $failure = $null; $preserveScratch = $false
+  try {
+    $digests = @($Names | ForEach-Object { Get-CrgRetentionDigest -Bytes $Files[$_] })
+    $paths = & $owner.Module {
+      param($Scratch, $ParentPath, $Files, $Names, $Digests)
+      $parent = Enter-CrgAttributeNeutralDirectoryChain -Path $ParentPath -Pins $Scratch.DirectoryPins -DenyLeafRename
+      $leaf = 'crg-retention-blobs-' + [guid]::NewGuid().ToString('N')
+      $path = Join-Path $parent.Path $leaf
+      $root = New-CrgAttributeNeutralOwnedDirectory -Custody $Scratch -Parent $parent -Leaf $leaf -Path $path -Label "owned retention blob directory '$path'"
+      for ($i = 0; $i -lt $Names.Count; $i++) {
+        $file = New-CrgOwnedBinaryFile -Custody $Scratch -Parent $root -Leaf ('blob-' + $i + '.bin') -Bytes $Files[$Names[$i]] -ExpectedSha256 $Digests[$i] -CachedFlush
+        $file.Path.Replace('\', '/')
+      }
+      Assert-CrgAttributeNeutralContextStable -Context @{ Custody = $Scratch } -Boundary 'retention blob batch'
+    } $scratch $ProjectContext.Domains.private.GitDir $Files $Names $digests
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $inputPaths = $utf8.GetBytes(($paths -join [char]10) + [char]10)
+    $format = $ProjectContext.Domains.private.ObjectFormat
+    $width = if ([string]::Equals($format, 'sha1', [StringComparison]::Ordinal)) { 40 } elseif ([string]::Equals($format, 'sha256', [StringComparison]::Ordinal)) { 64 } else { throw 'retention object format is invalid' }
+    # A file above Git's effective threshold can use pack storage. The stdin
+    # path always wrote loose objects, so cover every admitted batch input.
+    $threshold = 'core.bigFileThreshold=' + $MaximumBytes.ToString([Globalization.CultureInfo]::InvariantCulture)
+    $result = Invoke-CrgRetentionGit -ProjectContext $ProjectContext -Domain private -Maximum ($Names.Count * ($width + 2)) -InputBytes $inputPaths -CompletionSeconds (10 * $Names.Count) -Arguments @(
+      '-c', $threshold, 'hash-object', '-w', '-t', 'blob', '--no-filters', '--stdin-paths')
+    $text = $utf8.GetString($result.Bytes)
+    $lines = [regex]::Matches($text, ('\G([0-9a-f]{' + $width + '})\r?\n'))
+    if ($lines.Count -ne $Names.Count -or $lines[$lines.Count - 1].Index + $lines[$lines.Count - 1].Length -ne $text.Length) { throw 'private retention blob batch did not return one complete object ID per input' }
+    foreach ($line in $lines) { $line.Groups[1].Value }
+  } catch {
+    $failure = $_.Exception
+    for ($marked = $failure; $null -ne $marked; $marked = $marked.InnerException) {
+      if (-not $marked.Data.Contains('CrgUncertainGitChild')) { continue }
+      # A surviving Git worker can open a later input after the launcher exits.
+      $marked.Data['CrgRetentionBlobScratch'] = $scratch
+      $preserveScratch = $true
+      break
+    }
+    throw
+  } finally {
+    if (-not $preserveScratch) {
+      $cleanup = & $owner.Module { param($Scratch) Close-CrgAttributeNeutralContext -Custody $Scratch } $scratch
+      if (-not $cleanup.Ok) {
+        $reason = "retention blob scratch cleanup was not confirmed: $($cleanup.Reason)"
+        if ($null -eq $failure) { throw $reason }
+        throw [InvalidOperationException]::new("$($failure.Message). $reason", $failure)
+      }
+    }
+  }
+}
+
 function Write-CrgRetentionCore {
   [CmdletBinding()]
   param([Parameter(Mandatory = $true)][object]$ProjectContext,
@@ -847,7 +1115,16 @@ function Write-CrgRetentionCore {
     [Parameter(Mandatory = $true)][object]$CapturedInput,
     [Parameter(Mandatory = $true)][object[]]$ReviewAttempts,
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:paired-v1|first-attachment-v1)\z', Options = 'None')][string]$Origin,
-    [byte[]]$AttachmentBytes)
+    [byte[]]$AttachmentBytes, [Diagnostics.Stopwatch]$PhaseTimer)
+  $writePhaseTiming = if ($null -ne $PhaseTimer) {
+    $timingCommand = Get-CrgRetentionCommand -Module central-context -Name Write-CrgPhaseTiming
+    $payloads = $ProjectContext.Runtime.Payloads
+    if ($payloads -isnot [System.Collections.IDictionary] -or
+        -not [string]::Equals($timingCommand.Module.Path, $payloads['scripts/central-context.psm1'].Path, [StringComparison]::Ordinal)) {
+      throw 'retention timing requires the selected runtime central-context module'
+    }
+    $timingCommand
+  }
   $custody = Open-CrgRetentionContext -ProjectContext $ProjectContext -Origin $Origin
   $preserveCustody = $false
   try {
@@ -863,6 +1140,7 @@ function Write-CrgRetentionCore {
             (-not [string]::Equals($parent, 'absent', [StringComparison]::Ordinal) -and -not [string]::Equals($actual, $parent, [StringComparison]::Ordinal))) { throw 'initial retention requires the exact actual branch parent or positively absent private branch' }
       }
     }
+    if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase 'commit.retention-validation' }
     $receipt = $payload.Receipt; $ref = 'refs/crg-pairs/' + $receipt.ReceiptSha256
     $existing = Get-CrgRetentionRef -ProjectContext $ProjectContext -Domain private -Ref $ref
     $publicRef = 'refs/crg-results/' + $receipt.Fields['public-result']
@@ -871,9 +1149,18 @@ function Write-CrgRetentionCore {
     if ($null -eq $existing) {
       $lines = New-Object Text.StringBuilder
       [string[]]$names = @($payload.Files.Keys); [Array]::Sort($names, [StringComparer]::Ordinal)
-      foreach ($name in $names) {
-        $bytes = $payload.Files[$name]
-        $oid = Get-CrgRetentionGitLine -ProjectContext $ProjectContext -Domain private -Arguments @('hash-object', '-w', '-t', 'blob', '--no-filters', '--stdin') -InputBytes $bytes
+      [long]$totalBytes = 0
+      foreach ($name in $names) { $totalBytes += $payload.Files[$name].Length }
+      # Keep large evidence on the streaming path so batching does not require
+      # a second disk copy of large histories or provider transcripts.
+      $batchLimit = 16MB
+      $batchOids = if ($totalBytes -le $batchLimit) {
+        @(Write-CrgRetentionBlobBatch -ProjectContext $ProjectContext -Files $payload.Files -Names $names -MaximumBytes $batchLimit)
+      }
+      for ($i = 0; $i -lt $names.Count; $i++) {
+        $name = $names[$i]; $bytes = $payload.Files[$name]
+        $oid = if ($null -ne $batchOids) { $batchOids[$i] }
+          else { Get-CrgRetentionGitLine -ProjectContext $ProjectContext -Domain private -Arguments @('hash-object', '-w', '-t', 'blob', '--no-filters', '--stdin') -InputBytes $bytes }
         if (-not [string]::Equals($oid, (Get-CrgRetentionDigest -Bytes $bytes -ObjectFormat $ProjectContext.Domains.private.ObjectFormat -Type blob), [StringComparison]::Ordinal)) { throw 'private retention blob write differs from its exact bytes' }
         [void]$lines.Append('100644 blob ' + $oid + "`t" + $name + [char]0)
       }
@@ -887,20 +1174,9 @@ function Write-CrgRetentionCore {
           (Get-CrgRetentionDigest -Bytes $created.MessageBytes) -cne (Get-CrgRetentionDigest -Bytes $message)) { throw 'created retention commit differs from its exact metadata inputs' }
       New-CrgRetentionRef -ProjectContext $ProjectContext -OperationLock $OperationLock -Domain private -Ref $ref -Oid $commit
     }
-    # Private record existence is not activation. A retry may complete only this
-    # public result-only retention ref after revalidating an exact private record.
-    $record = Read-CrgRetentionRecord -ProjectContext $ProjectContext -ReceiptSha256 $receipt.ReceiptSha256 -ExpectedOrigin $Origin
-    $requests = @(foreach ($name in $payload.Files.Keys) {
-      [pscustomobject]@{ Oid = $record.Entries[$name]; Type = 'blob'; Maximum = [int]$record.Bounds[$name] }
-    })
-    $batch = Read-CrgRetentionObjects -ProjectContext $ProjectContext -Domain private -Requests $requests
-    foreach ($name in $payload.Files.Keys) {
-      $bytes = $batch[$record.Entries[$name]]
-      if ($bytes -isnot [byte[]]) { throw 'private retention readback batch omitted a requested evidence leaf' }
-      if ((Get-CrgRetentionDigest -Bytes $bytes) -cne (Get-CrgRetentionDigest -Bytes $payload.Files[$name])) { throw 'existing private retention differs from the exact requested evidence' }
-    }
-    if ($null -eq $existingPublic) { New-CrgRetentionRef -ProjectContext $ProjectContext -OperationLock $OperationLock -Domain public -Ref $publicRef -Oid $receipt.Fields['public-result'] }
-    $result = Read-CrgRetentionCore -ProjectContext $ProjectContext -ReceiptSha256 $receipt.ReceiptSha256 -Origin $Origin -AttachmentBytes $AttachmentBytes
+    if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase 'commit.retention-storage' }
+    $createPublicRefLock = if ($null -eq $existingPublic) { $OperationLock }
+    $result = Read-CrgRetentionCore -ProjectContext $ProjectContext -ReceiptSha256 $receipt.ReceiptSha256 -Origin $Origin -AttachmentBytes $AttachmentBytes -ExpectedFiles $payload.Files -CreatePublicRefLock $createPublicRefLock
   } catch {
     $preserveCustody = Save-CrgRetentionUncertainPins -Failure $_.Exception -Pins $custody -ProjectContext $ProjectContext
     throw
@@ -923,7 +1199,8 @@ function Write-CrgPairRetention {
     [Parameter(Mandatory = $true)][object]$OperationLock,
     [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][byte[]]$ReceiptBytes,
     [Parameter(Mandatory = $true)][object]$CapturedInput,
-    [Parameter(Mandatory = $true)][object[]]$ReviewAttempts)
+    [Parameter(Mandatory = $true)][object[]]$ReviewAttempts,
+    [Diagnostics.Stopwatch]$PhaseTimer)
   return Write-CrgRetentionCore @PSBoundParameters -Origin 'paired-v1'
 }
 

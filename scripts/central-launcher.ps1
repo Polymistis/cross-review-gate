@@ -9,6 +9,8 @@ param(
   [Parameter(Mandatory = $true, ParameterSetName = 'Open')]
   [Parameter(Mandatory = $true, ParameterSetName = 'StageAll')]
   [Parameter(Mandatory = $true, ParameterSetName = 'StagePaths')]
+  [Parameter(Mandatory = $true, ParameterSetName = 'ReviewAll')]
+  [Parameter(Mandatory = $true, ParameterSetName = 'ReviewPaths')]
   [Parameter(Mandatory = $true, ParameterSetName = 'Commit')]
   [Parameter(Mandatory = $true, ParameterSetName = 'Attach')]
   [Parameter(Mandatory = $true, ParameterSetName = 'Resume')]
@@ -20,15 +22,25 @@ param(
   [Parameter(Mandatory = $true, ParameterSetName = 'Open')][switch]$Open,
   [Parameter(Mandatory = $true, ParameterSetName = 'StageAll')]
   [Parameter(Mandatory = $true, ParameterSetName = 'StagePaths')][switch]$Stage,
-  [Parameter(Mandatory = $true, ParameterSetName = 'StageAll')][switch]$All,
-  [Parameter(Mandatory = $true, ParameterSetName = 'StagePaths')][string[]]$Paths,
+  [Parameter(Mandatory = $true, ParameterSetName = 'ReviewAll')]
+  [Parameter(Mandatory = $true, ParameterSetName = 'ReviewPaths')][switch]$Review,
+  [Parameter(ParameterSetName = 'ReviewAll')]
+  [Parameter(ParameterSetName = 'ReviewPaths')][switch]$Land,
+  [Parameter(Mandatory = $true, ParameterSetName = 'StageAll')]
+  [Parameter(Mandatory = $true, ParameterSetName = 'ReviewAll')][switch]$All,
+  [Parameter(Mandatory = $true, ParameterSetName = 'StagePaths')]
+  [Parameter(Mandatory = $true, ParameterSetName = 'ReviewPaths')][string[]]$Paths,
   [Parameter(Mandatory = $true, ParameterSetName = 'Commit')][switch]$Commit,
   [Parameter(Mandatory = $true, ParameterSetName = 'Attach')][switch]$Attach,
   [Parameter(ParameterSetName = 'Attach')][string]$PrivateGitDir,
   [Parameter(Mandatory = $true, ParameterSetName = 'Commit')]
+  [Parameter(ParameterSetName = 'ReviewAll')]
+  [Parameter(ParameterSetName = 'ReviewPaths')]
   [Parameter(Mandatory = $true, ParameterSetName = 'Attach')][string]$MessageFile,
   [Parameter(Mandatory = $true, ParameterSetName = 'Commit')]
-  [Parameter(Mandatory = $true, ParameterSetName = 'Attach')][ValidateSet('codex', 'claude')][string]$AuthoringAgent,
+  [Parameter(Mandatory = $true, ParameterSetName = 'ReviewAll')]
+  [Parameter(Mandatory = $true, ParameterSetName = 'ReviewPaths')]
+  [Parameter(Mandatory = $true, ParameterSetName = 'Attach')][ValidateSet('codex', 'claude', 'gemini')][string]$AuthoringAgent,
   [Parameter(Mandatory = $true, ParameterSetName = 'Resume')][switch]$Resume,
   [Parameter(Mandatory = $true, ParameterSetName = 'PushCheck')][switch]$PushCheck,
   [Parameter(Mandatory = $true, ParameterSetName = 'PushCheck')][string]$PushRemoteName,
@@ -42,12 +54,14 @@ $ErrorActionPreference = 'Stop'
 $script:CrgLauncherAbi = 4
 if (-not $Serve -and ([string]::IsNullOrWhiteSpace($TargetRepo) -or $TargetRepo.Length -gt 32767 -or $TargetRepo -match '[\x00-\x1f\x7f]')) { throw 'TargetRepo is invalid' }
 if ($CrgHostExecution -ne $CrgRequestStdin -or ($Serve -and $CrgHostExecution)) { throw 'host execution requires its bounded stdin request' }
-$script:CrgLaunchOperation = if ($Stage) { 'Stage' } else { $PSCmdlet.ParameterSetName }
+if ($PSCmdlet.ParameterSetName -cin @('ReviewAll', 'ReviewPaths') -and -not $Review) { throw 'Review requires the Review switch' }
+if ($PSCmdlet.ParameterSetName -ceq 'ReviewAll' -and -not $All) { throw 'Review requires All or explicit paths' }
+$script:CrgLaunchOperation = if ($Review -and $Land) { 'ReviewAndCommit' } elseif ($Review) { 'Review' } elseif ($Stage) { 'Stage' } else { $PSCmdlet.ParameterSetName }
 # ValidateSet matches by culture ('co'+U+00AD+'dex' passes); map to the exact canonical value.
 $canonicalAgent = [string]$AuthoringAgent
 if ($canonicalAgent.Length -ne 0) {
-  $agentMatch = @(@('codex', 'claude') | Where-Object { [string]::Equals($_, $canonicalAgent, [StringComparison]::OrdinalIgnoreCase) })
-  if ($agentMatch.Count -ne 1) { throw 'AuthoringAgent must be codex or claude' }
+  $agentMatch = @(@('codex', 'claude', 'gemini') | Where-Object { [string]::Equals($_, $canonicalAgent, [StringComparison]::OrdinalIgnoreCase) })
+  if ($agentMatch.Count -ne 1) { throw 'AuthoringAgent must be codex, claude, or gemini' }
   $canonicalAgent = $agentMatch[0]
 }
 $operation = [pscustomobject]@{
@@ -57,11 +71,12 @@ $operation = [pscustomobject]@{
   PrivateGitDir = $PrivateGitDir; PushInput = $null
   PushRemoteName = $PushRemoteName; PushRemoteLocation = $PushRemoteLocation
 }
-if ($PSCmdlet.ParameterSetName -ceq 'StagePaths') {
-  if ($Paths.Count -eq 0 -or $Paths.Count -gt 4096) { throw 'Stage requires a bounded nonempty path list or All' }
-  foreach ($path in $Paths) { if ([string]::IsNullOrWhiteSpace($path) -or $path.Length -gt 32767 -or $path -match '[\x00-\x1f\x7f]') { throw 'Stage path is invalid' } }
+if ($PSCmdlet.ParameterSetName -cin @('StagePaths', 'ReviewPaths')) {
+  if ($Paths.Count -eq 0 -or $Paths.Count -gt 4096) { throw "$script:CrgLaunchOperation requires a bounded nonempty path list or All" }
+  foreach ($path in $Paths) { if ([string]::IsNullOrWhiteSpace($path) -or $path.Length -gt 32767 -or $path -match '[\x00-\x1f\x7f]') { throw "$script:CrgLaunchOperation path is invalid" } }
 }
-if (($Commit -or $Attach) -and ([string]::IsNullOrWhiteSpace($MessageFile) -or $MessageFile.Length -gt 32767 -or $MessageFile -match '[\x00-\x1f\x7f]')) { throw 'Commit and Attach require a valid message-file path' }
+if (($Land -or $Commit -or $Attach -or -not [string]::IsNullOrEmpty($MessageFile)) -and
+    ([string]::IsNullOrWhiteSpace($MessageFile) -or $MessageFile.Length -gt 32767 -or $MessageFile -match '[\x00-\x1f\x7f]')) { throw "$script:CrgLaunchOperation requires a valid message-file path" }
 if ($Attach -and $PSBoundParameters.ContainsKey('PrivateGitDir') -and
     ([string]::IsNullOrWhiteSpace($PrivateGitDir) -or $PrivateGitDir.Length -gt 32767 -or $PrivateGitDir -match '[\x00-\x1f\x7f]')) { throw 'Attach private database path is invalid' }
 if ($PushCheck) {

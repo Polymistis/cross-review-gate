@@ -42,7 +42,7 @@ Read-CrgCentralBlobBytes -ProjectContext <captured context>
   -Domain public|private -BlobOid <concrete blob OID> -Maximum <byte bound>
 Read-CrgCentralObjectBatch -ProjectContext <captured context>
   -Domain public|private -Requests <OID/type/per-object-maximum records>
-  [-MaximumAggregate <caller contract budget>] [-ValidationOnly]
+  [-MaximumAggregate <caller contract budget>] [-ValidationOnly] [-DiscardTreeBytes]
 ```
 
 Only already imported paired-tree syntax validation is used for NUL tree output.
@@ -58,7 +58,10 @@ No private object is written into the public object store or exposed through an
 alternate. A missing object refuses without contacting a promisor remote.
 
 Object batches read and independently hash each requested object into a separate
-byte array. An aggregate quota is optional and applies only when a caller supplies
+byte array. `-ValidationOnly` discards all verified object bytes. `-DiscardTreeBytes`
+omits verified tree bytes from the returned map. Both options authenticate
+every requested object and count every object's bytes toward any aggregate bound.
+An aggregate quota is optional and applies only when a caller supplies
 a separate format-specific budget. Full project context omits that quota. Each
 array length uses the runtime's signed 32-bit index; summing separate arrays does
 not impose the same boundary on the batch. Context byte accounting remains
@@ -85,6 +88,13 @@ still be a regular blob, and a role path in neither tree refuses. The result
 records the original domain/path/mode/OID binding.
 Each listing receives per-domain syntax/namespace validation here. No ownership
 union runs with a single captured configuration standing in for both versions.
+Ordinary Stage and Open request `-IncludePrivateEntries` to reuse the private
+entries parsed during preparation. Ordinary Stage uses those entries to classify
+previously tracked private paths. Pending-attachment Stage uses the private index
+and obtains the project configuration from that index or an explicitly selected
+working file. Open instruction discovery reuses the parsed entries when
+discovery and preparation hold the same retained listing buffer. A different
+buffer receives its own namespace validation.
 
 The result carries both raw tree listings, source buffers and parsed config,
 not a governing/candidate declaration or compiler output. The coordinator selects
@@ -107,14 +117,20 @@ Get-CrgPairedGitDiffEvidence -ProjectContext <captured context>
 Both tree identities pass the retained central reader before diff extraction.
 The existing owned attribute-neutral Git closure holds the selected domain's
 object directory, creates its own temporary bare database and verifies the
-highest-precedence diff-attribute reset. No repository config, custom diff
-driver, textconv or lazy fetch supplies review content. Only the temporary
-database receives an alternate to exactly one domain object directory; neither
-real database receives an alternate. Exact owned cleanup follows capture.
+highest-precedence diff-attribute reset. Temporary control-file writes are
+flushed to the system cache. Exact UTF-8 readback and path identity are checked
+against the retained creation handles before Git reads the files. No repository
+config, custom diff driver, textconv or lazy fetch supplies review content. Only
+the temporary database receives an alternate to exactly one domain object
+directory; neither real database receives an alternate. Exact owned cleanup
+follows capture.
 
 Success returns Ok=true, Domain, ParentTree, CandidateTree, and exact PatchBytes,
 StatBytes and NameStatusBytes. Patch, Stat and NameStatus retain the existing
 UTF-8 display decoding; identity uses raw bytes, never a decode/re-encode cycle.
+For distinct trees, one Git command emits stat and patch. Capture checks that
+the NUL separator follows the stat's final line feed and that any patch bytes
+start with `diff --git `. Capture reads name status separately.
 An unchanged tree pair returns three empty byte buffers. A capture or exact
 cleanup failure returns Ok=false with Reason, never usable diff evidence.
 
@@ -129,8 +145,13 @@ wrappers and renderer verification code are not imported.
 
 `git write-tree` writes tree objects and requires a fully merged index. Capture
 each exact selected index separately into the corresponding owned database;
-do not add --missing-ok or borrow the public index for private changes. Index
-capture uses `Get-CrgCentralIndexTree -ProjectContext -Domain public|private`.
+do not add --missing-ok or borrow the public index for private changes.
+`Get-CrgCentralIndexTree -ProjectContext -Domain public|private` obtains both
+the tree identity and its listing for standalone callers. Staged review
+preparation compares the identities first. A candidate with changes uses the
+listings already captured for the diff. An unchanged candidate reads the
+listings without generating diff output. Central context binds each listing to
+the copied index in the same domain and validates the exact tree identity.
 The selected path is derived from the public worktree association, never accepted
 as a caller parameter: public GitDir/index or public GitDir/crg-private-index.
 Missing indexes refuse; attachment/staging owns initialization.
@@ -147,18 +168,30 @@ which the read-only capture transport does not own as descendants.
 Normal commit and review hook admission remains unchanged. Optional-lock
 suppression and fsmonitor=false are additional child settings, not the mechanism
 that prevents index writes.
-If Git reports a split-index backing file, validate its concrete local pathname
-under the captured domain Git/common directory and retain that file as well.
-Confirm that the copied index resolves the same retained backing path before
-write-tree. Set splitIndex.maxPercentChange=100 for the copy child: Git then
-never creates a new shared index or performs creation-triggered shared-index
-expiry in the real domain Git directory. Both index buffers are bounded to
+Use `git rev-parse --path-format=absolute --shared-index-path` on the original
+index. If Git reports a split-index backing file, validate the concrete local
+pathname under the captured domain Git/common directory and retain that file.
+Repeat the native path check on the copy if the original probe returned a path
+or if the captured bytes contain the literal `link` extension signature.
+The byte scan also catches incidental matches, such as in filenames, and
+keeps those copies on the native check. Require the same normalized path
+from both checks, including an empty result. When the original probe yields an
+empty result and the signature is absent, skip the copy probe and set
+`core.splitIndex=false` for the copy child so repository configuration cannot
+enable split-index writes for the plain copy.
+
+Set `splitIndex.maxPercentChange=100` for the copy child to suppress
+threshold-triggered shared-index creation and the expiry that follows such
+creation in the real domain Git directory. Both index buffers are bounded to
 64 MiB. Capture their raw SHA256 digests and the resulting concrete,
 syntax-validated tree in the correct object database.
 Publication retains the original index and split-index backing leases through
 final ref/bookkeeping publication; selective metadata replacement does not
 release either file. Instruction materialization acquires this custody before
 collecting the staged inventory used for preservation decisions.
+Publication rechecks still derive the tree identity from the copied index and
+read a fresh listing from Git. Matching the SHA-256 digest with the validated
+capture preserves listing validation without parsing the same paths again.
 Unmerged, missing-object or malformed-index states refuse normally through Git.
 No refresh, stage, ref update or repository-configuration mutation occurs here.
 The child can create a lock beside the owned copied index. The read-only copy
@@ -206,11 +239,15 @@ before returning usable history; preserve/report uncertain scratch ownership.
 Genuinely missing ancestor objects refuse normally; no shallow truncation or
 lazy fetch substitutes for the pinned history evidence.
 
+Bundle assembly derives the message digest and private blob ID from the captured
+bytes before review. After passing review and live publication checks,
 `Write-CrgCentralPrivateMessageBlob -ProjectContext -Bytes` writes 1 through
 1,048,576 exact message bytes only to the captured private database, with filters
-disabled. Independently verify the returned blob identity and exact readback.
-The existing Git transport supplies no-preamble binary stdin on both supported
-PowerShell engines using bootstrap's established construction rule. No message
+disabled, and verifies byte-for-byte readback. The publication coordinator
+compares the returned blob ID with the authenticated review unit before creating
+any result commits or retention records. The existing Git transport supplies
+no-preamble binary stdin on both supported PowerShell engines using bootstrap's
+established construction rule. No message
 bytes enter the public object store through this helper. The coordinator still
 owns the input file lease, nonempty commit-message semantics, retention ref and
 receipt publication. An unreachable message object is not a reviewed commit.

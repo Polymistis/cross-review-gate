@@ -26,10 +26,17 @@ project Git metadata and extracted release input. The store's parent must exist.
 The approved bootstrap is an independently trusted operator executable, not a
 script executed merely because an imported manifest mentions an archive.
 
-The following PowerShell variable is operator input, not an environment switch:
+Set the store and capture the expected active release before starting either
+source publication or package import. For a rollout over an existing release,
+read the release ID from `active-release`, verify the corresponding
+`releases/<release-id>/runtime-manifest` against that ID using SHA-256, and
+use the manifest's `source-commit` as the rollout baseline. Use the literal
+`absent` only after confirming the selector is absent. First activation has
+no active manifest to supply a baseline.
 
 ```powershell
 $CrgStore = Read-Host 'Absolute machine-local central runtime store'
+$CrgExpectedActiveReleaseId = Read-Host 'Release ID this rollout will replace, or absent for a first installation'
 ```
 
 Run either source publication or package import, not both for the same input.
@@ -56,10 +63,10 @@ Within that boundary, the object a check approves is the object later used:
   used: its folders can be renamed by sandbox groups that hold rights across a
   user profile.
 - A file the procedure did not create can still change through a writable
-  memory mapping opened before any check. Every such input (the transferred
-  archive, or a source bootstrap) is therefore copied into the private
-  directory, and only the copy is hashed and used, including the bootstrap that
-  runs.
+  memory mapping opened before any check. Copy a transferred archive into the
+  private directory before hash verification. For a source release, extract
+  the bootstrap directly from the approved Git object into the private directory
+  and verify the private copy before execution.
 - `bootstrap.ps1` refuses inherited Git selector variables, so they are cleared
   before the first bootstrap command.
 - Before approval, the only resource consumed is the bounded input copy: the
@@ -184,18 +191,54 @@ function Get-CrgFileSha256 { param([string]$Path) (Get-FileHash -LiteralPath $Pa
 
 The source must be an actual Git worktree rooted at `CrgSource`, with HEAD equal
 to the full source OID from the completed normal source review/landing record.
-Every shipped payload must match that revision; uncommitted or untracked payloads
-cannot be published as reviewed content.
+Every shipped payload must match that revision. Before executing the candidate
+bootstrap or publishing a local source release under standing authorization,
+verify readiness in the canonical source repository or a worktree whose Git
+common directory matches that repository:
+
+- For an existing installation, verify that the target commit descends from
+  the source in the verified expected active manifest. Check each commit
+  reachable from the target and outside that baseline's history against the
+  completed launcher review records. A review of the target commit alone cannot
+  establish coverage for intervening commits.
+- For first activation, establish the full source and bootstrap provenance from
+  the approved setup or a known reviewed source base. With a reviewed base,
+  verify ancestry and completed launcher review coverage for every commit from
+  that base to the target. An absent selector supplies no source or executable
+  approval.
+
+Stop before executing the candidate bootstrap if provenance or review coverage
+is incomplete. Take the target commit ID from the completed launcher review
+record, extract the bootstrap privately, and verify the extracted bytes against
+the Git blob from that commit before execution.
 
 ```powershell
-$CrgBootstrapSource = Read-Host 'Absolute path to the approved source bootstrap.ps1'
-$CrgApprovedBootstrapSha256 = Read-Host 'Approved bootstrap SHA256 from the release record'
 $CrgSource = Read-Host 'Absolute root of the reviewed cross-review-gate source worktree'
 $CrgApprovedSource = Read-Host 'Full approved source commit OID'
-if ($CrgApprovedBootstrapSha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Approved bootstrap SHA256 must be 64 lowercase hexadecimal digits' }
+if ($CrgApprovedSource -cnotmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') { throw 'Invalid reviewed source commit OID' }
+$CrgBlob = git --no-replace-objects -C $CrgSource rev-parse --verify "${CrgApprovedSource}:bootstrap.ps1"
+if ($LASTEXITCODE -ne 0 -or $CrgBlob -cnotmatch '\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z') { throw 'Reviewed bootstrap blob unavailable' }
+$CrgBlobLength = git --no-replace-objects -C $CrgSource cat-file -s $CrgBlob
+if ($LASTEXITCODE -ne 0 -or [long]$CrgBlobLength -le 0 -or [long]$CrgBlobLength -gt 16777216) { throw 'Invalid reviewed bootstrap size' }
 $CrgBootstrap = Join-Path (New-CrgPrivateWork 'publish') 'bootstrap.ps1'
-Copy-CrgIntoPrivate $CrgBootstrapSource $CrgBootstrap 16777216
-if (-not [string]::Equals((Get-CrgFileSha256 $CrgBootstrap), $CrgApprovedBootstrapSha256, [StringComparison]::Ordinal)) { throw 'Bootstrap approval/hash mismatch' }
+# Windows PowerShell native output redirection transcodes script bytes.
+$CrgStart = New-Object Diagnostics.ProcessStartInfo
+$CrgStart.FileName = (Get-Command git.exe -CommandType Application).Source
+$CrgStart.WorkingDirectory = $CrgSource
+$CrgStart.Arguments = "--no-replace-objects cat-file blob $CrgBlob"
+$CrgStart.UseShellExecute = $false
+$CrgStart.RedirectStandardOutput = $true
+$CrgCopy = [IO.File]::Open($CrgBootstrap, 'CreateNew', 'Write', 'None')
+try {
+  $CrgGit = [Diagnostics.Process]::Start($CrgStart)
+  try {
+    $CrgGit.StandardOutput.BaseStream.CopyTo($CrgCopy)
+    $CrgGit.WaitForExit()
+    if ($CrgGit.ExitCode -ne 0 -or $CrgCopy.Length -ne [long]$CrgBlobLength) { throw 'Reviewed bootstrap extraction failed' }
+  } finally { $CrgGit.Dispose() }
+} finally { $CrgCopy.Dispose() }
+$CrgCopyBlob = git -C $CrgSource hash-object --no-filters -- $CrgBootstrap
+if ($LASTEXITCODE -ne 0 -or -not [string]::Equals($CrgCopyBlob, $CrgBlob, [StringComparison]::Ordinal)) { throw 'Bootstrap differs from reviewed Git blob' }
 powershell -NoProfile -ExecutionPolicy Bypass -File $CrgBootstrap -PublishRuntime -RuntimeStore $CrgStore -SourceRoot $CrgSource -ApprovedSourceCommit $CrgApprovedSource
 if ($LASTEXITCODE -ne 0) { throw 'Central source publication failed; no activation requested' }
 $CrgReleaseId = Read-Host 'Exact 64-character release ID reported by successful publication'
@@ -247,8 +290,11 @@ registers, migration contracts, incident notes and session guidance) are not
 packaged. A new operator document ships only once it is added to this list.
 
 Obtain archive, bootstrap and manifest hashes from the approved release record
-through the established distribution channel. A digest read only from the
-untrusted archive does not establish approval. Supply the values:
+through the established distribution channel. Use that record to verify the
+package's source provenance and release ordering against the expected active
+manifest, or to establish full provenance for first activation. Package import
+does not require a source checkout. A digest read only from the untrusted
+archive does not establish approval. Supply the values:
 
 ```powershell
 $CrgArchive = Read-Host 'Absolute path to the transferred portable archive'
@@ -290,17 +336,23 @@ manifest-owned byte and retains the approved source provenance without
 requiring a source clone. No release payload is executed to establish package
 approval.
 
-## Install the stable launcher once, then activate
+## Install the stable launcher, then activate
 
 Run these commands in the same session, after the publication or import block
 and before `Close-CrgPrivateWork`, so `$CrgBootstrap` names its verified
 private copy in a still-held directory. Install from the
-successfully published/imported release:
+successfully published/imported release on first installation. For a routine
+rollout with a compatible installed launcher, run only the activation command.
+Pass the expected active release ID captured at the beginning of the rollout,
+or `absent` for first activation. Under the runtime-store lock, activation
+compares the retained selector with that value before replacing the selector.
+A mismatch stops activation. Recheck readiness against the new active manifest
+before beginning another rollout.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File $CrgBootstrap -InstallRuntimeLauncher -RuntimeStore $CrgStore -ReleaseId $CrgReleaseId
 if ($LASTEXITCODE -ne 0) { throw 'Stable launcher installation failed; no activation requested' }
-powershell -NoProfile -ExecutionPolicy Bypass -File $CrgBootstrap -ActivateRuntime -RuntimeStore $CrgStore -ReleaseId $CrgReleaseId
+powershell -NoProfile -ExecutionPolicy Bypass -File $CrgBootstrap -ActivateRuntime -RuntimeStore $CrgStore -ReleaseId $CrgReleaseId -ExpectedActiveReleaseId $CrgExpectedActiveReleaseId
 if ($LASTEXITCODE -ne 0) { throw 'Central activation failed' }
 $CrgLauncher = Join-Path $CrgStore 'launcher.ps1'
 ```
@@ -380,14 +432,14 @@ treatment, never permission to work. Candidate prototype mode receives initial
 review under release-owned bootstrap governance and governs subsequent pairs.
 
 Insert this exact discovery section into both root instruction files. Replace
-`C:\CrossReviewGate` with the actual `CrgStore` path and replace both private
+`<runtime-store>` with the actual `CrgStore` path and replace both private
 document paths only when configuration and existing files use those paths.
 Use LF line endings and preserve a final LF after the closing marker:
 
 ```text
 <!-- crg-central-discovery v1 BEGIN -->
 ## Central cross-review gate
-Runtime launcher: C:\CrossReviewGate\launcher.ps1
+Runtime launcher: <runtime-store>\launcher.ps1
 Project configuration: .crg-project/project.conf
 Private plan: PLAN.md
 Private history: History.md
@@ -423,7 +475,7 @@ begins:
 ```text
 <!-- crg-central-discovery v1 BEGIN -->
 ## Central cross-review gate
-Runtime launcher: C:\CrossReviewGate\launcher.ps1
+Runtime launcher: <runtime-store>\launcher.ps1
 Project configuration: .crg-project/project.conf
 Private plan: PLAN.md
 
@@ -447,7 +499,8 @@ $CrgPrivateDb = Read-Host 'Absolute existing private Git database to adopt witho
 powershell -NoProfile -ExecutionPolicy Bypass -File $CrgLauncher -TargetRepo $CrgRepo -Attach -PrivateGitDir $CrgPrivateDb -MessageFile '.crg-project/message.txt' -AuthoringAgent codex
 ```
 
-Use `-AuthoringAgent claude` when Claude authored the candidate. The author value
+Use `-AuthoringAgent claude` or `-AuthoringAgent gemini` when Claude or Gemini
+authored the candidate. The author value
 does not choose the reviewer. Initial migration captures classified private
 files, moves only approved private paths out of the public candidate, preserves
 working files/staged adoption state, and performs a complete first review before
@@ -473,16 +526,43 @@ After successful Attach, confirm actual attachment and governing mode with Open:
 powershell -NoProfile -ExecutionPolicy Bypass -File $CrgLauncher -TargetRepo $CrgRepo -Open
 ```
 
-Edit software/private documents normally, prepare the actual commit message, then
-use the same launcher for both domains. `-All` stages the complete intended pair:
+Edit software and private documents normally. Use `-Review` for feedback on the
+selected worktree changes across both domains. `-Paths` accepts literal paths
+relative to the repository root, with directory paths selecting eligible
+descendants. Use `-All` to select all eligible changes. Specify the authoring
+agent. An optional in-project `-MessageFile` supplies review context and stays
+outside the candidate. Review preserves the working files, indexes and refs.
+
+When carrying an operator ruling into review, quote the relevant decision with
+attribution in the file supplied through `-MessageFile`. Identify the affected
+document and change, the decision's scope, and any rule the decision supersedes
+or narrows. The captured message supplies author-provided evidence of intent.
+Preceding approved project governance establishes standing authority, including
+policy sources expressly designated by that governance.
+
+Normalizing selected ordinary public files requires `git var GIT_ATTR_GLOBAL`
+and `git var GIT_ATTR_SYSTEM`, available in upstream Git 2.42 and later. Git 2.41
+remains supported for existing operations and selections that avoid public-file
+normalization. [Git 2.42 `git var` reference](https://git-scm.com/docs/git-var/2.42.0)
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File $CrgLauncher -TargetRepo $CrgRepo -Stage -All
-powershell -NoProfile -ExecutionPolicy Bypass -File $CrgLauncher -TargetRepo $CrgRepo -Commit -MessageFile '.crg-project/message.txt' -AuthoringAgent codex
+powershell -NoProfile -ExecutionPolicy Bypass -File $CrgLauncher -TargetRepo $CrgRepo -Review -All -AuthoringAgent codex
+& $CrgLauncher -TargetRepo $CrgRepo -Review -Paths @('src/component.c', 'PLAN.md') -AuthoringAgent codex
 ```
 
-For a bounded path selection, use `-Stage -Paths` with actual repository-relative
-paths instead of `-All`; no public/private index is supplied by the caller.
+To land the selected work, prepare the actual commit message in the project and
+add `-Land`. This invocation performs a fresh mandatory review of the exact
+candidate and publishes that candidate only after approval and the publication
+guards. Unrelated working files and staged changes are preserved.
+
+```powershell
+& $CrgLauncher -TargetRepo $CrgRepo -Review -Land -Paths @('src/component.c', 'PLAN.md') -MessageFile '.crg-project/message.txt' -AuthoringAgent codex
+```
+
+Open, Stage, Commit and Resume also remain available. Stage prepares the real
+indexes, and Commit reviews the staged candidate. Use Resume for interrupted
+publication.
+
 Native `git commit` is refused for both domains. Normal public pushes invoke the
 installed pre-push guard, which validates the gate's completed-pair history and is
 not optional. The guard names outgoing public commits that no receipt in the
@@ -500,9 +580,9 @@ When Status reports a pending handoff, preserve the indexes and recorded message
 powershell -NoProfile -ExecutionPolicy Bypass -File $CrgLauncher -TargetRepo $CrgRepo -Resume
 ```
 
-Resume revalidates the recorded input and runs a fresh complete review under the
-retained original release before finishing only the recorded publication. No
-reset, saved-PASS replay, source-runtime fallback or bypass flag is appropriate.
+Resume requires the release that recorded the pending handoff to be active.
+That release revalidates the recorded input and runs a fresh complete review
+before finishing the recorded publication.
 Before a durable handoff exists, preserve the pending proposal, private database
 and both indexes. Correct only explicitly named private candidate paths with the
 existing launcher ABI; directory selections retain normal Stage expansion:
@@ -591,8 +671,8 @@ Association/receipt records bind actual absolute worktree, Git, private-database
 and store paths. For an activated linked worktree the receipt checks match the
 Git directory instead of the recorded worktree folder, so a linked worktree moved
 with `git worktree move`, or moved by hand and then repaired with
-`git worktree repair`, keeps its Git directory and keeps working. Open, Stage,
-Commit, Resume and PushCheck require Git's back-link (`<git-dir>/gitdir`) to name
+`git worktree repair`, keeps its Git directory and keeps working. Open, Review,
+Stage, Commit, Resume and PushCheck require Git's back-link (`<git-dir>/gitdir`) to name
 the current folder and refuse with the repair command until it does. Installed-host
 Status also validates the back-link and admitted namespace under the project
 operation lock. Attach and pending-attachment Stage, which run
@@ -609,7 +689,7 @@ Attach; existing projects require preserved, validated history and metadata.
 Record actual approved source/bootstrap/archive/manifest identities, successful
 publication/import and activation, stable launcher provenance, first paired review
 and completed attachment, and the consumer's subsequent Open/mode and ordinary
-operation results. Source parsing, native compilation and package publication
+Review results. Source parsing, native compilation and package publication
 alone do not establish a deployed working consumer. Functional-validation
 evidence may contribute but does not replace the required installed-consumer
 evidence. The owning contracts are [runtime](central-runtime-v1.md),

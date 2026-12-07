@@ -127,12 +127,23 @@ function Assert-CrgCentralInstructionDiscovery {
   [CmdletBinding()]
   param([Parameter(Mandatory = $true)][object]$Operation, [Parameter(Mandatory = $true)][object]$CapturedInput,
     [switch]$RequireWorkingBytes)
+  Invoke-CrgCentralInstructionDiscovery @PSBoundParameters
+}
+
+function Invoke-CrgCentralInstructionDiscovery {
+  param([object]$Operation, [object]$CapturedInput, [switch]$RequireWorkingBytes, [object]$OpenSource)
   $runtime = $Operation.Runtime; $project = $Operation.ProjectContext
   $parseTree = Get-CrgInstructionCommand -Runtime $runtime -Module paired-tree -Name Read-CrgGitTreeBytes
   $readConfig = Get-CrgInstructionCommand -Runtime $runtime -Module private-governance -Name Read-CrgProjectConfigBytes
   if ($null -eq $CapturedInput -or $CapturedInput.Indexes -isnot [Collections.IDictionary] -or
       $CapturedInput.ContextBlobBuffers -isnot [Collections.IDictionary]) { throw 'discovery requires exact captured private tree and instruction buffers' }
-  $entries = & $parseTree -Bytes $CapturedInput.Indexes.private.TreeBytes -ObjectFormat $project.Domains.private.ObjectFormat
+  # Open preparation already checked the namespace of this exact listing buffer.
+  if ($null -ne $OpenSource -and $OpenSource.PrivateEntries -is [object[]] -and $OpenSource.PrivateTreeBytes -is [byte[]] -and
+      [object]::ReferenceEquals($OpenSource.PrivateTreeBytes, $CapturedInput.Indexes.private.TreeBytes)) {
+    $entries = $OpenSource.PrivateEntries
+  } else {
+    $entries = & $parseTree -Bytes $CapturedInput.Indexes.private.TreeBytes -ObjectFormat $project.Domains.private.ObjectFormat
+  }
   $config = & $readConfig -Bytes $CapturedInput.PreparationSources.candidate.ConfigBytes
   $first = $null
   foreach ($name in @('AGENTS.md', 'CLAUDE.md')) {
@@ -188,7 +199,7 @@ function New-CrgMaterializedBytes {
 }
 
 function Get-CrgInstructionApprovedState {
-  param([object]$Operation, [object]$Receipt, [string]$Origin)
+  param([object]$Operation, [object]$Receipt, [string]$Origin, [object]$OpenSource)
   $project = $Operation.ProjectContext; $runtime = $Operation.Runtime
   $fields = $Receipt.Fields
   $pairs = @(@('attachment-sha256', (Get-CrgInstructionDigest -Bytes $Operation.AttachmentBytes)),
@@ -199,20 +210,39 @@ function Get-CrgInstructionApprovedState {
   foreach ($pair in $pairs) {
     if (-not [string]::Equals($fields[$pair[0]], $pair[1], [StringComparison]::Ordinal)) { throw 'materialization receipt differs from the current project association' }
   }
+  if ($null -ne $OpenSource) {
+    if (-not [string]::Equals($OpenSource.ValidationState, 'captured-preparation-source', [StringComparison]::Ordinal) -or
+        -not [string]::Equals($OpenSource.PrivateTreeOid, $fields['private-tree'], [StringComparison]::Ordinal)) { throw 'Open preparation and instruction receipt require the same private tree' }
+    # The live Open capture authenticated these blobs against the governing
+    # tree. A retained receipt can reuse them only for the same tree.
+    $files = [ordered]@{
+      'AGENTS.md' = $OpenSource.Sources['AGENTS.md']; 'CLAUDE.md' = $OpenSource.Sources['CLAUDE.md']
+      '.crg-project/project.conf' = $OpenSource.Sources.Config
+    }
+    return [pscustomobject]@{ Receipt = $Receipt; Origin = $Origin; Files = $files; TreeBytes = $OpenSource.PrivateTreeBytes }
+  }
   $tree = Get-CrgInstructionCommand -Runtime $runtime -Module central-context -Name Read-CrgCentralTreeBytes
-  $parse = Get-CrgInstructionCommand -Runtime $runtime -Module paired-tree -Name Read-CrgGitTreeBytes
-  $blob = Get-CrgInstructionCommand -Runtime $runtime -Module central-context -Name Read-CrgCentralBlobBytes
-  $treeBytes = & $tree -ProjectContext $project -Domain private -TreeOid $fields['private-tree']
-  $entries = & $parse -Bytes $treeBytes -ObjectFormat $project.Domains.private.ObjectFormat
-  $files = [ordered]@{}
-  foreach ($name in @('AGENTS.md', 'CLAUDE.md', '.crg-project/project.conf')) {
+  $null = Get-CrgInstructionCommand -Runtime $runtime -Module paired-tree -Name Read-CrgGitTreeBytes
+  $batch = Get-CrgInstructionCommand -Runtime $runtime -Module central-context -Name Read-CrgCentralObjectBatch
+  $capture = & $tree.Module {
+    param($Project, $TreeOid)
+    Read-CrgCentralTreeCapture -ProjectContext $Project -Domain private -TreeOid $TreeOid
+  } $project $fields['private-tree']
+  $entries = $capture.Entries
+  $requests = @(foreach ($name in @('AGENTS.md', 'CLAUDE.md', '.crg-project/project.conf')) {
     $entry = @($entries | Where-Object { [string]::Equals($_.Path, $name, [StringComparison]::Ordinal) })
     if ($entry.Count -ne 1 -or -not ([string]::Equals($entry[0].Mode, '100644', [StringComparison]::Ordinal) -or [string]::Equals($entry[0].Mode, '100755', [StringComparison]::Ordinal))) { throw 'approved private instruction or configuration blob is missing' }
     $maximum = if ($name -ceq '.crg-project/project.conf') { 65536 } else { 16777216 }
-    $bytes = & $blob -ProjectContext $project -Domain private -BlobOid $entry[0].Oid -Maximum $maximum
-    $files[$name] = [pscustomobject]@{ Bytes = $bytes; Entry = $entry[0] }
+    [pscustomobject]@{ Entry = $entry[0]; Oid = $entry[0].Oid; Type = 'blob'; Maximum = $maximum }
+  })
+  $blobs = & $batch -ProjectContext $project -Domain private -Requests $requests
+  $files = [ordered]@{}
+  foreach ($request in $requests) {
+    $bytes = $blobs[$request.Oid]
+    if ($bytes -isnot [byte[]]) { throw 'batch blob capture omitted the requested identity' }
+    $files[$request.Entry.Path] = [pscustomobject]@{ Bytes = $bytes; Entry = $request.Entry }
   }
-  return [pscustomobject]@{ Receipt = $Receipt; Origin = $Origin; Files = $files; TreeBytes = $treeBytes }
+  return [pscustomobject]@{ Receipt = $Receipt; Origin = $Origin; Files = $files; TreeBytes = $capture.Bytes }
 }
 
 function Sync-CrgCentralInstructions {
@@ -221,6 +251,11 @@ function Sync-CrgCentralInstructions {
     [Parameter(Mandatory = $true, ParameterSetName = 'Initial')][switch]$Initial,
     [Parameter(Mandatory = $true, ParameterSetName = 'Initial')][object]$CapturedInput,
     [Parameter(Mandatory = $true, ParameterSetName = 'Initial')][byte[]]$ReceiptBytes)
+  Invoke-CrgCentralInstructionSync @PSBoundParameters
+}
+
+function Invoke-CrgCentralInstructionSync {
+  param([object]$Operation, [switch]$Initial, [object]$CapturedInput, [byte[]]$ReceiptBytes, [object]$OpenSource)
   $runtime = $Operation.Runtime; $project = $Operation.ProjectContext
   $assertReads = Get-CrgInstructionCommand -Runtime $runtime -Module paired-operation -Name Assert-CrgPairedOperationReads
   $release = Get-CrgInstructionCommand -Runtime $runtime -Module paired-operation -Name Release-CrgPairedOperationReadFiles
@@ -240,14 +275,15 @@ function Sync-CrgCentralInstructions {
     if (-not [string]::Equals($Operation.ValidationState, 'held-project-and-preceding-pair', [StringComparison]::Ordinal)) { throw 'Open materialization requires the current completed-pair owner' }
     $receipt = $Operation.PreviousReceipt
     $readPointer = Get-CrgInstructionCommand -Runtime $runtime -Module paired-governance -Name Read-CrgCompletedPairPointerBytes
-    $origin = (& $readPointer -Bytes $Operation.PointerBytes).Origin
+    $pointer = & $readPointer -Bytes $Operation.PointerBytes
+    $origin = $pointer.Origin
   }
-  $approved = Get-CrgInstructionApprovedState -Operation $Operation -Receipt $receipt -Origin $origin
+  $approved = Get-CrgInstructionApprovedState -Operation $Operation -Receipt $receipt -Origin $origin -OpenSource $OpenSource
   $buffers = [ordered]@{}
   foreach ($name in @('AGENTS.md', 'CLAUDE.md')) { $buffers[$name] = $approved.Files[$name].Bytes }
   $input = [pscustomobject]@{ Indexes = @{ private = @{ TreeBytes = $approved.TreeBytes } }; ContextBlobBuffers = $buffers
     PreparationSources = @{ candidate = @{ ConfigBytes = $approved.Files['.crg-project/project.conf'].Bytes } } }
-  $edition = (Assert-CrgCentralInstructionDiscovery -Operation $Operation -CapturedInput $input).Edition
+  $edition = (Invoke-CrgCentralInstructionDiscovery -Operation $Operation -CapturedInput $input -OpenSource $OpenSource).Edition
   $attachmentSha = Get-CrgInstructionDigest -Bytes $Operation.AttachmentBytes
   $recordFile = & $runtime.ReadFile -Path (Join-Path $project.Domains.public.GitDir 'crg-materialized') -Maximum 1024 -AllowAbsent
   $records = if ($recordFile.Present) { Read-CrgMaterializedBytes -Bytes $recordFile.Bytes -AttachmentSha256 $attachmentSha } else { $null }
@@ -262,6 +298,11 @@ function Sync-CrgCentralInstructions {
   $results = New-Object 'System.Collections.Generic.List[object]'
   $writes = New-Object 'System.Collections.Generic.List[object]'
   $cache = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+  # Admission already verified the current retention record for this exact pointer.
+  if (-not $Initial -and [string]::Equals($receipt.Origin, $origin, [StringComparison]::Ordinal) -and
+      [string]::Equals($receipt.ReceiptSha256, $pointer.ReceiptSha256, [StringComparison]::Ordinal)) {
+    $cache.Add(($origin + ':' + $receipt.ReceiptSha256), $approved)
+  }
   foreach ($name in @('AGENTS.md', 'CLAUDE.md')) {
     $desired = $approved.Files[$name]; $actual = $working[$name]
     $staged = @($index | Where-Object { [string]::Equals($_.Path, $name, [StringComparison]::Ordinal) })
@@ -283,7 +324,9 @@ function Sync-CrgCentralInstructions {
       $cacheKey = $prior.Origin + ':' + $prior.ReceiptSha256
       if (-not $cache.ContainsKey($cacheKey)) {
         $retained = & $retention.Module { param($Project, $Key, $Origin) Read-CrgRetentionRecord -ProjectContext $Project -ReceiptSha256 $Key -ExpectedOrigin $Origin } $project $prior.ReceiptSha256 $prior.Origin
-        $cache[$cacheKey] = Get-CrgInstructionApprovedState -Operation $Operation -Receipt $retained.Receipt -Origin $prior.Origin
+        $baselineSource = if ($null -ne $OpenSource -and
+            [string]::Equals($retained.Receipt.Fields['private-tree'], $OpenSource.PrivateTreeOid, [StringComparison]::Ordinal)) { $OpenSource } else { $null }
+        $cache[$cacheKey] = Get-CrgInstructionApprovedState -Operation $Operation -Receipt $retained.Receipt -Origin $prior.Origin -OpenSource $baselineSource
       }
       $baseline = $cache[$cacheKey].Files[$name].Bytes
       if ($workingMatches) { $state = 'approved-bytes'; $next[$name] = [pscustomobject]@{ Origin = $origin; ReceiptSha256 = $receipt.ReceiptSha256 } }
@@ -297,18 +340,21 @@ function Sync-CrgCentralInstructions {
   if (-not $Initial -and $null -eq $records) { return ,$results.ToArray() }
   $nextBytes = New-CrgMaterializedBytes -Records $next -AttachmentSha256 $attachmentSha
   $expectedRecord = if ($recordFile.Present) { [byte[]]$recordFile.Bytes.Clone() } else { $null }
-  $fixedIndex = & $runtime.ReadFile -Path $project.Domains.private.IndexPath -Maximum 67108864
+  $recordChanged = $null -eq $expectedRecord -or -not [string]::Equals((Get-CrgInstructionDigest -Bytes $expectedRecord), (Get-CrgInstructionDigest -Bytes $nextBytes), [StringComparison]::Ordinal)
+  if (-not $Initial -and $writes.Count -eq 0 -and -not $recordChanged) {
+    & $assertReads -Owner $Operation.ReadOwner
+    return ,$results.ToArray()
+  }
+  if ($Initial) { $fixedIndex = & $runtime.ReadFile -Path $project.Domains.private.IndexPath -Maximum 67108864 }
   & $assertReads -Owner $Operation.ReadOwner
-  $openReads = Get-CrgInstructionCommand -Runtime $runtime -Module paired-operation -Name Open-CrgPairedOperationReads
-  $closeReads = Get-CrgInstructionCommand -Runtime $runtime -Module paired-operation -Name Close-CrgPairedOperationReads
   $phase = $null
   try {
-    # Preserve the fixed private index while root publication releases ordinary
-    # file leases. A staged edit cannot enter between classification and write.
-    $phase = & $openReads -Runtime $runtime.OriginalRuntime -OperationLock $Operation.OperationLock -ProjectRoots @($project.Root, $project.Domains.public.GitDir) -ExecutableReads @($Operation.GitExecutableOwner)
-    $heldIndex = & $phase.Runtime.ReadFile -Path $project.Domains.private.IndexPath -Maximum 67108864
-    if (-not [string]::Equals((Get-CrgInstructionDigest -Bytes $heldIndex.Bytes), (Get-CrgInstructionDigest -Bytes $fixedIndex.Bytes), [StringComparison]::Ordinal)) { throw 'private staging changed before instruction materialization' }
     if ($Initial) {
+      $openReads = Get-CrgInstructionCommand -Runtime $runtime -Module paired-operation -Name Open-CrgPairedOperationReads
+      $closeReads = Get-CrgInstructionCommand -Runtime $runtime -Module paired-operation -Name Close-CrgPairedOperationReads
+      $phase = & $openReads -Runtime $runtime.OriginalRuntime -OperationLock $Operation.OperationLock -ProjectRoots @($project.Root, $project.Domains.public.GitDir) -ExecutableReads @($Operation.GitExecutableOwner)
+      $heldIndex = & $phase.Runtime.ReadFile -Path $project.Domains.private.IndexPath -Maximum 67108864
+      if (-not [string]::Equals((Get-CrgInstructionDigest -Bytes $heldIndex.Bytes), (Get-CrgInstructionDigest -Bytes $fixedIndex.Bytes), [StringComparison]::Ordinal)) { throw 'private staging changed before instruction materialization' }
       foreach ($name in @('AGENTS.md', 'CLAUDE.md')) {
         $held = & $phase.Runtime.ReadFile -Path (Join-Path $project.Root $name) -Maximum 16777216
         if (-not [string]::Equals((Get-CrgInstructionDigest -Bytes $held.Bytes), (Get-CrgInstructionDigest -Bytes $approved.Files[$name].Bytes), [StringComparison]::Ordinal)) { throw 'initial approved instructions changed before baseline publication' }
@@ -322,7 +368,7 @@ function Sync-CrgCentralInstructions {
       $readback = & $runtime.ReadFile -Path (Join-Path $project.Root $write.Name) -Maximum 16777216
       if (-not [string]::Equals((Get-CrgInstructionDigest -Bytes $readback.Bytes), (Get-CrgInstructionDigest -Bytes $write.Bytes), [StringComparison]::Ordinal)) { throw 'materialized instruction failed exact approved-byte readback' }
     }
-    if ($null -eq $expectedRecord -or -not [string]::Equals((Get-CrgInstructionDigest -Bytes $expectedRecord), (Get-CrgInstructionDigest -Bytes $nextBytes), [StringComparison]::Ordinal)) {
+    if ($recordChanged) {
       & $release -Owner $Operation.ReadOwner -Paths @((Join-Path $project.Domains.public.GitDir 'crg-materialized'))
       $null = & $writeState -ProjectContext $project -OperationLock $Operation.OperationLock -Leaf crg-materialized -ExpectedBytes $expectedRecord -Bytes $nextBytes
       $readback = & $runtime.ReadFile -Path (Join-Path $project.Domains.public.GitDir 'crg-materialized') -Maximum 1024
@@ -333,14 +379,18 @@ function Sync-CrgCentralInstructions {
       $readback = & $runtime.ReadFile -Path (Join-Path $project.Root $result.Path) -Maximum 16777216
       if (-not [string]::Equals((Get-CrgInstructionDigest -Bytes $readback.Bytes), (Get-CrgInstructionDigest -Bytes $approved.Files[$result.Path].Bytes), [StringComparison]::Ordinal)) { throw 'approved instruction changed before materialization completion' }
     }
-    & $assertReads -Owner $phase
     if ($Initial) {
+      & $assertReads -Owner $phase
       if ($null -ne $Operation.PSObject.Properties['InstructionReadOwner'] -and $null -ne $Operation.InstructionReadOwner) { throw 'initial instruction custody is already retained by this operation' }
       # Later publication releases its general read-file phase to replace fixed
       # metadata. Keep these approved roots independently held until attachment
       # teardown so that release cannot open an unreviewed-instruction window.
       $Operation | Add-Member -NotePropertyName InstructionReadOwner -NotePropertyValue $phase -Force
       $phase = $null
+    } else {
+      # Selective publication releases only the files being replaced. The
+      # original owner still holds the index and its split backing.
+      & $assertReads -Owner $Operation.ReadOwner
     }
   } finally { if ($null -ne $phase) { & $closeReads -Owner $phase } }
   return ,$results.ToArray()

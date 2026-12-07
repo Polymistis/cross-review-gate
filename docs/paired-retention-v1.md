@@ -18,21 +18,23 @@ current reviewer-child provenance and publication guards. No mutable object flag
 or retained receipt supplies any of that authority.
 
 - `Write-CrgPairRetention -ProjectContext -OperationLock -ReceiptBytes -CapturedInput
-  -ReviewAttempts` validates exact ordinary data, writes immutable retention
-  objects/references, and returns the same reread result as the reader.
+  -ReviewAttempts [-PhaseTimer]` validates exact ordinary data, writes immutable
+  retention objects/references, and returns the same reread result as the reader.
+  The optional `-PhaseTimer` accepts the ordinary Commit phase stopwatch.
 - `Read-CrgPairRetention -ProjectContext -ReceiptSha256` requires the recorded
   retained runtime/template and both actual object databases. The result includes
   origin `paired-v1`, receipt bytes/record, private reference/commit/tree IDs,
   public result reference, fixed file buffers, validated metadata and reloaded
   context blobs. `ReadyForPublication` remains false.
-- `Write-CrgFirstAttachmentRetention` and `Read-CrgFirstAttachmentRetention`
-  have the respective ordinary argument shapes plus optional `-AttachmentBytes`.
-  Both write APIs require the actual `OperationLock`; read signatures are unchanged.
-  The explicit first-origin entry points reject ordinary receipts. Proposed
-  attachment bytes are required before an actual attachment exists, parsed with
-  the closed attachment reader, and bound to the exact receipt, project context,
-  runtime store, private database and branches. An existing actual attachment
-  must match supplied bytes; conflicting bytes never override that association.
+- `Write-CrgFirstAttachmentRetention -ProjectContext -OperationLock -ReceiptBytes
+  -CapturedInput -ReviewAttempts [-AttachmentBytes]` and
+  `Read-CrgFirstAttachmentRetention -ProjectContext -ReceiptSha256 [-AttachmentBytes]`
+  require first-attachment receipts. Both write APIs require the actual
+  `OperationLock`. Proposed attachment bytes are required before an actual
+  attachment exists, parsed with the closed attachment reader, and bound to the
+  exact receipt, project context, runtime store, private database and branches.
+  An existing actual attachment must match supplied bytes; conflicting bytes
+  never override that association.
 - `Read-CrgCompletedPairRetention -ProjectContext -PointerBytes
   [-AttachmentBytes]` validates the bounded completed-pointer grammar, dispatches
   only to the named origin and verifies the raw receipt digest again after full
@@ -71,6 +73,12 @@ The same fixed storage frame admits either closed receipt origin. The exact
 receipt header, checked by the selected closed reader, identifies the origin;
 no extra pointer leaf or ordinary wire-format change is introduced.
 
+The reader resolves the direct private ref and requests the metadata commit,
+tree and receipt by literal object ID in one Git batch. Each response passes
+the type, size and raw Git hash checks before the parser selects the next ID.
+When a raw tree needs Git's listing rules, the batch exits before the reader
+runs `ls-tree --full-tree -z` and reads the receipt named by the checked listing.
+
 The metadata tree is flat and admits only mode100644 blobs:
 
 - receipt.txt, prepared-pair.txt, public.tree, private.tree;
@@ -90,7 +98,12 @@ the public object format; receipt SHA256 and the private retention commit OID ar
 distinct identities, including when both happen to contain 64 characters.
 
 The writer uses no-filter blob writes, mktree, private metadata commit-tree and
-create-only reference transactions. No selected index, working file, associated
+create-only reference transactions. Small evidence sets share a Git invocation
+over exact, write-denied temporary files. Larger evidence sets stream to Git
+individually to avoid a second on-disk copy. The batch preserves the loose-object
+write path and verifies each returned object ID against the expected bytes before
+building the metadata tree. An uncertain Git exit retains the temporary input
+owner with the namespace custody. No selected index, working file, associated
 branch, crg-pair, crg-handoff or crg-materialized is written. Retention refs must be
 direct. Symbolic refs, conflicting targets and malformed existing objects refuse;
 no-deref and Git's zero-expected-old transaction prevent redirected writes.
@@ -124,8 +137,11 @@ index copy (CrgCentralIndexCopy) and history control file
 (CrgCentralHistoryControl), project admission's reads, lock and Git
 executable lease (CrgProjectAdmissionOwners), private initialization's
 directory pins (CrgPrivateInitializationPins) and the paired diff's
-attribute-neutral context (CrgAttributeNeutralCustody). The launcher's runtime
-owners are kept at both ends: the release-local `Invoke-CrgCentralOperation`
+attribute-neutral context (CrgAttributeNeutralCustody). The retention writer
+keeps blob scratch (CrgRetentionBlobScratch) on a CrgUncertainGitChild
+exception so a surviving Git worker can still open the temporary inputs.
+The launcher's runtime owners are kept at both ends:
+the release-local `Invoke-CrgCentralOperation`
 adds them as CrgCentralRuntimeOwners through the context's `RetainFailure`
 callback, and the launcher keeps them until its process ends when the failure it receives
 carries one of those markers.
@@ -138,8 +154,12 @@ component that turns a failure into text drops the marker.
 The operation caller must retain that exception and the underlying runtime leases
 until explicit cleanup establishes quiescence; dropping the exception is not
 cleanup. Confirmed quiescent failures release pins and remain ordinary failures.
-Every reference and stored byte is reread. Failure preserves immutable objects
-and any exact partial retention; no guessed cleanup/reset follows.
+The writer rereads the durable private record and bounded evidence leaves under
+independent reader custody. A missing public result ref can be created only
+after the readback matches the complete requested file set and each requested
+file's SHA-256 digest and passes full payload validation. Both final retention
+refs must then resolve to the exact validated commits. Failure preserves
+immutable objects and any exact partial retention; no guessed cleanup/reset follows.
 
 ## Validation and bounds
 
@@ -147,10 +167,17 @@ Actual commit objects are independently hashed and parsed as raw bytes, avoiding
 graft/shallow graph projection. Changed results require the recorded sole parent,
 tree and exact agreed message. Unchanged results preserve the real parent and
 parent tree without comparing the new message to historical message bytes.
-Preparation inputs are re-read from recorded domain trees and recompiled under
-the exact retained runtime. Current attachment bytes, unit, descriptor, buffers,
-message blob, artifact identities and prior retained-result/parent binding must
-agree. Public/private object formats are never inferred from arbitrary digests.
+Preparation inputs are recompiled under the exact retained runtime. Governing
+inputs come from the recorded parent trees or the first-attachment bootstrap.
+An ordinary governing source can use the already verified listing for a result
+tree with the same identity as the actual parent tree in that domain. Candidate
+sources use the verified result listings. Either source can use the verified
+private result blobs when the private tree identity matches, subject to the
+narrower preparation source byte bounds. The writer and the independent reader
+each acquire and verify fresh result listings and blobs. Current attachment bytes,
+unit, descriptor, buffers, message blob, artifact identities and prior
+retained-result/parent binding must agree. Public/private object formats are
+never inferred from arbitrary digests.
 
 First writes require receipt parents to match the captured context and current
 direct branch refs before retaining anything. A private `absent` parent requires
@@ -213,34 +240,7 @@ exact handoff. After process loss, every admissible resume state requires fresh
 review under the recorded retained runtime. Stored original artifacts stay
 immutable forensics and never become reusable publication permission.
 
-## Historical draft observations and current verification boundary
+## Verification boundary
 
-The pre-integration draft recorded the observations below. Those observations
-are historical and are not authorization to restore or run tests. Current
-integration uses source inspection, static parsing, native compilation, mandatory
-review and actual authorized operation; historical simulations supply no PASS
-or installed-operation evidence.
-
-PowerShell5.1 and7.6.5 parse/import checks and exact export checks passed. Focused
-read-only checks parse and independently hash the actual capture commit's raw
-bytes, preserve the exact message, and refuse wrong-format/truncated input.
-Failure-only in-memory control-flow checks establish owner retention for
-unconfirmed Stop/Close, and disposal for confirmed failure. Those simulations
-launch no native child, write no reference and create no review receipt/PASS.
-`logs/paired-retention-focused-20260907.log` records the focused output.
-
-The additive first-origin checks in
-`logs/paired-retention-first-focused-20260907.log` pass on both engines: five
-closed exports, unchanged ordinary signatures, exact artifact-reader selection,
-both empty-tree hashes, and namespace-only dispatch with absent private ancestry.
-Actual existing root/child commit objects establish root, changed-adoption and
-unchanged-adoption behavior; ordinary absence, non-root initial results and wrong
-adopted parents refuse. Failure-only in-memory checks verify closed pointer
-routing, unsupported-origin refusal, conflicting attachment refusal, and exact
-uncertain-owner retention/confirmed-failure disposal through both writer wrappers.
-These checks construct no persisted pointer, attachment, receipt or review PASS.
-
-No complete storage write/read, provider review, installed coordinator flow,
-persisted first-origin predecessor or real reference-hook timeout has been exercised.
-Integration evidence remains unavailable until the actual authorized flow exists;
-syntax and control-flow checks do not stand in for that evidence.
+Source inspection, static parsing and native compilation support verification.
+Installed-operation evidence requires an actual authorized operation and mandatory review.

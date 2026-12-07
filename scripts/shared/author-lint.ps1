@@ -2527,8 +2527,8 @@ function Get-SourceCommentRecords {
   # match is the prose, not the delimiter. (Codex TEST-QUALITY:
   # the un-normalized `//` prefix hid comment fences from Get-FencedLineFlags.)
   param([object[]]$Records, [string]$Ext)
-  $out = @()
-  if (-not $Records) { return $out }
+  if (-not $Records) { return }
+  $out = New-Object 'System.Collections.Generic.List[object]'
   $inBlock = $false; $inStr = $false; $strCh = ''
   # A BLANK fragment (`/**/`, `<##>`, an empty block tail) is never emitted,
   # but it can OWN a boundary: its code flags say code lay between its
@@ -2563,13 +2563,13 @@ function Get-SourceCommentRecords {
       # leading `*` hid block-doc fences from Get-FencedLineFlags.)
       $txt = [string]$frag.Text -replace '^\s*(?://+!?|#+)\s?', ''
       if ([bool]$frag.WasInBlock) { $txt = $txt -replace '^\s*\*+(?!/)\s?', '' }
-      $out += @{ Line = [int]$r.Line; Text = $txt; WasInBlock = [bool]$frag.WasInBlock; CodeBefore = ([bool]$frag.CodeBefore -or $carryCode); CodeAfter = [bool]$frag.CodeAfter }
+      $out.Add(@{ Line = [int]$r.Line; Text = $txt; WasInBlock = [bool]$frag.WasInBlock; CodeBefore = ([bool]$frag.CodeBefore -or $carryCode); CodeAfter = [bool]$frag.CodeAfter })
       $carryCode = $false
     }
   }
   # Return the plain array; every caller wraps with @() so a 0/1-element result
   # normalizes correctly (a `,$out` wrapper double-nests under the caller's @()).
-  return $out
+  return $out.ToArray()
 }
 
 function Get-SourceCodeNumbersByLine {
@@ -4096,7 +4096,8 @@ function Get-StagedSourceFindings {
   # carries no exemption beyond the detector's own 0/1 value rule. Source-comment
   # inventory findings are DOWNGRADED to ADVISORY (one tier softer than the .md
   # ERROR, per the comment-extraction precision note).
-  param([string]$Path, [string]$StagedText, [hashtable]$AddedSet, [string]$Ext, [switch]$NoPowerShellParse)
+  param([string]$Path, [string]$StagedText, [hashtable]$AddedSet, [string]$Ext, [switch]$NoPowerShellParse,
+    [ref]$SourceInScope)
   $EchoWindow = 2
   $lines = $StagedText -split "`n"
   # A List, not `$out +=`: one record per line of a whole source file, and array
@@ -4112,7 +4113,10 @@ function Get-StagedSourceFindings {
   if (-not $NoPowerShellParse -and [Array]::IndexOf([string[]]@('ps1', 'psm1'), [string]$Ext) -ge 0) {
     foreach ($f in (Get-CultureComparisonFindings -Records $allRecs -AddedSet $AddedSet)) { $f['File'] = $Path; $cultureFindings += $f }
   }
-  if ([string]::Equals($Ext, 'psm1', [System.StringComparison]::Ordinal)) { return $cultureFindings }
+  if ([string]::Equals($Ext, 'psm1', [System.StringComparison]::Ordinal)) {
+    if ($null -ne $SourceInScope) { $SourceInScope.Value = $false }
+    return $cultureFindings
+  }
   # SUPPORT FIRST, before anything derived from the split. The trust question has to
   # be answered by a scan that does NOT consult the split -- and it has to be answered
   # BEFORE `$hasAddedComments`, which does: an untrusted split can put an added COMMENT
@@ -4126,7 +4130,9 @@ function Get-StagedSourceFindings {
   $scanAsserts = [string]::Equals($Ext, 'rs', [System.StringComparison]::Ordinal)
   $commentRecs = if ($support) { @() } else { @(Get-SourceCommentRecords -Records $allRecs -Ext $Ext) }
   $hasAddedComments = (@($commentRecs | Where-Object { $AddedSet.ContainsKey([int]$_.Line) }).Count -gt 0)
-  if (-not $support -and -not $hasAddedComments -and -not $scanAsserts) { return $cultureFindings }
+  $inScope = [bool]$support -or $hasAddedComments -or $scanAsserts
+  if ($null -ne $SourceInScope) { $SourceInScope.Value = $inScope }
+  if (-not $inScope) { return $cultureFindings }
   $out = @($cultureFindings)
   # DEGRADE LOUDLY, PER FILE. A construct outside the supported grammar poisons the
   # comment/code split for every LATER record, so the count classes are dropped for
@@ -5411,20 +5417,9 @@ function Invoke-PairedAuthorLint {
         }
       } elseif ($addedSet.Count -gt 0) {
         $ext = [IO.Path]::GetExtension($path).TrimStart('.').ToLowerInvariant()
-        $sourceInScope = $true
-        if (-not [string]::Equals($ext, 'rs', [System.StringComparison]::Ordinal)) {
-          $sourceLines = @($blobRead.Text -split "`n")
-          $sourceRecords = New-Object 'System.Collections.Generic.List[object]'
-          for ($j = 0; $j -lt $sourceLines.Count; $j++) { $sourceRecords.Add(@{ Line = $j + 1; Text = $sourceLines[$j] }) }
-          if (-not (Get-SourceSupportDiagnostic -Records $sourceRecords.ToArray() -Ext $ext)) {
-            $comments = @(Get-SourceCommentRecords -Records $sourceRecords.ToArray() -Ext $ext | Where-Object { $addedSet.ContainsKey([int]$_.Line) })
-            $sourceInScope = $comments.Count -gt 0
-          }
-        }
-        if ($sourceInScope) {
-          $counted = $true
-          $fileFindings += @(Get-StagedSourceFindings -Path $path -StagedText $blobRead.Text -AddedSet $addedSet -Ext $ext -NoPowerShellParse)
-        }
+        $sourceInScope = $false
+        $fileFindings += @(Get-StagedSourceFindings -Path $path -StagedText $blobRead.Text -AddedSet $addedSet -Ext $ext -NoPowerShellParse -SourceInScope ([ref]$sourceInScope))
+        $counted = $counted -or $sourceInScope
       }
     }
     if ($counted) { $fileCount++ }

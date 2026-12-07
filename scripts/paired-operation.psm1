@@ -156,13 +156,28 @@ function Assert-CrgOperationReadRecord {
   if ($Record.Bytes.Length -ne $Record.ExpectedLength -or (Get-CrgOperationReadDigest -Bytes $Record.Bytes) -cne $Record.ExpectedSha256) { throw 'operation read buffer differs from the retained file bytes' }
 }
 
+function Get-CrgOperationReadDirectoryChain {
+  param([object]$State, [string]$Path)
+  $chain = [Collections.Generic.Stack[object]]::new()
+  for ($directory = $Path; $null -ne $directory; $directory = [IO.Path]::GetDirectoryName($directory)) {
+    $pin = $null
+    if (-not $State.Directories.TryGetValue($directory, [ref]$pin) -or $null -eq $pin) { throw 'staging read lacks a retained directory pin' }
+    $chain.Push($pin)
+  }
+  return ,$chain
+}
+
 function Assert-CrgOperationReadState {
-  param([object]$State)
+  param([object]$State, [string]$ReadPath)
   & $State.AssertLock -Lock $State.OperationLock
+  $pins = $State.DirectoryPins
+  if ($null -ne $State.StageCapturePath -and [string]::Equals($ReadPath, $State.StageCapturePath, [StringComparison]::Ordinal)) {
+    $pins = Get-CrgOperationReadDirectoryChain -State $State -Path ([IO.Path]::GetDirectoryName($ReadPath))
+  }
   & $State.NativeModule {
     param($Pins)
     Assert-CrgAttributeNeutralContextStable -Context @{ Custody = @{ DirectoryPins = $Pins.ToArray(); OwnedDirectories = @(); ControlFiles = @() } } -Boundary 'operation read directories'
-  } $State.DirectoryPins
+  } $pins
 }
 
 function Get-CrgOperationReadDirectory {
@@ -212,7 +227,7 @@ function Read-CrgOperationFile {
   $state = Get-CrgOperationReadState -Owner $Owner
   if ($state.Releasing -or $Maximum -lt 0) { throw 'operation file reads are unavailable or have an invalid bound' }
   Assert-CrgOperationReadPath -Path $Path
-  Assert-CrgOperationReadState -State $state
+  Assert-CrgOperationReadState -State $state -ReadPath $Path
   if ($state.ExecutableReads.ContainsKey($Path)) {
     $executable = Get-CrgExecutableReadState -Owner $state.ExecutableReads[$Path]
     Assert-CrgExecutableReadState -State $executable
@@ -255,7 +270,7 @@ function Read-CrgOperationFile {
       Label = 'operation project read file'; ExpectedLength = $bytes.Length; ExpectedSha256 = (Get-CrgOperationReadDigest -Bytes $bytes) }
     Assert-CrgOperationReadRecord -State $state -Record $record
     $state.Files.Add($Path, $record); $stream = $null
-    Assert-CrgOperationReadState -State $state
+    Assert-CrgOperationReadState -State $state -ReadPath $Path
     return [pscustomobject]@{ Present = $true; Path = $Path; Bytes = [byte[]]$bytes.Clone() }
   } finally {
     if ($null -ne $stream) { $stream.Dispose() }
@@ -288,7 +303,7 @@ function Open-CrgPairedOperationReads {
   if (-not $lockWithin) { throw 'operation roots do not include the held public Git directory' }
   $state = [pscustomobject]@{
     Owner = $null; OriginalRuntime = $Runtime; OperationLock = $OperationLock; AssertLock = $assertLock; NativeModule = $assertLock.Module
-    ProjectRoots = [string[]]@($ProjectRoots); Releasing = $false
+    ProjectRoots = [string[]]@($ProjectRoots); Releasing = $false; StageCapturePath = $null
     DirectoryPins = (New-Object 'System.Collections.Generic.List[object]')
     FolderPins = (New-Object 'System.Collections.Generic.List[object]')
     Directories = (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase))
@@ -387,12 +402,10 @@ function Open-CrgPairedOperationReads {
 #   other programs keep their access to the file;
 #   Assert-CrgPairedOperationFolderCustody refuses a folder or reparse point
 #   that appears there afterwards.
-# - Both listings are read again and only the second pair is used: a record
-#   must come from a listing made while its folder was held at its path.
-# The held folders are kept apart from the owner's directory custody, which
-# every working-file read asserts in full; they are asserted through
-# Assert-CrgPairedOperationFolderCustody, at the end of this function and
-# wherever a caller places it, and are released when the owner closes.
+# - Untracked and ignored listings are read again under custody. The folder
+#   names must agree between reads, and the returned untracked and ignored
+#   leaves come from the second pair. Tracked entries come from the first read.
+# Folder custody is separate from directory custody and lasts until the owner closes.
 # Get-CrgOperationReadDirectory does not open these components because it
 # derives each parent through [IO.Path], which refuses a path longer than
 # MAX_PATH in Windows PowerShell 5.1. The relative open refuses some names a
@@ -403,8 +416,9 @@ function Read-CrgPairedOperationUntrackedListings {
   param([Parameter(Mandatory = $true)][object]$Owner, [Parameter(Mandatory = $true)][Management.Automation.FunctionInfo]$Inventory,
     [Parameter(Mandatory = $true)][object]$ProjectContext, [Parameter(Mandatory = $true)][object]$OperationLock,
     [AllowEmptyCollection()][string[]]$UntrackedPaths = @(), [Parameter(Mandatory = $true)][string[]]$IgnoredPaths,
-    [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$PrivateDirectories, [AllowEmptyCollection()][string[]]$PrivateFiles = @())
-  if (-not [string]::Equals($Inventory.Name, 'Get-CrgPairedGitStageInventory', [StringComparison]::Ordinal) -or
+    [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$PrivateDirectories, [AllowEmptyCollection()][string[]]$PrivateFiles = @(), [switch]$IncludeTracked)
+  if ((-not [string]::Equals($Inventory.Name, 'Get-CrgPairedGitStageInventory', [StringComparison]::Ordinal) -and
+       -not [string]::Equals($Inventory.Name, 'Get-CrgPairedGitWorktreeInventory', [StringComparison]::Ordinal)) -or
       -not [string]::Equals($Inventory.ModuleName, 'paired-git-operation', [StringComparison]::Ordinal)) { throw 'untracked listings require the retained paired-git-operation inventory command' }
   $listed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
   foreach ($path in $IgnoredPaths) { $null = $listed.Add($path) }
@@ -412,8 +426,14 @@ function Read-CrgPairedOperationUntrackedListings {
   $state = Get-CrgOperationReadState -Owner $Owner
   if ($state.Releasing) { throw 'operation read release is incomplete' }
   $list = {
+    param([switch]$AcquireTracked)
     $common = @{ ProjectContext = $ProjectContext; OperationLock = $OperationLock; Domain = 'public' }
-    $result = [pscustomobject]@{ Untracked = @((& $Inventory @common -Kind Untracked -Paths $UntrackedPaths).Value); Ignored = @((& $Inventory @common -Kind Ignored -Paths $IgnoredPaths).Value)
+    $tracked = @()
+    if ($AcquireTracked) {
+      $public = (& $Inventory @common -Kind PublicInventory -Paths $UntrackedPaths).Value
+      $tracked = $public.Tracked; $untracked = $public.Untracked
+    } else { $untracked = @((& $Inventory @common -Kind Untracked -Paths $UntrackedPaths).Value) }
+    $result = [pscustomobject]@{ Tracked = $tracked; Untracked = $untracked; Ignored = @((& $Inventory @common -Kind Ignored -Paths $IgnoredPaths).Value)
       Folders = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)) }
     $kinds = New-Object 'System.Collections.Generic.Dictionary[string,bool]' ([StringComparer]::Ordinal)
     foreach ($entry in @($result.Untracked) + @($result.Ignored)) {
@@ -424,8 +444,8 @@ function Read-CrgPairedOperationUntrackedListings {
     }
     return $result
   }
-  $first = & $list
-  if ($first.Folders.Count -eq 0) { return [pscustomobject]@{ Untracked = $first.Untracked; Ignored = $first.Ignored; Folders = [string[]]@(); Endpoints = @() } }
+  $first = & $list -AcquireTracked:$IncludeTracked
+  if ($first.Folders.Count -eq 0) { return [pscustomobject]@{ Tracked = $first.Tracked; Untracked = $first.Untracked; Ignored = $first.Ignored; Folders = [string[]]@(); Endpoints = @() } }
   Assert-CrgOperationReadState -State $state
   $root = Get-CrgOperationReadDirectory -State $state -Path $ProjectContext.Root
   $entered = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
@@ -511,7 +531,7 @@ function Read-CrgPairedOperationUntrackedListings {
   }
   $ends = @($endpoints.get_Values())
   Assert-CrgPairedOperationFolderCustody -Owner $Owner -Endpoints $ends
-  return [pscustomobject]@{ Untracked = @($second.Untracked | Where-Object { -not $_.FolderRecord }); Ignored = @($second.Ignored | Where-Object { -not $_.FolderRecord })
+  return [pscustomobject]@{ Tracked = $first.Tracked; Untracked = @($second.Untracked | Where-Object { -not $_.FolderRecord }); Ignored = @($second.Ignored | Where-Object { -not $_.FolderRecord })
     Folders = [string[]]@($first.Folders); Endpoints = $ends }
 }
 

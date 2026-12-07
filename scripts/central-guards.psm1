@@ -237,7 +237,8 @@ function Open-CrgCentralGuardCustody {
     NativeModule = $assertLock.Module; Pins = (New-Object 'System.Collections.Generic.List[object]'); Domains = (New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal))
     HookNames = @(& $assertLock.Module { Get-CrgOwnedHookNames })
     ExecutionCustody = @{ DirectoryPins = (New-Object 'System.Collections.Generic.List[object]'); OwnedDirectories = (New-Object 'System.Collections.Generic.List[object]'); ControlFiles = (New-Object 'System.Collections.Generic.List[object]') }
-    Templates = (Get-CrgCentralGuardTemplates -ProjectContext $ProjectContext); RecoveryPaths = (New-Object 'System.Collections.Generic.List[string]'); LfsEnabled = $false }
+    Templates = (Get-CrgCentralGuardTemplates -ProjectContext $ProjectContext); RecoveryPaths = (New-Object 'System.Collections.Generic.List[string]')
+    LfsEnabled = $false; TreeValidation = $null }
   $complete = $false
   try {
     foreach ($domain in @('public', 'private')) {
@@ -274,8 +275,8 @@ function Open-CrgCentralGuardCustody {
       }
     }
     $state.LfsEnabled = Get-CrgCentralLfsHookMode -State $state
-    Assert-CrgCentralGuardInventory -State $state
     if ([string]::Equals($Origin, 'first-attachment-v1', [StringComparison]::Ordinal)) {
+      Assert-CrgCentralGuardInventory -State $state
       # The per-worktree operation lock does not serialize sibling worktrees,
       # which share these hooks. A replacement-capable owner excludes their read
       # owners for the whole attachment, review included, so it is taken only
@@ -396,6 +397,8 @@ function Assert-CrgCentralPublicationGuards {
     [Parameter(Mandatory = $true)][object]$GuardCustody)
   $state = Get-CrgCentralGuardState -GuardCustody $GuardCustody
   if (-not [object]::ReferenceEquals($state.Project, $ProjectContext) -or -not [object]::ReferenceEquals($state.Lock, $OperationLock) -or -not [string]::Equals($state.Origin, $Origin, [StringComparison]::Ordinal)) { throw 'publication guard context differs from its retained owner' }
+  $priorValidation = $state.TreeValidation
+  $state.TreeValidation = $null
   Assert-CrgCentralGuardCustody -State $state
   $hooks = Get-CrgCentralGuardCommand -ProjectContext $ProjectContext -Module paired-git-operation -Name Get-CrgPairedGitHooksPath
   foreach ($domain in @('public', 'private')) {
@@ -405,10 +408,39 @@ function Assert-CrgCentralPublicationGuards {
   if ($null -eq $CapturedInput -or $CapturedInput.Schema -ne 1 -or $CapturedInput.Indexes -isnot [System.Collections.IDictionary] -or
       $CapturedInput.PreparationSources -isnot [System.Collections.IDictionary]) { throw 'publication guard requires the complete captured paired input' }
   $tree = Get-CrgCentralGuardCommand -ProjectContext $ProjectContext -Module paired-tree -Name Read-CrgPairedTreeBytes
-  $null = & $tree -PublicTreeBytes $CapturedInput.Indexes.public.TreeBytes -PrivateTreeBytes $CapturedInput.Indexes.private.TreeBytes -PublicObjectFormat $ProjectContext.Domains.public.ObjectFormat -PrivateObjectFormat $ProjectContext.Domains.private.ObjectFormat -GoverningConfigBytes $CapturedInput.PreparationSources.governing.ConfigBytes -CandidateConfigBytes $CapturedInput.PreparationSources.candidate.ConfigBytes
-  # The coordinator independently re-captures actual indexes, refs, messages and
-  # prepared bytes at final publication. This parsed object is not that custody.
+  $treeArguments = [ordered]@{
+    PublicTreeBytes = $CapturedInput.Indexes.public.TreeBytes
+    PrivateTreeBytes = $CapturedInput.Indexes.private.TreeBytes
+    PublicObjectFormat = $ProjectContext.Domains.public.ObjectFormat
+    PrivateObjectFormat = $ProjectContext.Domains.private.ObjectFormat
+    GoverningConfigBytes = $CapturedInput.PreparationSources.governing.ConfigBytes
+    CandidateConfigBytes = $CapturedInput.PreparationSources.candidate.ConfigBytes
+  }
+  $byteParameters = @('PublicTreeBytes', 'PrivateTreeBytes', 'GoverningConfigBytes', 'CandidateConfigBytes')
+  $validation = $null
+  if ($treeArguments.PublicObjectFormat -is [string] -and $treeArguments.PrivateObjectFormat -is [string] -and
+      @($byteParameters | Where-Object { $treeArguments[$_] -isnot [byte[]] }).Count -eq 0) {
+    # Hash the same private snapshots that the parser receives. Other input
+    # shapes still reach the original parameter binding and validation.
+    $validation = [string[]]@(
+      $treeArguments.PublicObjectFormat
+      $treeArguments.PrivateObjectFormat
+      foreach ($name in $byteParameters) {
+        $treeArguments[$name] = $treeArguments[$name].Clone()
+        Get-CrgCentralGuardDigest -Bytes $treeArguments[$name]
+      }
+    )
+    if ($validation.Length -ne ($byteParameters.Count + 2)) { $validation = $null }
+  }
+  $parseErrors = @()
+  if ($null -eq $validation -or $null -eq $priorValidation -or
+      -not [Linq.Enumerable]::SequenceEqual($priorValidation, $validation, [StringComparer]::Ordinal)) {
+    $null = & $tree @treeArguments -ErrorVariable parseErrors
+  }
+  # This evidence covers only parsing. The coordinator independently recaptures
+  # live indexes, refs, messages and prepared bytes at final publication.
   Assert-CrgCentralGuardCustody -State $state
+  if ($parseErrors.Count -eq 0) { $state.TreeValidation = $validation }
 }
 
 function Invoke-CrgCentralLfsPostCommit {
@@ -566,14 +598,37 @@ function Read-CrgCentralHistoricalPair {
         -not [string]::Equals($descriptor.Fields['public-object-format'], $Project.Domains.public.ObjectFormat, [StringComparison]::Ordinal) -or
         -not [string]::Equals($descriptor.Fields['private-object-format'], $Project.Domains.private.ObjectFormat, [StringComparison]::Ordinal)) { throw 'historical descriptor differs from the receipt unit or object formats' }
     $bindings = & $prepared.Module { Get-CrgPreparedBufferBindings }
-    $buffers = @{}
-    foreach ($name in $bindings.Keys) {
-      $bytes = Read-CrgRetentionObject -ProjectContext $Project -Domain private -Oid $record.Entries[$name] -Type blob -Maximum $record.Bounds[$name]
+    # Keep requests per leaf: identical Git objects can have separate bounds
+    # and digest bindings. Keep only digests for comparison with the fresh
+    # native tree listings, so the retained listings can be released here.
+    [object[]]$requests = foreach ($name in $bindings.Keys) {
       $binding = $bindings[$name] -split ':', 2
       $expectedDigest = if ($binding[0] -ceq 'unit') { $fields[$binding[1]] } else { $descriptor.Fields[$binding[1]] }
-      if (-not [string]::Equals((Get-CrgRetentionDigest -Bytes $bytes), $expectedDigest, [StringComparison]::Ordinal)) { throw "historical evidence '$name' differs from its recorded digest" }
-      if ($name -ceq 'review-unit.txt') { $buffers[$name] = $bytes }
+      [pscustomobject]@{ Name = $name; Oid = $record.Entries[$name]; Type = 'blob'; Maximum = $record.Bounds[$name]; ExpectedDigest = $expectedDigest
+        SaveAs = if ($name -ceq 'review-unit.txt') { $name } }
     }
+    foreach ($name in @('public.tree', 'private.tree')) {
+      $requests += [pscustomobject]@{ Name = $name; Oid = $record.Entries[$name]; Type = 'blob'; Maximum = $record.Bounds[$name] }
+    }
+    $buffers = @{}
+    $verifyLeaf = $ExecutionContext.SessionState.Module.NewBoundScriptBlock({
+      param($Buffers, $Request, $Bytes)
+      $digest = Get-CrgRetentionDigest -Bytes $Bytes
+      if ($Request.Name -cin @('public.tree', 'private.tree')) {
+        $Buffers.Add($Request.Name, $digest)
+        return
+      }
+      if (-not [string]::Equals($digest, $Request.ExpectedDigest, [StringComparison]::Ordinal)) { throw "historical evidence '$($Request.Name)' differs from its recorded digest" }
+      if ($null -ne $Request.SaveAs) { $Buffers[$Request.SaveAs] = $Bytes }
+    })
+    $reader = Get-CrgRetentionCommand -Module central-context -Name Read-CrgCentralObjectBatch
+    $readLeaves = $reader.Module.NewBoundScriptBlock({
+      param($Project, $Requests, $VerifyLeaf, $Buffers)
+      $prefix = Get-CrgContextObjectArguments -ProjectContext $Project -Domain private -Oid $Requests[0].Oid
+      Read-CrgCentralGitObjectBatch -GitExe $Project.GitExe -Prefix $prefix -OidWidth $Requests[0].Oid.Length -Ordered $Requests `
+        -NextRequest $VerifyLeaf -RequestContext $Buffers
+    })
+    $null = & $readLeaves $Project $requests $verifyLeaf $buffers
     $originCommands = Get-CrgRetentionOriginCommands -Origin $record.Origin
     $pins = @{ ReviewUnitBytes = $buffers['review-unit.txt']; DescriptorSha256 = $descriptor.DescriptorSha256
       DisplayDiffSha256 = $descriptor.Fields['display-diff-sha256']; PublicObjectFormat = $Project.Domains.public.ObjectFormat; PrivateObjectFormat = $Project.Domains.private.ObjectFormat }
@@ -581,14 +636,14 @@ function Read-CrgCentralHistoricalPair {
     foreach ($attempt in $record.Receipt.ReviewAttempts) {
       $stem = 'leg-' + $attempt.Leg + '-attempt-' + $attempt.Attempt
       $artifacts = @{}
-      foreach ($binding in @(@('TranscriptSha256', '.transcript'), @('VerdictSha256', '.verdict'), @('ExhaustionSha256', '.exhaustion'))) {
+      [object[]]$requests = foreach ($binding in @(@('TranscriptSha256', '.transcript'), @('VerdictSha256', '.verdict'), @('ExhaustionSha256', '.exhaustion'))) {
         $digest = $attempt.($binding[0])
         if ([string]::Equals($digest, '-', [StringComparison]::Ordinal)) { continue }
         $name = $stem + $binding[1]
-        $bytes = Read-CrgRetentionObject -ProjectContext $Project -Domain private -Oid $record.Entries[$name] -Type blob -Maximum $record.Bounds[$name]
-        if (-not [string]::Equals((Get-CrgRetentionDigest -Bytes $bytes), $digest, [StringComparison]::Ordinal)) { throw 'historical review evidence differs from its receipt digest' }
-        if ($binding[1] -cne '.transcript') { $artifacts[$binding[1]] = $bytes }
+        [pscustomobject]@{ Name = $name; Oid = $record.Entries[$name]; Type = 'blob'; Maximum = $record.Bounds[$name]; ExpectedDigest = $digest
+          SaveAs = if ($binding[1] -cne '.transcript') { $binding[1] } }
       }
+      $null = & $readLeaves $Project $requests $verifyLeaf $artifacts
       if ($attempt.ObservedExit -eq 0) {
         $reader = Get-CrgRetentionCommand -Module paired-governance -Name $originCommands.SuccessfulArtifact
         $successful = & $reader -Bytes $artifacts['.verdict'] @pins -ExpectedBackend $attempt.ActualProvider -ScheduledPassCount $attempt.ScheduledPassCount
@@ -603,22 +658,51 @@ function Read-CrgCentralHistoricalPair {
         $null = & $reader -Bytes $artifacts['.exhaustion'] @pins -ExpectedBackend $attempt.ActualProvider -ScheduledPassCount $attempt.ScheduledPassCount
       }
     }
-    $readTree = Get-CrgRetentionCommand -Module central-context -Name Read-CrgCentralTreeBytes
+    $treeModule = (Get-CrgRetentionCommand -Module central-context -Name Read-CrgCentralTreeBytes).Module
+    $readTree = Get-CrgRetentionCommand -Module paired-tree -Name Read-CrgGitTreeBytes
+    $configPath = '.crg-project/project.conf'
+    $candidateConfig = @()
     $trees = @{}
     foreach ($domain in @('public', 'private')) {
-      $trees[$domain] = & $readTree -ProjectContext $Project -Domain $domain -TreeOid $results[$domain].Result.TreeOid
-      $stored = Read-CrgRetentionObject -ProjectContext $Project -Domain private -Oid $record.Entries[$domain + '.tree'] -Type blob -Maximum $record.Bounds[$domain + '.tree']
-      if (-not [string]::Equals((Get-CrgRetentionDigest -Bytes $stored), (Get-CrgRetentionDigest -Bytes $trees[$domain]), [StringComparison]::Ordinal)) { throw 'historical tree evidence differs from the exact result commit' }
+      # The result commit check authenticated this literal root as a raw tree.
+      $trees[$domain] = & $treeModule {
+        param($Project, $Domain, $TreeOid)
+        return ,(Read-CrgCentralTreeListingBytes -ProjectContext $Project -Domain $Domain -TreeOid $TreeOid -AuthenticatedRoot)
+      } $Project $domain $results[$domain].Result.TreeOid
+      # Only the private path lookup needs entries before paired validation.
+      if ($domain -ceq 'private') { $entries = & $readTree -Bytes $trees[$domain] -ObjectFormat $Project.Domains[$domain].ObjectFormat }
+      if (-not [string]::Equals($buffers[$domain + '.tree'], (Get-CrgRetentionDigest -Bytes $trees[$domain]), [StringComparison]::Ordinal)) { throw 'historical tree evidence differs from the exact result commit' }
+      if ($domain -ceq 'private') {
+        $candidateConfig = @($entries | Where-Object { [string]::Equals($_.Path, $configPath, [StringComparison]::Ordinal) })
+      }
     }
-    $context = Get-CrgRetentionCommand -Module central-context -Name Read-CrgCentralBlobBytes
-    $configs = & $context.Module {
-      param($Project, $Fields, $Origin)
+    # The exact result listing already binds the candidate path. The parent
+    # can name a different tree, so its configuration path needs its own lookup.
+    if ($candidateConfig.Count -ne 1 -or $candidateConfig[0].Mode -cnotmatch '\A(?:100644|100755)\z' -or $candidateConfig[0].Type -cne 'blob') { throw "status document '$configPath' is not a regular Git blob" }
+    Assert-CrgRetentionOid -Oid $candidateConfig[0].Oid -ObjectFormat $Project.Domains.private.ObjectFormat
+    $configs = & $treeModule {
+      param($Project, $Fields, $Origin, $Path, $CandidateOid)
       $git = @("--git-dir=$($Project.Domains.private.GitDir)", "--work-tree=$($Project.Root)")
-      $candidate = Get-CrgStatusBlob -Git $git -Commit $Fields['private-result'] -Path '.crg-project/project.conf' -Maximum 65536 -GitExe $Project.GitExe
-      $governing = $candidate
-      if ([string]::Equals($Origin, 'paired-v1', [StringComparison]::Ordinal)) { $governing = Get-CrgStatusBlob -Git $git -Commit $Fields['private-parent'] -Path '.crg-project/project.conf' -Maximum 65536 -GitExe $Project.GitExe }
-      return @{ Governing = $governing; Candidate = $candidate }
-    } $Project $fields $record.Origin
+      $lookup = @{ Git = $git; Path = $Path; Maximum = 65536; GitExe = $Project.GitExe }
+      $candidate = [pscustomobject]@{ Oid = $CandidateOid; Type = 'blob'; Maximum = $lookup.Maximum; SaveAs = 'Candidate' }
+      $requests = @($candidate)
+      $paired = [string]::Equals($Origin, 'paired-v1', [StringComparison]::Ordinal)
+      # Finish path lookups before opening the batch so an error can leave
+      # only one Git child with unconfirmed cleanup. Keep both blob requests
+      # even for a shared OID so each role receives independent verified bytes.
+      if ($paired) {
+        $governing = Get-CrgStatusBlobRequest @lookup -Commit $Fields['private-parent']
+        Add-Member -InputObject $governing -NotePropertyName SaveAs -NotePropertyValue 'Governing'
+        $requests += $governing
+      }
+      $verified = @{}
+      $null = Read-CrgCentralGitObjectBatch -GitExe $Project.GitExe -Prefix $git -OidWidth $candidate.Oid.Length -Ordered $requests -RequestContext $verified -NextRequest {
+        param($Configs, $Request, $Bytes)
+        $Configs[$Request.SaveAs] = $Bytes
+      }
+      if (-not $paired) { $verified.Governing = $verified.Candidate }
+      return $verified
+    } $Project $fields $record.Origin $configPath $candidateConfig[0].Oid
     $pairedTree = Get-CrgRetentionCommand -Module paired-tree -Name Read-CrgPairedTreeBytes
     $null = & $pairedTree -PublicTreeBytes $trees.public -PrivateTreeBytes $trees.private -PublicObjectFormat $Project.Domains.public.ObjectFormat -PrivateObjectFormat $Project.Domains.private.ObjectFormat -GoverningConfigBytes $configs.Governing -CandidateConfigBytes $configs.Candidate
     # Every accepted Grok artifact is bound to the enablement of the

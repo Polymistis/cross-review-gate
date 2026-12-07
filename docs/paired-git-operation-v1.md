@@ -115,6 +115,11 @@ entries a positive shadows, so that precondition, not the add, keeps removals
 on the explicit route. `--force` stays because the caller's eligibility
 classification, not Git's ignore rules, decides what a selected path is.
 
+Index removals pass consecutive literal paths to guarded
+`update-index --force-remove --` commands in caller order. A private add
+ends a removal batch. Completed batches can survive a later failure.
+Inspect both actual indexes before continuing after a failed stage.
+
 Git 2.55 pathspec matching of untracked files under negative pathspecs is
 order-dependent, so negatives are not passed to git. Before the add, a private
 exclusion that is a prefix of any positive (a positive under a private
@@ -145,6 +150,9 @@ types are checked, and raw commit bytes are independently rehashed. Result
 creation changes no ref. Ref updates target only the selected context branch,
 require a direct ref or positive absence, use `update-ref --no-deref` with the
 explicit expected-old identity, and require exact direct-ref reread.
+An exact direct loose-ref row can establish the branch identity in one native
+read. Packed, absent, symbolic or ambiguous refs still use the separate
+symbolic, existence and exact-name checks.
 
 Outgoing ancestry enumeration refuses existing graft/shallow overlays and binds
 `GIT_GRAFT_FILE` and `GIT_SHALLOW_FILE` to an owned immutable empty file. The file

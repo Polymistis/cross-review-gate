@@ -25,7 +25,8 @@ assertions, and safety checks.
 
 The review system is implemented as a small set of trusted artifacts.
 The system supports two backends (Codex and Claude) that cross-review
-each other's work. The audit covers both backends.
+each other's work. The package also carries a Gemini backend that the paired
+review session does not schedule. The audit covers every packaged backend.
 
 Codex backend:
 - `scripts/codex/review-prompt-template.md` (the stock prompt for every
@@ -39,19 +40,29 @@ Claude backend:
 - `scripts/claude/auto-review.ps1` (Claude wrapper; receives the same rendered
   prompt body with Claude's own tool rules)
 
+Gemini backend:
+- `scripts/gemini/auto-review.ps1` (Gemini wrapper for the Antigravity `agy`
+  CLI; receives the same rendered prompt body with Gemini's own tool rules)
+- `scripts/gemini/search-mcp.ps1` and `scripts/gemini/path-jail-hook.ps1` (the
+  read-only file server and tool guard wired into the Gemini review root
+  by the provider snapshot constructor)
+
 Shared:
 - `scripts/review-liveness.psm1` (the one reviewer heartbeat, stall threshold
-  and duration stamp both wrappers import; review
+  and duration stamp the shared flow imports; review
   infrastructure, so the release payload carries it beside the wrappers)
 - `scripts/review-common.ps1` (the shared review-feedback,
   verdict-classifier, consistency-document,
   project-mode, prompt-assembly, argument-quoting,
   replacement-suppression, attribute-neutral Git and console code-page
-  implementation; the deliberate local copies outside it are listed under the
+  implementation, and `Invoke-CrgReviewHost`, the flow every wrapper runs
+  around its provider part: setup, paired input, scratch folder, snapshot,
+  child environment, heartbeat, kept logs, verdict artifact and cleanup;
+  the deliberate local copies outside it are listed under the
   shared production contracts in criterion 4, except the copies of
   `Set-CrgProcessConsoleEncoding`, `Initialize-CrgBoundedSinkNative` and
   `Test-CrgGitChildQuiescent` that other files carry, which a search for
-  each function name finds; both wrappers dot-source it
+  each function name finds; every wrapper dot-sources it
   so it runs in
   their own script scope, and `scripts/paired-governance.psm1`,
   `scripts/review-preparation.psm1` and `scripts/paired-diff.psm1` dot-source
@@ -108,10 +119,10 @@ review-system change has bedded in.
 Each audit run consumes:
 
 1. **`scripts/codex/review-prompt-template.md`** — the current prompt
-   (SHARED between both backends; format drift here affects both).
+   (SHARED between all backends; format drift here affects each).
 2. **`scripts/codex/auto-review.ps1`** — Codex wrapper (header docs,
-   helper docstrings, exit-code contract). Neither wrapper extracts a patch:
-   both read the evidence the launcher captured. Patch, stat and name-status
+   helper docstrings, exit-code contract). No wrapper extracts a patch:
+   each reads the evidence the launcher captured. Patch, stat and name-status
    extraction is `Get-CrgPairedGitDiffEvidence` in `scripts/paired-diff.psm1`,
    through `Invoke-CrgAttributeNeutralDiffRuns`; confirm there that every
    extraction runs from concrete object IDs in the
@@ -121,7 +132,10 @@ Each audit run consumes:
    highest-precedence `info/attributes` rule resets `diff` to Unspecified for
    every path, local/global/system attribute sources and config carriers are
    isolated or absent, replacement objects are disabled, and
-   `--ignore-submodules=none` is explicit. Candidate `.gitattributes`, local
+   `--ignore-submodules=none` is explicit. For equal concrete tree IDs within
+   one domain, confirm that the central reader verifies the tree once and Git's
+   patch command with `--exit-code` exits zero with empty stdout bytes before
+   capture derives empty stat and name-status. Candidate `.gitattributes`, local
    `info/attributes`, ambient configuration, and diff submodule settings must
    not suppress review evidence; Git's built-in binary classification must
    remain intact.
@@ -133,6 +147,40 @@ Each audit run consumes:
    Code 2.1.248-or-later restricted-mode boundary remains intact: built-in
    availability and pre-approval are both `Read,Grep,Glob`, MCP is excluded,
    and `dontAsk` rejects every unmatched tool request.
+   **`scripts/gemini/auto-review.ps1`** has the Claude wrapper's shape and
+   the same exit codes, except that it never returns exit 4. In every
+   wrapper a start that PowerShell refuses, like an error the wrapper does
+   not handle, ends with exit 3 ("How a host starts" in
+   `scripts/review-common.ps1`). Specifically
+   check: the wrapper removes the trailing whitespace of the response and
+   gives that one text to the shared `Get-VerdictExitCode` and to the
+   artifact, as the Codex and Claude wrappers do, and adds no verdict rule
+   of its own;
+   it does not check that the stream shows the capture being read, and
+   it checks no layout of a verdict beyond that classifier, takes `agy` from
+   its installer's folder and from nowhere else,
+   requires `agy` 1.5.21 or newer, holds the paths of the checked program
+   file, of the session settings file and of the snapshot's harness (the
+   PowerShell program, the hook script, the file server script) against
+   change (`Open-CrgPairedHostFileHold`), requires the held scripts
+   to be the release manifest's payloads
+   (`Assert-CrgPairedHostRuntimeFile`), starts the program and names the
+   other files to `agy` by the volume's GUID, takes the hold of the
+   settings file before the
+   snapshot is made, runs `agy` in the review root named by drive letter
+   (the comment at the wrapper's `RunInReviewRoot` says why, what is
+   held on that path, and that a new entry in a held folder is not
+   prevented),
+   launches the `crg-reviewer` agent from the provider snapshot (`finish` as
+   the only built-in tool, the `scripts/gemini/search-mcp.ps1` file server and the
+   `scripts/gemini/path-jail-hook.ps1` guard), passes a session settings
+   file that carries the tool limits (review requested for an action no
+   allow rule covers, `mcp(crg_search/*)` as the only allow rule, deny
+   rules for commands, file writes, built-in file reads and URL access;
+   the wrapper header records what was measured of them and when), and
+   fails closed (exit 3) on every `ERROR` result record. The wrapper header
+   records what was observed of `agy` 1.5.21 leaving a file in the host
+   user's profile after a headless run.
 4. **`scripts/shared/author-lint.ps1`** — the author-side mechanical
    pre-pass. Runs no AI review (the AI gate stays authoritative), but the
    launcher runs it as a fail-fast pre-pass
@@ -190,7 +238,7 @@ Each audit run consumes:
    - Check recent run consoles/logs for `STALL-SUSPECT` heartbeat
      escalations and confirm each was investigated rather than waited
      out; the escalation names the evidence files that went quiet.
-   - Spot-read a preserved claude activity stream
+   - Spot-read a preserved claude or gemini activity stream
      (`review-*.stream.jsonl`) and a codex per-pass events file against
      their verdicts: the transcript should show the reviewer actually
      traversing the diff the verdict claims to cover, and finding volume
@@ -199,7 +247,17 @@ Each audit run consumes:
      announces its liveness-log path at launch (the claude wrapper also
      announces its stream path), the artifacts are preserved with
      forensics, and the heartbeat prints evidence sizes (a regression
-     to timer-only beats re-opens the blind wait).
+     to timer-only beats re-opens the blind wait). One run is exempt
+     from the liveness artifact: a run whose transcript carries the
+     warning that the liveness log could not be opened, after which
+     the heartbeat reports to the console only. A kept log named
+     `.partial-copy` may be incomplete: another handle on the file
+     refused a read that excludes writers, so the file was read as it
+     stood; or the capture of the program's output did not complete;
+     or a write to the file failed; or the heartbeat was not confirmed
+     stopped. Its warning in the transcript says which. A log under
+     its complete name was at rest and copied whole; a heartbeat that
+     had to drop an append says so on the console.
 6. **The tracked registers**, where the audited repository has them —
    whatever tracked backlog or debt register the project
    records deferrals in (these files are not installed, so resolve the
@@ -243,36 +301,47 @@ needs a guard line in the section.
 
 ### 3. Evidence-bundle components are consumed by Codex
 
-The paired provider snapshot (`New-CrgPairedProviderSnapshot` in
-`scripts/paired-diff.psm1`) carries evidence files that contract with the
-prompt framing (`Open-CrgPairedHostInput` in `scripts/paired-preparation.psm1`):
+The live provider snapshot constructor in `scripts/paired-diff.psm1`
+supplies the evidence for the governing prompt.
+The fixed framing (`Open-CrgPairedHostInput` in
+`scripts/paired-preparation.psm1`) treats captured evidence as untrusted input
+and identifies the canonical consistency envelope.
 
-- `DIFF.patch` and `SCOPE.md` — the framing tells the reviewer to **start**
-  with these files.
-- The per-domain patch, stat and name-status files, `COMMIT-LOG.txt`,
-  `COMMIT-MESSAGE.txt` and `CODEX_REVIEW_EVIDENCE/PLAN-CONSISTENCY.txt` —
-  supporting evidence the framing names. `COMMIT-MESSAGE.txt` holds the
-  proposed message, which is part of the change; `COMMIT-LOG.txt` lists
-  earlier commits, none of which is the change under review.
+- The governing template's **Evidence-directed inspection** section in
+  `scripts/codex/review-prompt-template.md` requires reviewers to start by
+  reading `DIFF.patch` and `COMMIT-MESSAGE.txt` in full and using the
+  complete scope, either in the prompt or in `SCOPE.md`.
+  `COMMIT-MESSAGE.txt` holds the proposed message, which is part of the change.
+- `CODEX_REVIEW_EVIDENCE/PLAN-CONSISTENCY.txt` carries the validated envelope
+  with the same bytes as `PLAN-CONSISTENCY-REPORT.md`.
+- Read the per-domain patch, stat and name-status files, context inventories,
+  and `COMMIT-LOG.txt` only when direct lookup leaves a concrete question
+  about a change-related risk or how evidence applies to the change.
+  `COMMIT-LOG.txt` lists earlier commits outside the review.
   `CARRIED-FINDINGS.txt` and `FIX-ON-FIX.txt` were removed (2026-11-23):
   a passing review's findings are not shown to any later review, and
   content a change leaves as it was is never the subject of a finding
   (`docs/review-feedback-v1.md` section 2); do not add them back.
 
-Tool-backed reviewers receive the scope's policy-authority statements inline
-in the prompt and read the complete validated `SCOPE.md` from the snapshot
-(`docs/paired-review-input-v1.md`).
+Tool-backed reviewers receive the scope's policy-authority statements inline.
+The host includes the complete scope as captured data when the snapshot text
+fits the prompt bound and exactly matches the scope rendered from the pinned
+review unit. Reviewers open `SCOPE.md` when the prompt omits that data. The
+host also includes a validated plan-consistency skip envelope as captured
+data. A produced envelope remains a required read at the canonical evidence
+path. Prepared-input validation rejects malformed, indeterminate or
+mismatching envelopes.
 
-**Audit:** for each evidence file in the
-"prompt-reads-it" set above, the framing should
-mention it AND name what the reviewer should do with it. Its
-`PLAN-CONSISTENCY.txt` line is the model. Its canonical envelope starts at
+**Audit:** confirm that the governing template requires the complete startup
+evidence and limits auxiliary reads to concrete questions.
+Check that the snapshot supplies the canonical envelope at
+`CODEX_REVIEW_EVIDENCE/PLAN-CONSISTENCY.txt`. The envelope starts at
 byte-zero with exactly one `PLAN-CONSISTENCY-STATE: v1 <state>` line, using only
 `produced`, `skipped-not-configured`, `skipped-not-in-diff`, or
 `indeterminate`, and ends with `PLAN-CONSISTENCY-END: v1` as the final line.
-When the consistency check is enabled (a configured `consistency-document`), the
-Project-hazards section should instruct the reviewer to read the file first and
-apply one severity mapping: a `PLAN-CONSISTENCY-FINDING:` row in a well-formed
+The governing template's **PLAN-CONSISTENCY evidence contract** defines the
+severity mapping for a configured `consistency-document`. A
+`PLAN-CONSISTENCY-FINDING:` row in a well-formed
 `produced` envelope is `QUALITY:` under `PLAN-DRIFT` when the change adds or
 causes the drift it names, and context otherwise; either valid skip state is
 a non-finding; and, when the configured document is in the reviewed diff, an
@@ -284,12 +353,13 @@ it was a finding (the prompt's "Scope of a finding"), so a retained hazard
 that asks for such findings has no effect on that content.
 
 **Drift signals:**
-- An evidence file in the prompt-reads-it set is not
-  mentioned anywhere in the prompt → add a prompt mention.
-- A prompt mention references a file the snapshot does not carry →
-  either remove the prompt reference or implement the evidence file.
-- The framing stops separating the proposed message (`COMMIT-MESSAGE.txt`)
-  from earlier history (`COMMIT-LOG.txt`) → restore the distinction.
+- The governing template omits required startup evidence or requires auxiliary
+  evidence without a concrete question → restore the evidence rules above.
+- A named evidence path has no corresponding snapshot file → align the
+  governing prompt and snapshot.
+- The prompt stops treating captured evidence as untrusted or loses the
+  distinction between the proposed message (`COMMIT-MESSAGE.txt`) and
+  earlier history (`COMMIT-LOG.txt`) → restore the review boundary.
 - A PLAN evidence state falls outside the finite grammar, lacks the terminal
   marker, or maps documentary producer findings to BLOCKER → align the producer,
   prompt, and installed contract together.
@@ -299,7 +369,7 @@ that asks for such findings has no effect on that content.
 The prompt requires a specific output structure: per-category
 enumeration (8 categories, exactly once each), `VERDICT:` line (one of
 three values), per-severity entries. The shared `Get-VerdictExitCode` in
-`scripts/review-common.ps1` (used by both wrappers and
+`scripts/review-common.ps1` (used by every wrapper and
 `scripts/paired-governance.psm1`) parses this structure and fails closed on
 mismatches.
 
@@ -325,7 +395,7 @@ Preserve the following shared production contracts:
   shared attribute-neutral Git child. These other implementations of the same
   CommandLineToArgvW rule must change with it: `scripts/paired-process.psm1` (the C# `QuoteArgument` that builds the
   review-process command line); `scripts/central-context.psm1`
-  (`Invoke-CrgStatusGit`, `Read-CrgCentralObjectBatch`) and
+  (`New-CrgStatusGitStartInfo`, `Read-CrgCentralGitObjectBatch`) and
   `scripts/paired-retention.psm1` (`Invoke-CrgRetentionGit`), which quote
   every argument and refuse NUL; and `Convert-CrgWindowsProcessArgument` in
   the standalone `bootstrap.ps1`.
@@ -481,7 +551,8 @@ entries, env-leak patterns, clustered-short-option bypasses, ancestor-
 chain assumptions, etc.) that the wrapper's author kept missing from
 inside. The wrappers run only inside a launcher review
 (`docs/central-launcher-v1.md`). For an ordinary change the first reviewer
-is the backend opposite the declared `-AuthoringAgent`; a change to
+is a provider other than the declared `-AuthoringAgent` (`claude` for
+`codex`, and `codex` for `claude` or `gemini`); a change to
 `scripts/paired-review-session.psm1`, which holds these rules, runs two
 review legs, the first preferring Codex and the second Claude, and each leg
 needs its own passing review; positively identified exhaustion moves a leg's

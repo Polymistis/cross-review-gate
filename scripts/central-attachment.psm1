@@ -523,7 +523,7 @@ function Open-CrgCentralAttachment {
   param([Parameter(Mandatory = $true)][object]$Runtime,
     [Parameter(Mandatory = $true)][string]$TargetRepo,
     [Parameter(Mandatory = $true, ParameterSetName = 'Attach')][string]$MessageFile,
-    [Parameter(Mandatory = $true, ParameterSetName = 'Attach')][ValidatePattern('\A(?:codex|claude)\z', Options = 'None')][string]$AuthoringAgent,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Attach')][ValidatePattern('\A(?:codex|claude|gemini)\z', Options = 'None')][string]$AuthoringAgent,
     [Parameter(ParameterSetName = 'Attach')][string]$PrivateGitDir,
     [Parameter(Mandatory = $true, ParameterSetName = 'StagePaths')][ValidateNotNullOrEmpty()][string[]]$StagePaths)
   $stageOnly = $PSCmdlet.ParameterSetName -ceq 'StagePaths'

@@ -125,9 +125,17 @@ and the configured role records. The stock sole-owner table and unconditional
 second-package/receipt/history restrictions do not remain alongside conflicting
 configured ownership. Configured descriptions define document ownership only;
 no role can alter independent review, severity, output grammar, or capture duties.
-QUALITY classification and diff-only scope remain fixed. Bytes outside the three
-existing values bodies, the role-policy body and the unit-test policy body remain
-unchanged.
+QUALITY classification and diff-only scope remain fixed. Changes to template
+bytes are confined to values bodies and the policy regions described here.
+
+The release template must enclose the capture audit in one ordered pair of
+exact `<!-- crg-scoped-capture-policy v1 BEGIN -->` and `END` marker lines
+immediately before the `scoped-authority` slot. Preparation reads the boundaries
+before inserting project text. The audit body cannot contain another policy
+or slot marker. Preparation strips the boundaries, preserves the
+complete audit for an authority path list, and substitutes an instruction to
+omit `SCOPED:` only for the exact dormant authority value. The authority slot
+retains the selected value bytes.
 
 From 2.5.0 the template also carries one ordered nonnested pair of standalone
 `<!-- crg-unit-test-policy v1 BEGIN -->` / `END` comments around the complete
@@ -137,7 +145,7 @@ The boundaries are validated in the supplied template before any replacement
 and again in the compiled output. The compiler derives the permitted scope from the parsed configuration's
 `unit-tests` records and the same preparation's mode (`Get-CrgUnitTestScope`,
 [private governance](private-governance-v1.md)). With no scope in effect, the
-stock body and every other byte remain unchanged, and a template without the
+stock code unit-test body remains unchanged, and a template without the
 boundaries is accepted. With a scope in effect, the complete marked body is
 replaced by fixed text naming the scope (anywhere, for an effective prototype
 allowance; otherwise the configured folders) and keeping the stock rules outside
@@ -151,11 +159,15 @@ No fourth values block, general template engine, or per-project runtime patch ex
 
 ## Integration and verification boundary
 
-Compile governing and candidate states separately. Only preceding approved
+Governing and candidate preparations have separate identities. Only preceding approved
 governing preparation supplies the current trusted prompt/configuration/mode;
 candidate preparation is separately hashed proposal data. The paired descriptor
 binds the exact two buffers through the review-unit identity. The paired-mode
-constructor reparses both preparations and uses the existing mode formatter.
+constructor reuses the governing render only when the complete candidate buffer
+equals the canonical candidate encoding of that governing preparation. Reuse
+checks the retained governing encoding, input digests, mode state and render
+digests. Each result owns separate parsed configuration, values, mode and
+output buffers. A differing candidate goes through the standalone reader.
 GoverningRef is the concrete private parent OID. Candidate diagnostics appear
 only when captured mode presence or bytes differ: deleted, valid with mode, or
 invalid with the existing grammar reason/anchor. Output is exact UTF-8 without
@@ -163,18 +175,3 @@ BOM or an added final newline, matching the existing formatter. No live Git or
 name-status lookup can change the supplied preparation.
 Persisted preparation bytes never supply historical PASS or publication authority.
 
-Focused in-memory checks use identical buffers on PowerShell 5.1 and 7: valid
-round-trip, role replacement versus stock preservation, positive mode absence/
-malformation, wrong required bindings, and exact-byte tamper refusal. No new
-tracked suite, provider invocation, renderer custody execution, or consumer
-mutation is part of this compiler unit.
-
-Verification on 2026-09-06, integration worktree based on `02afe35` plus this
-candidate: `powershell -NoProfile -ExecutionPolicy Bypass -File
-logs/shared-core-check.ps1` and the equivalent verified `pwsh -NoProfile -File`
-invocation both exited 0. The existing bootstrap byte-only fixture passed source
-and rendering parity for all copies; no executable renderer or renderer SelfTest
-was loaded. Compiler and paired-input focused checks also exited 0 on PowerShell
-5.1.26100.9168 and 7.6.5. Compiler source SHA256 at verification:
-`7ff138c722039dde934d96d9144b07531fd1b34b56c7d16c60bca74006207ad2`.
-This is bounded verification evidence, not a full bootstrap-suite claim.

@@ -37,7 +37,7 @@ bootstrap.ps1 -PublishRuntime -RuntimeStore <absolute-directory>
   -ReleasePackage <absolute-extracted-release-directory>
   -ApprovedManifestSha256 <sha256>
 bootstrap.ps1 -ActivateRuntime -RuntimeStore <absolute-directory>
-  -ReleaseId <sha256>
+  -ReleaseId <sha256> -ExpectedActiveReleaseId <prior-sha256|absent>
 bootstrap.ps1 -InstallRuntimeLauncher -RuntimeStore <absolute-directory>
   -ReleaseId <sha256>
 ```
@@ -169,10 +169,14 @@ installed launcher against `launcher-install` and to the selected release's own
 launcher against the selected manifest. Installed
 launcher bytes, installation provenance and the retained origin manifest must
 agree. An executable release requires a complete
-installed loader. Publish the new active record through the existing retained
+installed loader. Under the store lock, compare the held prior selector with
+`ExpectedActiveReleaseId`. The lowercase literal `absent` requires positive
+absence. A lowercase release ID requires a valid selector naming that ID.
+A mismatch or malformed selector stops activation before publication.
+Publish the new active record through the existing retained
 stage/prior-custody/no-replace update mechanism while holding the store lock.
 Re-read the resulting exact record before reporting activation complete. Selecting
-the already active verified release is an idempotent success. No consumer file,
+the already active verified release with that same expected ID is an idempotent success. No consumer file,
 configuration, Git ref, hook, or install authorization marker changes.
 
 First launcher installation requires the manifest to own

@@ -36,14 +36,14 @@ Runtime store, blob identities, section grammar and exact section equality are
 checked; a duplicate or modified section refuses. Candidate instructions remain
 review data and never supply the rules used to approve that candidate.
 
-Removing an existing history document is one reviewed Commit that drops the
+Removing an existing history document is one reviewed change that drops the
 `Private history:` record from the section in both root files, deletes the
 document and removes its `role` record, because every configured role must
 resolve to a regular candidate blob. `History.md` stays private by name whether
 or not its `private-file` record remains. When the governing configuration
-selects that document as its `consistency-document`, a separate reviewed Commit
+selects that document as its `consistency-document`, a separate reviewed change
 changes that selection first: the consistency report requires the governing
-selection to be a regular blob in the candidate, so the Commit that deletes the
+selection to be a regular blob in the candidate, so the change that deletes the
 document cannot also be the one that changes the selection. The next Open
 validates the preceding receipt's tree, which then carries neither the record nor
 the document.
@@ -53,11 +53,26 @@ for first attachment. That mode compares each working instruction file to the
 actual captured private blob without applying text or line-ending normalization.
 Missing files or different bytes stop before reviewer dispatch and publication;
 existing edits are preserved. Final activation still repeats the exact-byte check
-under instruction custody. Ordinary paired commits do not require working bytes
-to match staged instructions during this precheck.
+under instruction custody. For the staged Commit workflow, ordinary paired
+commits can review staged instruction bytes even when working copies differ.
 
 Opening a project never
 injects a missing section. Unrecognized or edited sections refuse.
+
+## Worktree review
+
+Use `-Review` for feedback on edited root instructions. Pass literal
+repository-relative `-Paths` or select all eligible worktree changes with `-All`.
+Specify `-AuthoringAgent`. Review preserves working files, indexes and refs. An
+optional in-project `-MessageFile` supplies review context outside the candidate.
+To land selected work, use `-Review -Land` with a required in-project message.
+Landing runs a fresh review and publishes the exact approved candidate through
+the publication guards.
+
+```powershell
+& $CrgLauncher -TargetRepo $CrgRepo -Review -Paths @('AGENTS.md', 'CLAUDE.md') -AuthoringAgent codex
+& $CrgLauncher -TargetRepo $CrgRepo -Review -Land -Paths @('AGENTS.md', 'CLAUDE.md') -MessageFile '.crg-project/message.txt' -AuthoringAgent codex
+```
 
 ## Initial materialization
 
@@ -95,8 +110,14 @@ metadata alone cannot invent old bytes or establish a review PASS. The receipt
 must bind the same attachment, public worktree/Git directory and private
 database/ref.
 
-`Sync-CrgCentralInstructions -Operation` runs during ordinary Open after current
-completed-pair admission. For each file:
+Ordinary Open runs instruction sync after current completed-pair admission.
+Open uses the authenticated private tree listing, instruction files, and
+configuration from governing preparation after confirming that the current
+receipt names the exact private tree object ID. A materialization baseline can
+reuse that capture only after authenticating the retained receipt, checking the
+attachment and project association, and confirming the exact same private tree
+object ID. Baselines that name a different tree, standalone sync, and initial
+activation capture the approved bytes independently. For each file:
 
 | Observed state | Action |
 | --- | --- |
@@ -145,7 +166,7 @@ reports the actual private prior path rather than a root-relative guess.
 No later Open guesses that a missing root should be restored. The new approved
 root and baseline receive exact readback. `Close-CrgCentralAttachment` asserts
 and closes the independent initial instruction owner after publication or a
-quiescent failure. Ordinary Open closes the extra read owner locally.
+quiescent failure.
 
 A crash after one root advances but before baseline publication leaves the old
 record and new approved bytes. A later Open recognizes current approved bytes

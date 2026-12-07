@@ -146,8 +146,8 @@ function Test-CrgGitChildQuiescent {
   } catch { return $false }
 }
 
-function Invoke-CrgStatusGit {
-  param([string[]]$Arguments, [int]$Maximum = 65536, [string]$GitExe, [string]$IndexPath, [string]$HistoryControlPath,
+function New-CrgStatusGitStartInfo {
+  param([string[]]$Arguments, [string]$GitExe, [string]$IndexPath, [string]$HistoryControlPath,
     [AllowNull()][AllowEmptyCollection()][byte[]]$InputBytes)
   $git = $GitExe
   if ([string]::IsNullOrEmpty($git)) { $git = Get-CrgCentralGitExecutable }
@@ -180,63 +180,95 @@ function Invoke-CrgStatusGit {
     $start.EnvironmentVariables['GIT_GRAFT_FILE'] = $HistoryControlPath
     $start.EnvironmentVariables['GIT_SHALLOW_FILE'] = $HistoryControlPath
   }
+  return $start
+}
+
+function Invoke-CrgStatusGit {
+  param([string[]]$Arguments, [int]$Maximum = 65536, [string]$GitExe, [string]$IndexPath, [string]$HistoryControlPath,
+    [AllowNull()][AllowEmptyCollection()][byte[]]$InputBytes, [string[]]$PeerArguments)
+  $startArgs = @{ GitExe = $GitExe; IndexPath = $IndexPath; HistoryControlPath = $HistoryControlPath; InputBytes = $InputBytes }
+  $starts = @(New-CrgStatusGitStartInfo -Arguments $Arguments @startArgs)
+  if ($PSBoundParameters.ContainsKey('PeerArguments')) {
+    if ($null -ne $InputBytes -or $IndexPath -or $HistoryControlPath -or -not $PeerArguments.Count) { throw 'paired status reads require independent read-only arguments' }
+    $starts += New-CrgStatusGitStartInfo -Arguments $PeerArguments @startArgs
+  }
   Initialize-CrgBoundedSinkNative
-  $process = New-Object Diagnostics.Process
-  $process.StartInfo = $start
-  $output = New-Object CrgBoundedCapture.SinkV1 ([long]$Maximum)
-  $errors = New-Object CrgBoundedCapture.SinkV1 ([long]65536)
-  $started = $false; $confirmed = $false; $copy = $null; $errorCopy = $null; $failure = $null
+  $children = @()
+  $failure = $null
   try {
-    # Framework constructs an auto-flushing stdin writer before BaseStream is
-    # available. Reuse bootstrap's no-preamble construction and restore rule.
-    $priorInputEncoding = $null; $switchedInput = $false
-    if ($null -ne $InputBytes -and $null -eq $start.PSObject.Properties['StandardInputEncoding']) {
-      $priorInputEncoding = Set-CrgProcessConsoleEncoding -ConsoleInput -Encoding ([Text.UTF8Encoding]::new($false)); $switchedInput = $true
-    } elseif ($null -ne $InputBytes) { $start.StandardInputEncoding = [Text.UTF8Encoding]::new($false) }
-    try { $started = $process.Start() }
-    finally { if ($switchedInput) { $null = Set-CrgProcessConsoleEncoding -ConsoleInput -Encoding $priorInputEncoding } }
-    if (-not $started) { throw 'status Git launch failed' }
-    $copy = $process.StandardOutput.BaseStream.CopyToAsync($output)
-    $errorCopy = $process.StandardError.BaseStream.CopyToAsync($errors)
-    if ($null -ne $InputBytes) {
-      try { $process.StandardInput.BaseStream.Write($InputBytes, 0, $InputBytes.Length) }
-      finally { $process.StandardInput.Close() }
+    foreach ($start in $starts) {
+      $process = New-Object Diagnostics.Process
+      $child = @{
+        Process = $process; Started = $false; Confirmed = $false; Copy = $null; ErrorCopy = $null
+        Output = New-Object CrgBoundedCapture.SinkV1 ([long]$Maximum)
+        Errors = New-Object CrgBoundedCapture.SinkV1 ([long]65536)
+        Deadline = $null; PipeDeadline = $null
+      }
+      $children += $child
+      $process.StartInfo = $start
+      # Framework constructs an auto-flushing stdin writer before BaseStream is
+      # available. Reuse bootstrap's no-preamble construction and restore rule.
+      $priorInputEncoding = $null; $switchedInput = $false
+      if ($null -ne $InputBytes -and $null -eq $start.PSObject.Properties['StandardInputEncoding']) {
+        $priorInputEncoding = Set-CrgProcessConsoleEncoding -ConsoleInput -Encoding ([Text.UTF8Encoding]::new($false)); $switchedInput = $true
+      } elseif ($null -ne $InputBytes) { $start.StandardInputEncoding = [Text.UTF8Encoding]::new($false) }
+      try { $child.Started = $process.Start() }
+      finally { if ($switchedInput) { $null = Set-CrgProcessConsoleEncoding -ConsoleInput -Encoding $priorInputEncoding } }
+      if (-not $child.Started) { throw 'status Git launch failed' }
+      $child.Copy = $process.StandardOutput.BaseStream.CopyToAsync($child.Output)
+      $child.ErrorCopy = $process.StandardError.BaseStream.CopyToAsync($child.Errors)
+      if ($null -ne $InputBytes) {
+        try { $process.StandardInput.BaseStream.Write($InputBytes, 0, $InputBytes.Length) }
+        finally { $process.StandardInput.Close() }
+      }
+      $child.Deadline = [DateTime]::UtcNow.AddSeconds(10)
     }
-    $deadline = [DateTime]::UtcNow.AddSeconds(10)
-    while (-not $process.WaitForExit(50)) {
-      if ($output.Exceeded -or $errors.Exceeded -or [DateTime]::UtcNow -ge $deadline) { break }
+    $pending = $children.Count
+    while ($pending -gt 0) {
+      foreach ($child in $children) {
+        if ($child.Confirmed) { continue }
+        if (-not $child.Process.WaitForExit(50) -and -not $child.Process.HasExited) {
+          if ($child.Output.Exceeded) { throw 'status Git output exceeds the requested bound' }
+          if ($child.Errors.Exceeded) { throw 'status Git error output exceeds its bound' }
+          if ([DateTime]::UtcNow -ge $child.Deadline) { throw 'status Git command timed out' }
+          continue
+        }
+        # An exited root can leave a worker holding either pipe.
+        if ($null -eq $child.PipeDeadline) { $child.PipeDeadline = [DateTime]::UtcNow.AddSeconds(10) }
+        if (-not [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($child.Copy, $child.ErrorCopy), 50)) {
+          if ([DateTime]::UtcNow -ge $child.PipeDeadline) { throw 'status Git output did not reach end of file after the root exited' }
+          continue
+        }
+        $child.Confirmed = $true
+        if ($child.Process.ExitCode -ne 0) { throw "status Git failed ($($child.Process.ExitCode)): $([Text.UTF8Encoding]::new($false).GetString($child.Errors.ToArray()))" }
+        if ($child.Output.Exceeded) { throw 'status Git output exceeds the requested bound' }
+        if ($child.Errors.Exceeded) { throw 'status Git error output exceeds its bound' }
+        $pending--
+      }
     }
-    if (-not $process.HasExited) {
-      if ($output.Exceeded) { throw 'status Git output exceeds the requested bound' }
-      if ($errors.Exceeded) { throw 'status Git error output exceeds its bound' }
-      throw 'status Git command timed out'
-    }
-    # Bounded even after the root's exit: a worker that outlives the root can
-    # hold a pipe open, and the cleanup check then decides.
-    if (-not [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($copy, $errorCopy), 10000)) { throw 'status Git output did not reach end of file after the root exited' }
-    $null = $copy.GetAwaiter().GetResult(); $null = $errorCopy.GetAwaiter().GetResult()
-    $confirmed = $true
-    if ($process.ExitCode -ne 0) { throw "status Git failed ($($process.ExitCode)): $([Text.UTF8Encoding]::new($false).GetString($errors.ToArray()))" }
-    if ($output.Exceeded) { throw 'status Git output exceeds the requested bound' }
-    if ($errors.Exceeded) { throw 'status Git error output exceeds its bound' }
-    return ,([byte[]]$output.ToArray())
+    if ($children.Count -eq 1) { return ,([byte[]]$children[0].Output.ToArray()) }
+    return ,@($children[0].Output.ToArray(), $children[1].Output.ToArray())
   } catch { $failure = $_.Exception; throw }
   finally {
-    # The root has exited and both pipes reached end of file only where
-    # $confirmed is set. Otherwise Test-CrgGitChildQuiescent decides within its
-    # bound, and a child it cannot confirm is raised as uncertain
-    # (CrgUncertainGitChild, its process object undisposed), with the original
-    # failure inside. The marker protects only owners that receive this
-    # exception, directly or as an inner exception, and check for it: the
-    # retention custodies and Save-CrgUncertainCentralOperation
-    # (docs/paired-retention-v1.md). A caller that turns the failure into text
-    # drops it.
-    if ($started -and -not $confirmed -and -not (Test-CrgGitChildQuiescent -Process $process -OutputCopy $copy -ErrorCopy $errorCopy)) {
-      $uncertain = New-Object InvalidOperationException -ArgumentList 'status Git cleanup could not confirm that the child exited and every holder of its output pipes closed them', $failure
-      $uncertain.Data['CrgUncertainGitChild'] = $process
-      throw $uncertain
+    # Keep every unconfirmed process reachable through the exception chain
+    # walked by Save-CrgUncertainCentralOperation, including a started peer
+    # whose pipe setup failed before either copy task was recorded.
+    $cleanupFailure = $null
+    foreach ($child in $children) {
+      if ($child.Started -and -not $child.Confirmed -and -not (Test-CrgGitChildQuiescent -Process $child.Process -OutputCopy $child.Copy -ErrorCopy $child.ErrorCopy)) {
+        $cleanupFailure = [InvalidOperationException]::new('status Git cleanup could not confirm that the child exited and every holder of its output pipes closed them', $failure)
+        $cleanupFailure.Data['CrgUncertainGitChild'] = $child.Process
+        $failure = $cleanupFailure
+      } else {
+        try { $child.Process.Dispose() }
+        catch {
+          $cleanupFailure = [InvalidOperationException]::new('status Git process disposal failed', $failure)
+          $cleanupFailure.Data['CrgGitDisposeFailure'] = $_.Exception
+          $failure = $cleanupFailure
+        }
+      }
     }
-    $process.Dispose()
+    if ($null -ne $cleanupFailure) { throw $cleanupFailure }
   }
 }
 
@@ -256,41 +288,83 @@ function Test-CrgContextUncertainFailure {
 function Get-CrgStatusGitLine {
   param([string[]]$Arguments, [string]$GitExe, [string]$IndexPath)
   $bytes = Invoke-CrgStatusGit -Arguments $Arguments -Maximum 16384 -GitExe $GitExe -IndexPath $IndexPath
+  return ConvertFrom-CrgStatusGitLine -Bytes $bytes
+}
+
+function ConvertFrom-CrgStatusGitLine {
+  param([byte[]]$Bytes)
   $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
   if ($text -cnotmatch '\A[^\r\n]+\r?\n?\z') { throw 'status Git returned other than one complete line' }
   return $text.TrimEnd([char[]]@(13, 10))
 }
 
-function Get-CrgStatusBlob {
+function Get-CrgStatusGitWorktreePaths {
+  param([string]$Root, [string]$GitExe, [switch]$IncludeCommonDir)
+  $arguments = @('-C', $Root, 'rev-parse', '--show-toplevel', '--absolute-git-dir')
+  $pathCount = 2
+  if ($IncludeCommonDir) {
+    # --path-format applies only to subsequent flags. Keep the standalone
+    # path semantics of the worktree root and Git directory queries.
+    $arguments += @('--path-format=absolute', '--git-common-dir')
+    $pathCount++
+  }
+  foreach ($line in (Get-CrgStatusGitLines -Arguments $arguments -Count $pathCount -GitExe $GitExe)) {
+    $line.Replace('/', '\')
+  }
+}
+
+$script:CrgGroupedStatusGitLineMaximum = 16384
+
+function Get-CrgStatusGitLines {
+  param([string[]]$Arguments, [int]$Count, [string]$GitExe)
+  $bytes = Invoke-CrgStatusGit -Arguments $Arguments -Maximum ($Count * $script:CrgGroupedStatusGitLineMaximum) -GitExe $GitExe
+  return ConvertFrom-CrgStatusGitLines -Bytes $bytes -Count $Count
+}
+
+function ConvertFrom-CrgStatusGitLines {
+  param([byte[]]$Bytes, [int]$Count)
+  $utf8 = [Text.UTF8Encoding]::new($false, $true)
+  $text = $utf8.GetString($Bytes)
+  $records = [regex]::Matches($text, '\G[^\r\n]+\r?(?:\n|\z)')
+  if ($records.Count -ne $Count -or ($records[$Count - 1].Index + $records[$Count - 1].Length) -ne $text.Length) { throw 'status Git returned malformed grouped output lines' }
+  foreach ($record in $records) {
+    if ($utf8.GetByteCount($record.Value) -gt $script:CrgGroupedStatusGitLineMaximum) { throw 'status Git output exceeds the requested bound' }
+    $record.Value.TrimEnd([char[]]@(13, 10))
+  }
+}
+
+function Get-CrgStatusBlobRequest {
   param([string[]]$Git, [string]$Commit, [string]$Path, [int]$Maximum, [string]$GitExe)
   $row = Get-CrgStatusGitLine -Arguments (@($Git) + @('ls-tree', '--full-tree', $Commit, '--', $Path)) -GitExe $GitExe
   if ($row -cnotmatch ('\A(100644|100755) blob (?<o>[0-9a-f]{40}|[0-9a-f]{64})\t' + [regex]::Escape($Path) + '\z')) { throw "status document '$Path' is not a regular Git blob" }
   $oid = $Matches['o']
-  $size = Get-CrgStatusGitLine -Arguments (@($Git) + @('cat-file', '-s', $oid)) -GitExe $GitExe
-  if ($size -cnotmatch '\A(0|[1-9][0-9]{0,7})\z' -or [int]$size -gt $Maximum) { throw "status document '$Path' is oversized" }
-  $bytes = Invoke-CrgStatusGit -Arguments (@($Git) + @('cat-file', 'blob', $oid)) -Maximum $Maximum -GitExe $GitExe
-  if ($bytes.Length -ne [int]$size) { throw 'status blob length differs from its object header' }
-  $hash = if ($oid.Length -eq 40) { [Security.Cryptography.SHA1]::Create() } else { [Security.Cryptography.SHA256]::Create() }
-  try {
-    $header = [Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)" + [char]0)
-    $null = $hash.TransformBlock($header, 0, $header.Length, $header, 0)
-    $null = $hash.TransformFinalBlock($bytes, 0, $bytes.Length)
-    if (-not [string]::Equals(([BitConverter]::ToString($hash.Hash) -replace '-', '').ToLowerInvariant(), $oid, [StringComparison]::Ordinal)) { throw 'status blob failed independent Git object verification' }
-  } finally { $hash.Dispose() }
-  return ,([byte[]]$bytes)
+  if ($oid -match '\A0+\z') { throw "status document '$Path' has an invalid Git object identity" }
+  return [pscustomobject]@{ Oid = $oid; Type = 'blob'; Maximum = $Maximum }
+}
+
+function Get-CrgStatusBlob {
+  param([string[]]$Git, [string]$Commit, [string]$Path, [int]$Maximum, [string]$GitExe)
+  $request = Get-CrgStatusBlobRequest @PSBoundParameters
+  $objects = Read-CrgCentralGitObjectBatch -GitExe $GitExe -Prefix $Git -OidWidth $request.Oid.Length -Ordered @($request)
+  return ,([byte[]]$objects[$request.Oid])
+}
+
+function Read-CrgStatusConfiguration {
+  param([string[]]$Git, [string]$Commit, [string]$GitExe)
+  $bytes = Get-CrgStatusBlob -Git $Git -Commit $Commit -Path '.crg-project/project.conf' -Maximum 65536 -GitExe $GitExe
+  return Read-CrgProjectConfigBytes -Bytes $bytes
 }
 
 function Get-CrgCentralProjectStatus {
   [CmdletBinding()]
-  param([Parameter(Mandatory = $true)][string]$TargetRepo, [Parameter(Mandatory = $true)][object]$Context, [string]$GitExe)
+  param([Parameter(Mandatory = $true)][string]$TargetRepo, [Parameter(Mandatory = $true)][object]$Context,
+    [string]$GitExe, [switch]$ForOperation)
   if ($null -eq $Context -or $Context.ReadFile -isnot [scriptblock] -or $Context.Id -cnotmatch '\A[0-9a-f]{64}\z') { throw 'status requires the live launcher context' }
   if ($TargetRepo -cnotmatch '\A[A-Za-z]:\\' -or $TargetRepo.Contains('/')) { throw 'TargetRepo must be a canonical absolute local worktree root' }
   $root = [IO.Path]::GetFullPath($TargetRepo)
   $publicGit = @('-C', $root)
-  $actualRoot = (Get-CrgStatusGitLine -Arguments ($publicGit + @('rev-parse', '--show-toplevel')) -GitExe $GitExe).Replace('/', '\')
+  $actualRoot, $gitDir, $commonDir = Get-CrgStatusGitWorktreePaths -Root $root -GitExe $GitExe -IncludeCommonDir
   if (-not [string]::Equals($actualRoot, $root, [StringComparison]::OrdinalIgnoreCase)) { throw 'TargetRepo is not the actual public worktree root' }
-  $gitDir = (Get-CrgStatusGitLine -Arguments ($publicGit + @('rev-parse', '--absolute-git-dir')) -GitExe $GitExe).Replace('/', '\')
-  $commonDir = (Get-CrgStatusGitLine -Arguments ($publicGit + @('rev-parse', '--path-format=absolute', '--git-common-dir')) -GitExe $GitExe).Replace('/', '\')
   $attachmentFile = & $Context.ReadFile -Path (Join-Path $gitDir 'crg-attachment') -Maximum 16384 -AllowAbsent
   $result = [ordered]@{
     RuntimeStore = $Context.Store; RuntimeRelease = $Context.Id; RuntimeVersion = $Context.Manifest.Version
@@ -301,9 +375,14 @@ function Get-CrgCentralProjectStatus {
   $attachment = Read-CrgAttachmentBytes -Bytes $attachmentFile.Bytes
   Assert-CrgPrivateStorageLocation -PublicRoot $root -PublicGitDir $gitDir -PublicCommonDir $commonDir -PrivateGitDir $attachment.PrivateGitDir
   if (-not [string]::Equals($attachment.RuntimeStore, $Context.Store, [StringComparison]::OrdinalIgnoreCase)) { throw 'attachment selects another central store' }
-  $publicRef = Get-CrgStatusGitLine -Arguments ($publicGit + @('symbolic-ref', '-q', 'HEAD')) -GitExe $GitExe
-  # Ordinal: -ceq/-cne compare by culture and ignore characters such as U+00AD.
-  if (-not [string]::Equals($publicRef, $attachment.PublicRef, [StringComparison]::Ordinal)) { throw 'public branch differs from the recorded private association' }
+  if ($ForOperation) {
+    $publicRef = $attachment.PublicRef
+    Assert-CrgCentralPublicHead -Context $Context -PublicGitDir $gitDir -PublicRef $publicRef
+  } else {
+    $publicRef = Get-CrgStatusGitLine -Arguments ($publicGit + @('symbolic-ref', '-q', 'HEAD')) -GitExe $GitExe
+    # Ordinal: -ceq/-cne compare by culture and ignore characters such as U+00AD.
+    if (-not [string]::Equals($publicRef, $attachment.PublicRef, [StringComparison]::Ordinal)) { throw 'public branch differs from the recorded private association' }
+  }
   $privateGit = @('-C', $root, "--git-dir=$($attachment.PrivateGitDir)", "--work-tree=$root")
   $privateCommon = (Get-CrgStatusGitLine -Arguments ($privateGit + @('rev-parse', '--path-format=absolute', '--git-common-dir')) -GitExe $GitExe).Replace('/', '\')
   if (-not [string]::Equals($privateCommon, $attachment.PrivateGitDir, [StringComparison]::OrdinalIgnoreCase) -or
@@ -312,11 +391,12 @@ function Get-CrgCentralProjectStatus {
     $alternates = & $Context.ReadFile -Path (Join-Path $database 'objects\info\alternates') -Maximum 16384 -AllowAbsent
     if ($alternates.Present -and $alternates.Bytes.Length -gt 0) { throw 'public/private object alternates are unsupported' }
   }
-  $publicCommit = Get-CrgStatusGitLine -Arguments ($publicGit + @('rev-parse', '--verify', "$publicRef^{commit}")) -GitExe $GitExe
-  $privateCommit = Get-CrgStatusGitLine -Arguments ($privateGit + @('rev-parse', '--verify', "$($attachment.PrivateRef)^{commit}")) -GitExe $GitExe
+  $commits = Invoke-CrgStatusGit -Arguments ($publicGit + @('rev-parse', '--verify', "$publicRef^{commit}")) `
+    -PeerArguments ($privateGit + @('rev-parse', '--verify', "$($attachment.PrivateRef)^{commit}")) -Maximum 16384 -GitExe $GitExe
+  $publicCommit = ConvertFrom-CrgStatusGitLine -Bytes $commits[0]
+  $privateCommit = ConvertFrom-CrgStatusGitLine -Bytes $commits[1]
   if ($publicCommit -cnotmatch '\A([0-9a-f]{40}|[0-9a-f]{64})\z' -or $privateCommit -cnotmatch '\A([0-9a-f]{40}|[0-9a-f]{64})\z') { throw 'status commit identity is malformed' }
-  $configBytes = Get-CrgStatusBlob -Git $privateGit -Commit $privateCommit -Path '.crg-project/project.conf' -Maximum 65536 -GitExe $GitExe
-  $config = Read-CrgProjectConfigBytes -Bytes $configBytes
+  if (-not $ForOperation) { $config = Read-CrgStatusConfiguration -Git $privateGit -Commit $privateCommit -GitExe $GitExe }
   $pending = & $Context.ReadFile -Path (Join-Path $gitDir 'crg-handoff') -Maximum 65536 -AllowAbsent
   $pair = & $Context.ReadFile -Path (Join-Path $gitDir 'crg-pair') -Maximum 65536 -AllowAbsent
   $discovery = foreach ($path in @('AGENTS.md', 'CLAUDE.md')) {
@@ -327,7 +407,9 @@ function Get-CrgCentralProjectStatus {
   $result.ProjectId = $attachment.ProjectId
   $result.PublicRef = $publicRef; $result.PublicCommit = $publicCommit
   $result.PrivateGitDir = $privateCommon; $result.PrivateRef = $attachment.PrivateRef; $result.PrivateCommit = $privateCommit
-  $result.Configuration = $config; $result.ConfigurationSource = ('{0}:.crg-project/project.conf' -f $privateCommit)
+  if (-not $ForOperation) {
+    $result.Configuration = $config; $result.ConfigurationSource = ('{0}:.crg-project/project.conf' -f $privateCommit)
+  }
   $result.GoverningState = 'not established by status; private HEAD is not approval'
   $result.PendingHandoff = $pending.Present; $result.CompletedPairRecord = $pair.Present
   $result.Enforcement = if ($pending.Present) { 'pending publication; Resume required' } else { 'metadata inspected; Open validates completed-pair admission' }
@@ -355,10 +437,21 @@ function Invoke-CrgCentralOperation {
   }
 }
 
+function Write-CrgPhaseTiming {
+  param([Diagnostics.Stopwatch]$Timer, [string]$Phase)
+  if ($null -eq $Timer) { return }
+  $Timer.Stop()
+  # Progress and its fallback diagnostic are best effort during publication.
+  try { Write-Host "[crg-timing] phase=$Phase elapsed-ms=$($Timer.ElapsedMilliseconds)" -ErrorAction Stop }
+  catch { try { [Console]::Error.WriteLine("[crg-timing] WARN: timing output for phase '$Phase' failed ($($_.Exception.Message))") } catch { } }
+  $Timer.Restart()
+}
+
 function Invoke-CrgCentralOperationRequest {
   param([string]$TargetRepo, [object]$Operation, [object]$Context)
-  if ($null -eq $Operation -or -not [System.Linq.Enumerable]::Contains([string[]]@('Open', 'Status', 'Stage', 'Commit', 'Resume', 'Attach', 'PushCheck'), [string]$Operation.Name, [System.StringComparer]::Ordinal)) { throw 'central operation is invalid' }
+  if ($null -eq $Operation -or -not [System.Linq.Enumerable]::Contains([string[]]@('Open', 'Status', 'Stage', 'Commit', 'Review', 'ReviewAndCommit', 'Resume', 'Attach', 'PushCheck'), [string]$Operation.Name, [System.StringComparer]::Ordinal)) { throw 'central operation is invalid' }
   $hostAdmission = if ($null -ne $Context.PSObject.Properties['HostAdmission']) { $Context.HostAdmission } else { $null }
+  $phaseTimer = if ($null -ne $hostAdmission -and $Operation.Name -cin @('Open', 'Stage', 'Commit', 'Review', 'ReviewAndCommit')) { [Diagnostics.Stopwatch]::StartNew() }
   if ($Operation.Name -ceq 'Status' -and $null -eq $hostAdmission) { return Get-CrgCentralProjectStatus -TargetRepo $TargetRepo -Context $Context }
   if ($Operation.Name -ceq 'Resume' -and $null -eq $Context.PSObject.Properties['ResumeHandoffSha256']) {
     # Only the release that recorded a handoff resumes it. Releases are not
@@ -374,7 +467,7 @@ function Invoke-CrgCentralOperationRequest {
     try {
       $text = [Text.UTF8Encoding]::new($false, $true).GetString($pending.Bytes)
       $identities = [regex]::Matches($text, '(?m)^runtime-manifest-sha256 ([0-9a-f]{64})$')
-      if ($text -cnotmatch '\Acrg-(?:first-attachment-)?handoff v1\n' -or $identities.Count -ne 1) { throw 'Resume requires a bounded recorded runtime identity' }
+      if ($text -cnotmatch '\A(?:crg-handoff v[12]|crg-first-attachment-handoff v1)\n' -or $identities.Count -ne 1) { throw 'Resume requires a bounded recorded runtime identity' }
       $id = $identities[0].Groups[1].Value
       $sha = [Security.Cryptography.SHA256]::Create()
       try { $handoffDigest = ([BitConverter]::ToString($sha.ComputeHash($pending.Bytes))).Replace('-', '').ToLowerInvariant() }
@@ -383,7 +476,7 @@ function Invoke-CrgCentralOperationRequest {
     if (-not [string]::Equals($id, $Context.Id, [StringComparison]::Ordinal)) { throw 'Resume refuses a pending operation that a release other than the active one recorded' }
     $Context | Add-Member -NotePropertyName ResumeHandoffSha256 -NotePropertyValue $handoffDigest
   }
-  Import-CrgCentralOperationModules -Context $Context
+  Import-CrgCentralOperationModules -Context $Context -OperationName $Operation.Name
   if ($null -ne $hostAdmission) { Install-CrgHostOperationReadGuard -Context $Context }
   if ($Operation.Name -ceq 'Status') {
     $binding = $hostAdmission.Binding
@@ -405,21 +498,32 @@ function Invoke-CrgCentralOperationRequest {
       }
     }
   }
-  if ($Operation.Name -ceq 'Stage') {
-    $prefix = @('-C', $TargetRepo)
-    $actualRoot = (Get-CrgStatusGitLine -Arguments ($prefix + @('rev-parse', '--show-toplevel'))).Replace('/', '\')
+  $ordinaryStageAdmission = $false
+  if ($Operation.Name -ceq 'Stage' -and $null -ne $hostAdmission) {
+    $selectors = $hostAdmission.Binding.Selectors
+    $active = @($selectors | Where-Object { [string]::Equals($_.Name, 'attachment', [StringComparison]::Ordinal) })
+    $pending = @($selectors | Where-Object { [string]::Equals($_.Name, 'pending', [StringComparison]::Ordinal) })
+    $ordinaryStageAdmission = $active.Count -eq 1 -and $pending.Count -eq 1 -and
+      $active[0].Present -is [bool] -and $active[0].Present -and $pending[0].Present -is [bool] -and -not $pending[0].Present
+  }
+  # The ordinary opener rechecks the admitted selectors under its project lock.
+  # A present proposal still needs the preliminary launcher's lifetime read lease.
+  if ($Operation.Name -ceq 'Stage' -and -not $ordinaryStageAdmission) {
+    $actualRoot, $gitDir = Get-CrgStatusGitWorktreePaths -Root $TargetRepo
     if (-not [string]::Equals($actualRoot, $TargetRepo, [StringComparison]::OrdinalIgnoreCase)) { throw 'Stage target is not the actual public worktree root' }
-    $gitDir = (Get-CrgStatusGitLine -Arguments ($prefix + @('rev-parse', '--absolute-git-dir'))).Replace('/', '\')
     $attachment = & $Context.ReadFile -Path (Join-Path $gitDir 'crg-attachment') -Maximum 16384 -AllowAbsent
     $proposal = & $Context.ReadFile -Path (Join-Path $gitDir 'crg-attachment-pending') -Maximum 16384 -AllowAbsent
     if ($attachment.Present -and $proposal.Present -and -not [Linq.Enumerable]::SequenceEqual([byte[]]$attachment.Bytes, [byte[]]$proposal.Bytes)) { throw 'Stage refuses conflicting active and pending attachment records' }
     if (-not $attachment.Present -and $proposal.Present) {
       if ($Operation.All) { throw 'pending attachment staging requires explicit paths; All is unsupported' }
-      return Invoke-CrgCentralPendingAttachmentStage -TargetRepo $TargetRepo -Context $Context -Paths $Operation.Paths
+      return Invoke-CrgCentralPendingAttachmentStage -TargetRepo $TargetRepo -Context $Context -Paths $Operation.Paths -PhaseTimer $phaseTimer
     }
   }
+  if ($Operation.Name -cin @('Review', 'ReviewAndCommit')) {
+    return Invoke-CrgCentralWorktreeReview -TargetRepo $TargetRepo -Context $Context -Request $Operation -PhaseTimer $phaseTimer
+  }
   switch -CaseSensitive ($Operation.Name) {
-    'Commit' { return Invoke-CrgCentralCommit -TargetRepo $TargetRepo -Context $Context -MessageFile $Operation.MessageFile -AuthoringAgent $Operation.AuthoringAgent }
+    'Commit' { return Invoke-CrgCentralCommit -TargetRepo $TargetRepo -Context $Context -MessageFile $Operation.MessageFile -AuthoringAgent $Operation.AuthoringAgent -PhaseTimer $phaseTimer }
     'Attach' { return Invoke-CrgCentralAttach -TargetRepo $TargetRepo -Context $Context -MessageFile $Operation.MessageFile -AuthoringAgent $Operation.AuthoringAgent -PrivateGitDir $Operation.PrivateGitDir }
     'Resume' { return Invoke-CrgCentralResume -TargetRepo $TargetRepo -Context $Context }
   }
@@ -430,14 +534,22 @@ function Invoke-CrgCentralOperationRequest {
       $hookEnvironment = Enter-CrgCentralPushEnvironment -TargetRepo $TargetRepo -Context $Context
       $TargetRepo = $hookEnvironment.Root
     }
-    $owned = Open-CrgPairedProjectOperation -TargetRepo $TargetRepo -Runtime $Context
+    $owned = Open-CrgPairedProjectOperation -TargetRepo $TargetRepo -Runtime $Context -MeasureAdmission:($null -ne $phaseTimer)
     switch -CaseSensitive ($Operation.Name) {
       'Stage' {
-        if ($Operation.All) { return Invoke-CrgPairedStage -Operation $owned -All }
-        return Invoke-CrgPairedStage -Operation $owned -Paths $Operation.Paths
+        if ($null -ne $phaseTimer) { Write-CrgPhaseTiming -Timer $phaseTimer -Phase 'stage.admission' }
+        if ($Operation.All) { Invoke-CrgPairedStage -Operation $owned -All -PhaseTimer $phaseTimer }
+        else { Invoke-CrgPairedStage -Operation $owned -Paths $Operation.Paths -PhaseTimer $phaseTimer }
+        break
       }
-      'PushCheck' { return Invoke-CrgCentralPushCheck -ProjectContext $owned.ProjectContext -OperationLock $owned.OperationLock -InputBytes $Operation.PushInput -RemoteName $Operation.PushRemoteName -RemoteLocation $Operation.PushRemoteLocation }
-      'Open' { return Get-CrgCentralOpenState -Operation $owned }
+      'PushCheck' {
+        Assert-CrgCentralCapturedPrivateConfiguration -ProjectContext $owned.ProjectContext
+        return Invoke-CrgCentralPushCheck -ProjectContext $owned.ProjectContext -OperationLock $owned.OperationLock -InputBytes $Operation.PushInput -RemoteName $Operation.PushRemoteName -RemoteLocation $Operation.PushRemoteLocation
+      }
+      'Open' {
+        Write-CrgPhaseTiming -Timer $phaseTimer -Phase 'open.admission'
+        return Get-CrgCentralOpenState -Operation $owned -PhaseTimer $phaseTimer
+      }
     }
   } catch {
     $publication = @(Get-Command Invoke-CrgCentralCommit -Module central-publication -CommandType Function -ListImported)[0]
@@ -451,6 +563,7 @@ function Invoke-CrgCentralOperationRequest {
       }
     }
   }
+  if ($Operation.Name -ceq 'Stage' -and $null -ne $phaseTimer) { Write-CrgPhaseTiming -Timer $phaseTimer -Phase 'stage.finalization' }
 }
 
 function Enter-CrgCentralPushEnvironment {
@@ -506,13 +619,16 @@ function Enter-CrgCentralPushEnvironment {
 }
 
 function Import-CrgCentralOperationModules {
-  param([object]$Context)
-  foreach ($name in @('private-governance', 'paired-governance', 'paired-tree', 'review-preparation',
+  param([object]$Context, [string]$OperationName)
+  $modules = @('private-governance', 'paired-governance', 'paired-tree', 'review-preparation',
       'project-preparation', 'paired-review-input', 'paired-diff', 'paired-process', 'paired-operation',
       'paired-preparation', 'paired-review-session', 'paired-retention', 'paired-project-operation',
       'paired-git-operation', 'paired-stage', 'paired-state', 'paired-resume-state',
       'first-attachment-context', 'first-attachment-preparation', 'central-guards',
-      'central-attachment', 'central-instructions', 'central-publication', 'central-recovery')) {
+      'central-attachment', 'central-instructions', 'central-publication', 'central-recovery')
+  if ($OperationName -ceq 'ReviewAndCommit') { $modules += 'paired-worktree-objects' }
+  if ($OperationName -cin @('ReviewAndCommit', 'Resume')) { $modules += 'paired-worktree-publication' }
+  foreach ($name in $modules) {
     $relative = 'scripts/' + $name + '.psm1'
     if ($Context.Payloads -isnot [Collections.IDictionary] -or -not [System.Linq.Enumerable]::Contains([string[]]@($Context.Payloads.Keys), [string]$relative, [System.StringComparer]::Ordinal)) { throw "central operation requires release payload '$relative'" }
     $payload = $Context.Payloads[$relative]
@@ -565,20 +681,32 @@ function Install-CrgHostOperationReadGuard {
 }
 
 function Get-CrgCentralOpenState {
-  param([object]$Operation)
+  param([object]$Operation, [Diagnostics.Stopwatch]$PhaseTimer)
   $project = $Operation.ProjectContext; $runtime = $Operation.Runtime
-  $source = Read-CrgCentralPreparationSource -ProjectContext $project -PublicTreeOid $project.Domains.public.ParentTree -PrivateTreeOid $project.Domains.private.ParentTree
+  $source = Get-CrgCentralPreparationSource -ProjectContext $project -PublicTreeOid $project.Domains.public.ParentTree -PrivateTreeOid $project.Domains.private.ParentTree -IncludeInstructions -IncludePrivateEntries
   $template = $runtime.Payloads['scripts/codex/review-prompt-template.md'].Bytes
-  $bytes = New-CrgProjectPreparationBytes -Kind governing -RuntimeSha256 $runtime.Id -ConfigBytes $source.ConfigBytes -ValuesBytes $source.ValuesBytes -ModePresent $source.ModePresent -ModeBytes $source.ModeBytes -TemplateBytes $template
-  $prepared = Read-CrgProjectPreparationBytes -Bytes $bytes -ExpectedKind governing -ExpectedRuntimeSha256 $runtime.Id -TemplateBytes $template
+  $compiler = @(Get-Command New-CrgProjectPreparationBytes -Module project-preparation -CommandType Function -ListImported -ErrorAction Stop)
+  if ($compiler.Count -ne 1 -or -not [string]::Equals($compiler[0].Module.Path, $runtime.Payloads['scripts/project-preparation.psm1'].Path, [StringComparison]::Ordinal)) { throw 'Open requires the retained governing compiler' }
+  $prepared = & $compiler[0].Module {
+    param($RuntimeId, $Source, [byte[]]$Template)
+    Get-CrgProjectPreparation -Kind governing -RuntimeSha256 $RuntimeId -ConfigBytes $Source.ConfigBytes -ValuesBytes $Source.ValuesBytes -ModePresent $Source.ModePresent -ModeBytes $Source.ModeBytes -TemplateBytes $Template
+  } $runtime.Id $source $template
   $mode = if ([string]::Equals($prepared.ModeState, 'valid', [StringComparison]::Ordinal)) { $prepared.Mode.Mode } else { 'shipped' }
-  $discovery = Sync-CrgCentralInstructions -Operation $Operation
+  Write-CrgPhaseTiming -Timer $PhaseTimer -Phase 'open.governing-preparation'
+  $sync = @(Get-Command Sync-CrgCentralInstructions -Module central-instructions -CommandType Function -ListImported -ErrorAction Stop)
+  if ($sync.Count -ne 1 -or -not [string]::Equals($sync[0].Module.Path, $runtime.Payloads['scripts/central-instructions.psm1'].Path, [StringComparison]::Ordinal)) { throw 'Open requires retained instruction materialization' }
+  $discovery = & $sync[0].Module {
+    param($Operation, $OpenSource)
+    Invoke-CrgCentralInstructionSync -Operation $Operation -OpenSource $OpenSource
+  } $Operation $source
   Assert-CrgPairedOperationReads -Owner $Operation.ReadOwner
+  Write-CrgPhaseTiming -Timer $PhaseTimer -Phase 'open.instruction-sync'
   $section = if (@($discovery | Where-Object { [string]::Equals($_.Discovery, 'previous', [StringComparison]::Ordinal) }).Count -gt 0) {
-    'previous; adopt the current section from packaged docs/central-deployment-v1.md in both root instruction files with the next Commit'
+    'previous; adopt the current section from packaged docs/central-deployment-v1.md in both root instruction files with the next reviewed change'
   } else { 'current' }
   return [pscustomobject]@{ Status = 'open'; Root = $project.Root; Runtime = $runtime.Id
     ProjectMode = $mode; ModeState = $prepared.ModeState; Instructions = @($discovery); DiscoverySection = $section
+    WorktreeReview = 'Use -Review with -All or -Paths. Add -Land to publish after approval.'
     PublicCommit = $project.Domains.public.Parent; PrivateCommit = $project.Domains.private.Parent
     CompletedPair = $Operation.PreviousReceipt.ReceiptSha256; Governance = 'preceding-completed-private-state' }
 }
@@ -591,7 +719,7 @@ function Assert-CrgContextAbsolutePath {
 
 # Git for Windows puts its exec directory first on PATH, in forward-slash form,
 # for every program it starts, hooks included; a PATH lookup there returns
-# 'C:/Program Files/Git/mingw64/libexec/git-core\git.exe'. Only that spelling
+# '<Git installation>/mingw64/libexec/git-core\git.exe'. Only that spelling
 # is converted; the strict canonical check still decides.
 function Get-CrgCentralGitExecutable {
   $path = @(Get-Command git.exe -CommandType Application -ErrorAction Stop)[0].Source.Replace('/', '\')
@@ -618,15 +746,21 @@ function Assert-CrgContextIndirection {
   }
 }
 
-function Assert-CrgCentralGitState {
-  param([object]$Context, [string]$PublicGitDir, [string]$PrivateGitDir, [string]$PublicRef)
+function Assert-CrgCentralPublicHead {
+  param([object]$Context, [string]$PublicGitDir, [string]$PublicRef)
   if ($null -eq $Context -or $Context.ReadFile -isnot [scriptblock] -or [string]::IsNullOrEmpty($PublicRef)) { throw 'central Git state requires a retained context and captured public ref' }
-  foreach ($path in @($PublicGitDir, $PrivateGitDir)) { Assert-CrgContextAbsolutePath -Path $path }
+  Assert-CrgContextAbsolutePath -Path $PublicGitDir
   $head = & $Context.ReadFile -Path (Join-Path $PublicGitDir 'HEAD') -Maximum 4096
   if ($null -eq $head -or $head.Present -isnot [bool] -or -not $head.Present -or $head.Bytes -isnot [byte[]]) { throw 'central Git state requires the retained public HEAD' }
   $headText = [Text.UTF8Encoding]::new($false, $true).GetString($head.Bytes)
   if ($headText -cnotmatch '\Aref: ([^\r\n]+)\r?\n?\z') { throw 'central public HEAD must be an exact symbolic ref' }
   if (-not [string]::Equals($Matches[1], $PublicRef, [StringComparison]::Ordinal)) { throw 'central public HEAD differs from the captured branch association' }
+}
+
+function Assert-CrgCentralGitState {
+  param([object]$Context, [string]$PublicGitDir, [string]$PrivateGitDir, [string]$PublicRef)
+  Assert-CrgContextAbsolutePath -Path $PrivateGitDir
+  Assert-CrgCentralPublicHead -Context $Context -PublicGitDir $PublicGitDir -PublicRef $PublicRef
   foreach ($directory in @($PublicGitDir, $PrivateGitDir)) {
     foreach ($leaf in @('MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer')) {
       $record = & $Context.ReadFile -Path (Join-Path $directory $leaf) -Maximum 65536 -AllowAbsent
@@ -641,7 +775,7 @@ function Get-CrgCentralProjectContext {
   if ($null -eq $Context -or $Context.ReadFile -isnot [scriptblock]) { throw 'Git capture requires the live retained launcher context' }
   $gitExe = Get-CrgCentralGitExecutable
   $null = & $Context.ReadFile -Path $gitExe -Maximum 16777216
-  $status = Get-CrgCentralProjectStatus -TargetRepo $TargetRepo -Context $Context -GitExe $gitExe
+  $status = Get-CrgCentralProjectStatus -TargetRepo $TargetRepo -Context $Context -GitExe $gitExe -ForOperation
   if ($status.Attachment -ceq 'absent') { throw 'paired Git capture requires an existing validated attachment' }
   $dotGit = Join-Path $status.PublicRoot '.git'
   if (-not [string]::Equals($dotGit, $status.PublicGitDir, [StringComparison]::OrdinalIgnoreCase)) {
@@ -662,7 +796,7 @@ function Get-CrgCentralProjectContext {
   Assert-CrgContextIndirection -Context $Context -Path (Join-Path $status.PublicGitDir 'commondir') -Base $status.PublicGitDir -Expected $status.PublicCommonDir -AllowAbsent
   Assert-CrgContextIndirection -Context $Context -Path (Join-Path $status.PrivateGitDir 'commondir') -Base $status.PrivateGitDir -Expected $status.PrivateGitDir -AllowAbsent
   Assert-CrgCentralGitState -Context $Context -PublicGitDir $status.PublicGitDir -PrivateGitDir $status.PrivateGitDir -PublicRef $status.PublicRef
-  $domains = [ordered]@{}
+  $captures = [ordered]@{}
   foreach ($name in @('public', 'private')) {
     $directory = $status.PublicGitDir; $common = $status.PublicCommonDir
     $branch = $status.PublicRef; $parent = $status.PublicCommit
@@ -674,21 +808,45 @@ function Get-CrgCentralProjectContext {
     }
     foreach ($path in @($directory, $common, $index)) { Assert-CrgContextAbsolutePath -Path $path }
     $prefix = @("--git-dir=$directory", "--work-tree=$($status.PublicRoot)")
-    $format = Get-CrgStatusGitLine -Arguments ($prefix + @('rev-parse', '--show-object-format')) -GitExe $gitExe
+    # The trailing -- requires both arguments to resolve as revisions even
+    # when a worktree path has the same spelling. Resolve the tree by the
+    # captured parent, independently of the live branch value.
+    $captures[$name] = @{
+      GitDir = $directory; CommonDir = $common; IndexPath = $index; Ref = $branch; Parent = $parent
+      Arguments = $prefix + @('rev-parse', '--path-format=absolute', '--git-common-dir', '--git-path', 'objects', '--show-object-format',
+        '--revs-only', '--no-flags', '--end-of-options', "$branch^{commit}", "$parent^{tree}", '--')
+    }
+  }
+  $recordCount = 5
+  $results = Invoke-CrgStatusGit -Arguments $captures.public.Arguments -PeerArguments $captures.private.Arguments `
+    -Maximum ($recordCount * $script:CrgGroupedStatusGitLineMaximum) -GitExe $gitExe
+  $outputs = @{ public = $results[0]; private = $results[1] }
+  $domains = [ordered]@{}
+  foreach ($name in $captures.Keys) {
+    $capture = $captures[$name]
+    $actualCommon, $objects, $format, $actualParent, $tree = ConvertFrom-CrgStatusGitLines -Bytes $outputs[$name] -Count $recordCount
     if (-not ([string]::Equals($format, 'sha1', [StringComparison]::Ordinal) -or [string]::Equals($format, 'sha256', [StringComparison]::Ordinal))) { throw 'captured Git object format is unsupported' }
     $width = if ([string]::Equals($format, 'sha1', [StringComparison]::Ordinal)) { 40 } else { 64 }
-    if ($parent -cnotmatch ('\A[0-9a-f]{' + $width + '}\z') -or $parent -match '\A0+\z') { throw 'captured parent has the wrong domain object format' }
-    $actualCommon = (Get-CrgStatusGitLine -Arguments ($prefix + @('rev-parse', '--path-format=absolute', '--git-common-dir')) -GitExe $gitExe).Replace('/', '\')
-    $objects = (Get-CrgStatusGitLine -Arguments ($prefix + @('rev-parse', '--path-format=absolute', '--git-path', 'objects')) -GitExe $gitExe).Replace('/', '\')
-    if (-not [string]::Equals($actualCommon, $common, [StringComparison]::OrdinalIgnoreCase) -or
-        -not [string]::Equals($objects, (Join-Path $common 'objects'), [StringComparison]::OrdinalIgnoreCase)) { throw 'captured common/object directory differs from the explicit domain' }
-    $actualParent = Get-CrgStatusGitLine -Arguments ($prefix + @('rev-parse', '--verify', "$branch^{commit}")) -GitExe $gitExe
-    if (-not [string]::Equals($actualParent, $parent, [StringComparison]::Ordinal)) { throw 'paired branch changed during read-only context capture' }
-    $tree = Get-CrgStatusGitLine -Arguments ($prefix + @('rev-parse', '--verify', "$parent^{tree}")) -GitExe $gitExe
+    if ($capture.Parent -cnotmatch ('\A[0-9a-f]{' + $width + '}\z') -or $capture.Parent -match '\A0+\z') { throw 'captured parent has the wrong domain object format' }
+    $actualCommon = $actualCommon.Replace('/', '\')
+    $objects = $objects.Replace('/', '\')
+    if (-not [string]::Equals($actualCommon, $capture.CommonDir, [StringComparison]::OrdinalIgnoreCase) -or
+        -not [string]::Equals($objects, (Join-Path $capture.CommonDir 'objects'), [StringComparison]::OrdinalIgnoreCase)) { throw 'captured common/object directory differs from the explicit domain' }
+    if (-not [string]::Equals($actualParent, $capture.Parent, [StringComparison]::Ordinal)) { throw 'paired branch changed during read-only context capture' }
     if ($tree -cnotmatch ('\A[0-9a-f]{' + $width + '}\z') -or $tree -match '\A0+\z') { throw 'captured parent tree identity is invalid' }
-    $domains[$name] = [pscustomobject]@{ GitDir = $directory; CommonDir = $common; ObjectDir = $objects; IndexPath = $index; Ref = $branch; Parent = $parent; ParentTree = $tree; ObjectFormat = $format }
+    $domains[$name] = [pscustomobject]@{ GitDir = $capture.GitDir; CommonDir = $capture.CommonDir; ObjectDir = $objects; IndexPath = $capture.IndexPath; Ref = $capture.Ref; Parent = $capture.Parent; ParentTree = $tree; ObjectFormat = $format }
   }
   return [pscustomobject]@{ Schema = 1; Runtime = $Context; Root = $status.PublicRoot; FolderBinding = $folderBinding; GitExe = $gitExe; Status = $status; Domains = $domains; ValidationState = 'read-only-captured-context' }
+}
+
+function Assert-CrgCentralCapturedPrivateConfiguration {
+  param([object]$ProjectContext)
+  # Open, Stage and changed Commit already validate this configuration during
+  # governing preparation. Other operations that capture a paired context must
+  # still verify the configuration from the exact admitted private parent.
+  $commit = $ProjectContext.Domains.private.Parent
+  $prefix = Get-CrgContextObjectArguments -ProjectContext $ProjectContext -Domain private -Oid $commit
+  $null = Read-CrgStatusConfiguration -Git $prefix -Commit $commit -GitExe $ProjectContext.GitExe
 }
 
 function Get-CrgContextObjectArguments {
@@ -730,18 +888,43 @@ function Read-CrgCentralBatchStreamByte {
   return $value
 }
 
+function Initialize-CrgBatchObjectNative {
+  if ('CrgBatchObject.NativeV1' -as [type]) { return }
+  Add-Type -ErrorAction Stop -TypeDefinition @'
+namespace CrgBatchObject {
+  using System.IO;
+  using System.Threading.Tasks;
+
+  public static class NativeV1 {
+    public static async Task<bool> ReadBodyAsync(Stream stream, byte[] bytes, int offset) {
+      while (offset < bytes.Length) {
+        int count = await stream.ReadAsync(bytes, offset, bytes.Length - offset).ConfigureAwait(false);
+        if (count == 0) return false;
+        offset += count;
+      }
+      return true;
+    }
+  }
+}
+'@
+}
+
 function Read-CrgCentralBatchStreamBytes {
   param([object]$State, [byte[]]$Destination, [DateTime]$Deadline)
-  $written = 0
-  while ($written -lt $Destination.Length) {
-    Read-CrgCentralBatchStreamFill -State $State -Deadline $Deadline
-    if ($State.Count -eq 0) { throw 'batch object output ended inside object contents' }
-    $available = $State.Count - $State.Offset
-    $take = [Math]::Min($available, $Destination.Length - $written)
-    [Array]::Copy($State.Buffer, $State.Offset, $Destination, $written, $take)
+  $take = [Math]::Min($State.Count - $State.Offset, $Destination.Length)
+  if ($take -gt 0) {
+    [Array]::Copy($State.Buffer, $State.Offset, $Destination, 0, $take)
     $State.Offset += $take
-    $written += $take
   }
+  if ($take -eq $Destination.Length) { return }
+  if ($Deadline -le [DateTime]::UtcNow) { throw 'batch object read timed out' }
+  # Bodies can span many pipe buffers. Keep the same deadline and custody of
+  # the in-flight read while filling the remainder directly into the body.
+  $task = [CrgBatchObject.NativeV1]::ReadBodyAsync($State.Stream, $Destination, $take)
+  $State.Pending = $task
+  $complete = Wait-CrgCentralBatchTask -Task $task -Deadline $Deadline -Failure 'batch object read timed out'
+  $State.Pending = $null
+  if (-not $complete) { throw 'batch object output ended inside object contents' }
 }
 
 function Wait-CrgCentralBatchTask {
@@ -759,17 +942,13 @@ function Read-CrgCentralObjectBatch {
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:public|private)\z', Options = 'None')][string]$Domain,
     [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Requests,
     [long]$MaximumAggregate,
-    [switch]$ValidationOnly)
+    [switch]$ValidationOnly, [switch]$DiscardTreeBytes)
   if ($null -eq $Requests) { throw 'batch object requests are absent' }
   $aggregateBounded = $PSBoundParameters.ContainsKey('MaximumAggregate')
   if ($aggregateBounded -and $MaximumAggregate -lt 0) { throw 'batch object aggregate bound is invalid' }
-  # Objects occupy separate arrays. Only each array's length uses Int32;
-  # a batch has no corresponding aggregate allocation or project-size quota.
-  $objects = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
-  if ($Requests.Count -eq 0) { return ,$objects }
   $specifications = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
   $ordered = New-Object 'System.Collections.Generic.List[object]'
-  $prefix = $null
+  $gitExe = $null; $prefix = $null; $width = 0
   foreach ($request in $Requests) {
     if ($null -eq $request -or $null -eq $request.PSObject.Properties['Oid'] -or
         $null -eq $request.PSObject.Properties['Type'] -or $null -eq $request.PSObject.Properties['Maximum']) {
@@ -779,8 +958,14 @@ function Read-CrgCentralObjectBatch {
     if ($oid -isnot [string] -or $type -isnot [string] -or $maximum -isnot [int] -or
         -not ([string]::Equals($type, 'blob', [StringComparison]::Ordinal) -or [string]::Equals($type, 'tree', [StringComparison]::Ordinal) -or [string]::Equals($type, 'commit', [StringComparison]::Ordinal)) -or
         $maximum -lt 0) { throw 'batch object request has an invalid type or bound' }
-    $arguments = Get-CrgContextObjectArguments -ProjectContext $ProjectContext -Domain $Domain -Oid $oid
-    if ($null -eq $prefix) { $prefix = $arguments }
+    if ($null -eq $prefix) {
+      $prefix = Get-CrgContextObjectArguments -ProjectContext $ProjectContext -Domain $Domain -Oid $oid
+      $gitExe = $ProjectContext.GitExe
+      $width = $oid.Length
+      $oidPattern = '\A[0-9a-f]{' + $width + '}\z'
+    } elseif ($oid -cnotmatch $oidPattern -or $oid -match '\A0+\z') {
+      throw 'requested object identity is not canonical for the selected domain'
+    }
     if ($specifications.ContainsKey($oid)) {
       $prior = $specifications[$oid]
       if (-not [string]::Equals($prior.Type, $type, [StringComparison]::Ordinal)) { throw 'batch object identity has conflicting expected types' }
@@ -791,14 +976,31 @@ function Read-CrgCentralObjectBatch {
     $specifications.Add($oid, $specification)
     $ordered.Add($specification)
   }
-  $quoted = foreach ($argument in (@('--no-pager') + $prefix + @('-c', 'core.fsmonitor=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'cat-file', '--batch'))) {
+  return ,(Read-CrgCentralGitObjectBatch -GitExe $gitExe -Prefix $prefix -OidWidth $width -Ordered $ordered `
+    -AggregateBounded:$aggregateBounded -MaximumAggregate $MaximumAggregate -ValidationOnly:$ValidationOnly -DiscardTreeBytes:$DiscardTreeBytes)
+}
+
+# Initial requests use the selected Git namespace. A continuation consumes each
+# verified object and can return one further request subject to the same bounds.
+function Read-CrgCentralGitObjectBatch {
+  param([string]$GitExe, [string[]]$Prefix, [int]$OidWidth, [System.Collections.IList]$Ordered,
+    [switch]$AggregateBounded, [long]$MaximumAggregate, [switch]$ValidationOnly, [switch]$DiscardTreeBytes,
+    [scriptblock]$NextRequest, [object]$RequestContext)
+  # Objects occupy separate arrays. Only each array's length uses Int32;
+  # a batch has no corresponding aggregate allocation or project-size quota.
+  $objects = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+  if ($Ordered.Count -eq 0) { return ,$objects }
+  Initialize-CrgBatchObjectNative
+  if ($null -ne $NextRequest) { $oidPattern = '\A[0-9a-f]{' + $OidWidth + '}\z' }
+  if ([string]::IsNullOrEmpty($GitExe)) { $GitExe = Get-CrgCentralGitExecutable }
+  $quoted = foreach ($argument in (@('--no-pager') + $Prefix + @('-c', 'core.fsmonitor=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'cat-file', '--batch-command', '--buffer'))) {
     if ($null -eq $argument -or $argument.Contains([char]0)) { throw 'batch object Git argument is invalid' }
     $escaped = [regex]::Replace($argument, '(\\*)"', '$1$1\"')
     $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
     '"' + $escaped + '"'
   }
   $start = New-Object Diagnostics.ProcessStartInfo
-  $start.FileName = $ProjectContext.GitExe; $start.Arguments = $quoted -join ' '
+  $start.FileName = $GitExe; $start.Arguments = $quoted -join ' '
   $start.UseShellExecute = $false; $start.CreateNoWindow = $true
   $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true; $start.RedirectStandardInput = $true
   foreach ($name in @($start.EnvironmentVariables.Keys)) {
@@ -822,42 +1024,72 @@ function Read-CrgCentralObjectBatch {
     if (-not $started) { throw 'batch object Git launch failed' }
     $errorCopy = $process.StandardError.BaseStream.CopyToAsync($errors)
     $state = [pscustomobject]@{ Stream = $process.StandardOutput.BaseStream; Buffer = (New-Object byte[] 65536); Offset = 0; Count = 0; Pending = $null }
+    # Latin-1 preserves every byte value for the printable ASCII check.
+    $headerEncoding = [Text.Encoding]::GetEncoding(28591)
     [long]$aggregate = 0
-    $width = if ([string]::Equals($ProjectContext.Domains[$Domain].ObjectFormat, 'sha1', [StringComparison]::Ordinal)) { 40 } else { 64 }
-    foreach ($specification in $ordered) {
+    $groupEnd = 0
+    for ($index = 0; $index -lt $Ordered.Count; $index++) {
+      $specification = $Ordered[$index]
+      if ($null -ne $NextRequest -and ($null -eq $specification -or
+          $null -eq $specification.PSObject.Properties['Oid'] -or $specification.Oid -isnot [string] -or
+          $specification.Oid -cnotmatch $oidPattern -or $specification.Oid -match '\A0+\z' -or
+          $null -eq $specification.PSObject.Properties['Type'] -or $specification.Type -isnot [string] -or
+          $specification.Type -cnotmatch '\A(?:blob|tree|commit)\z' -or
+          $null -eq $specification.PSObject.Properties['Maximum'] -or $specification.Maximum -isnot [int] -or
+          $specification.Maximum -lt 0)) { throw 'dependent batch object request has an invalid identity, type or bound' }
       $deadline = [DateTime]::UtcNow.AddSeconds(10)
-      $query = [Text.Encoding]::ASCII.GetBytes($specification.Oid + "`n")
-      $write = $process.StandardInput.BaseStream.WriteAsync($query, 0, $query.Length)
-      $null = Wait-CrgCentralBatchTask -Task $write -Deadline $deadline -Failure 'batch object query write timed out'
-      $flush = $process.StandardInput.BaseStream.FlushAsync()
-      $null = Wait-CrgCentralBatchTask -Task $flush -Deadline $deadline -Failure 'batch object query flush timed out'
-      $headerBytes = New-Object 'System.Collections.Generic.List[byte]'
-      while ($true) {
-        $value = Read-CrgCentralBatchStreamByte -State $state -Deadline $deadline
-        if ($value -eq 10) { break }
-        if ($headerBytes.Count -ge 255 -or $value -lt 32 -or $value -gt 126) { throw 'batch object header is unbounded or non-ASCII' }
-        $headerBytes.Add($value)
+      if ($index -eq $groupEnd) {
+        # Git waits for flush before executing any queued command. Complete the
+        # bounded input group before reading so neither pipe blocks the other.
+        $groupEnd = if ($null -eq $NextRequest) { [Math]::Min($Ordered.Count, $index + 32) } else { $index + 1 }
+        $commands = [Text.StringBuilder]::new()
+        for ($requestIndex = $index; $requestIndex -lt $groupEnd; $requestIndex++) {
+          [void]$commands.Append('contents ').Append($Ordered[$requestIndex].Oid).Append([char]10)
+        }
+        [void]$commands.Append("flush`n")
+        $query = [Text.Encoding]::ASCII.GetBytes($commands.ToString())
+        $write = $process.StandardInput.BaseStream.WriteAsync($query, 0, $query.Length)
+        $null = Wait-CrgCentralBatchTask -Task $write -Deadline $deadline -Failure 'batch object query write timed out'
+        $flush = $process.StandardInput.BaseStream.FlushAsync()
+        $null = Wait-CrgCentralBatchTask -Task $flush -Deadline $deadline -Failure 'batch object query flush timed out'
       }
-      $header = [Text.Encoding]::ASCII.GetString($headerBytes.ToArray())
-      if ($header -cnotmatch ('\A([0-9a-f]{' + $width + '}) (blob|tree|commit) (0|[1-9][0-9]{0,9})\z')) {
+      $header = ''
+      while ($true) {
+        Read-CrgCentralBatchStreamFill -State $state -Deadline $deadline
+        if ($state.Count -eq 0) { throw 'batch object output ended before a complete record' }
+        $end = [Array]::IndexOf($state.Buffer, [byte]10, $state.Offset, ($state.Count - $state.Offset))
+        if ($end -lt 0) { $end = $state.Count }
+        $length = $end - $state.Offset
+        if ($header.Length + $length -gt 255) { throw 'batch object header is unbounded or non-ASCII' }
+        $header += $headerEncoding.GetString($state.Buffer, $state.Offset, $length)
+        if ($header -cmatch '[^\x20-\x7e]') { throw 'batch object header is unbounded or non-ASCII' }
+        $state.Offset = $end
+        if ($end -lt $state.Count) { $state.Offset++; break }
+      }
+      if ($header -cnotmatch ('\A([0-9a-f]{' + $OidWidth + '}) (blob|tree|commit) (0|[1-9][0-9]{0,9})\z')) {
         throw 'batch object header reports a missing or malformed object'
       }
       $actualOid = [string]$Matches[1]; $actualType = [string]$Matches[2]; $size = [long]$Matches[3]
-      if ($actualOid -cne $specification.Oid -or $actualType -cne $specification.Type) { throw 'batch object header differs from the requested identity or type' }
+      if (-not [string]::Equals($actualOid, $specification.Oid, [StringComparison]::Ordinal) -or
+          -not [string]::Equals($actualType, $specification.Type, [StringComparison]::Ordinal)) { throw 'batch object header differs from the requested identity or type' }
       if ($size -gt $specification.Maximum) { throw 'batch object exceeds its per-object byte bound' }
       $aggregate += $size
-      if ($aggregateBounded -and $aggregate -gt $MaximumAggregate) { throw 'batch object contents exceed the aggregate byte bound' }
+      if ($AggregateBounded -and $aggregate -gt $MaximumAggregate) { throw 'batch object contents exceed the aggregate byte bound' }
       $bytes = New-Object byte[] ([int]$size)
       Read-CrgCentralBatchStreamBytes -State $state -Destination $bytes -Deadline $deadline
       if ((Read-CrgCentralBatchStreamByte -State $state -Deadline $deadline) -ne 10) { throw 'batch object contents lack the required record terminator' }
-      $hash = if ([string]::Equals($ProjectContext.Domains[$Domain].ObjectFormat, 'sha1', [StringComparison]::Ordinal)) { [Security.Cryptography.SHA1]::Create() } else { [Security.Cryptography.SHA256]::Create() }
+      $hash = if ($OidWidth -eq 40) { [Security.Cryptography.SHA1]::Create() } else { [Security.Cryptography.SHA256]::Create() }
       try {
         $objectHeader = [Text.Encoding]::ASCII.GetBytes($actualType + ' ' + $size.ToString([Globalization.CultureInfo]::InvariantCulture) + [char]0)
         $null = $hash.TransformBlock($objectHeader, 0, $objectHeader.Length, $null, 0)
-        $null = $hash.TransformFinalBlock($bytes, 0, $bytes.Length)
+        $null = $hash.TransformBlock($bytes, 0, $bytes.Length, $null, 0)
+        $null = $hash.TransformFinalBlock([byte[]]@(), 0, 0)
         if (-not [string]::Equals(([BitConverter]::ToString($hash.Hash)).Replace('-', '').ToLowerInvariant(), $actualOid, [StringComparison]::Ordinal)) { throw 'batch object failed independent raw identity verification' }
       } finally { $hash.Dispose() }
-      if ($ValidationOnly) { $bytes = $null }
+      if ($null -ne $NextRequest) {
+        $next = & $NextRequest $RequestContext $specification $bytes
+        if ($null -ne $next) { $null = $Ordered.Add($next) }
+      } elseif ($ValidationOnly -or ($DiscardTreeBytes -and [StringComparer]::Ordinal.Equals($actualType, 'tree'))) { $bytes = $null }
       else { $objects.Add($actualOid, $bytes) }
     }
     $process.StandardInput.Close()
@@ -888,18 +1120,67 @@ function Read-CrgCentralObjectBatch {
   }
 }
 
+function Read-CrgCentralTreeListingBytes {
+  param([object]$ProjectContext, [string]$Domain, [string]$TreeOid, [switch]$AuthenticatedRoot)
+  $prefix = Get-CrgContextObjectArguments -ProjectContext $ProjectContext -Domain $Domain -Oid $TreeOid
+  # Git also lists commits and tags. A caller completing the type check
+  # separately must verify the exact literal OID in the same domain.
+  if (-not $AuthenticatedRoot -and
+      -not [string]::Equals((Get-CrgStatusGitLine -Arguments ($prefix + @('cat-file', '-t', $TreeOid)) -GitExe $ProjectContext.GitExe), 'tree', [StringComparison]::Ordinal)) { throw 'requested tree identity is not a Git tree' }
+  $bytes = Invoke-CrgStatusGit -Arguments ($prefix + @('ls-tree', '--full-tree', '-r', '-t', '-z', $TreeOid)) -Maximum 16777216 -GitExe $ProjectContext.GitExe
+  return ,$bytes
+}
+
+function Read-CrgCentralPairedTreeListings {
+  param([object]$ProjectContext, [string]$PublicTree, [string]$PrivateTree)
+  $public = Get-CrgContextObjectArguments -ProjectContext $ProjectContext -Domain public -Oid $PublicTree
+  $private = Get-CrgContextObjectArguments -ProjectContext $ProjectContext -Domain private -Oid $PrivateTree
+  $types = Invoke-CrgStatusGit -Arguments ($public + @('cat-file', '-t', $PublicTree)) -PeerArguments ($private + @('cat-file', '-t', $PrivateTree)) -Maximum 16384 -GitExe $ProjectContext.GitExe
+  foreach ($type in $types) {
+    if (-not [StringComparer]::Ordinal.Equals((ConvertFrom-CrgStatusGitLine -Bytes $type), 'tree')) { throw 'requested tree identity is not a Git tree' }
+  }
+  $list = @('ls-tree', '--full-tree', '-r', '-t', '-z')
+  $bytes = Invoke-CrgStatusGit -Arguments ($public + $list + $PublicTree) -PeerArguments ($private + $list + $PrivateTree) -Maximum 16777216 -GitExe $ProjectContext.GitExe
+  return @{ public = $bytes[0]; private = $bytes[1] }
+}
+
+function Get-CrgCentralTreeReader {
+  $commands = @(Get-Command -Name Read-CrgGitTreeBytes -Module paired-tree -CommandType Function -ListImported -ErrorAction SilentlyContinue)
+  if ($commands.Count -ne 1) { throw 'tree capture requires the already imported retained paired-tree reader' }
+  return $commands[0]
+}
+
+function Read-CrgCentralTreeCapture {
+  [CmdletBinding()]
+  param([Parameter(Mandatory = $true)][object]$ProjectContext,
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:public|private)\z', Options = 'None')][string]$Domain,
+    [Parameter(Mandatory = $true)][string]$TreeOid, [switch]$AuthenticatedRoot)
+  $readTree = Get-CrgCentralTreeReader
+  $bytes = Read-CrgCentralTreeListingBytes @PSBoundParameters
+  $entries = & $readTree -Bytes $bytes -ObjectFormat $ProjectContext.Domains[$Domain].ObjectFormat
+  return [pscustomobject]@{ Domain = $Domain; TreeOid = $TreeOid; Bytes = [byte[]]$bytes; Entries = $entries }
+}
+
+function Assert-CrgCentralDiffTreeRoots {
+  param([object]$ProjectContext, [string]$Domain, [string]$ParentTree, [string]$CandidateTree)
+  $prefix = Get-CrgContextObjectArguments -ProjectContext $ProjectContext -Domain $Domain -Oid $ParentTree
+  $null = Get-CrgContextObjectArguments -ProjectContext $ProjectContext -Domain $Domain -Oid $CandidateTree
+  $arguments = $prefix + @('rev-parse', '--revs-only', '--no-flags', '--end-of-options',
+    "$ParentTree^{tree}", "$CandidateTree^{tree}", '--')
+  $parent, $candidate = Get-CrgStatusGitLines -Arguments $arguments -Count 2 -GitExe $ProjectContext.GitExe
+  # Git can peel commits and tags to trees. Each result must retain the
+  # literal identity supplied by the caller.
+  if (-not [string]::Equals($parent, $ParentTree, [StringComparison]::Ordinal) -or
+      -not [string]::Equals($candidate, $CandidateTree, [StringComparison]::Ordinal)) { throw 'requested tree identity is not a Git tree' }
+}
+
 function Read-CrgCentralTreeBytes {
   [CmdletBinding()]
   param([Parameter(Mandatory = $true)][object]$ProjectContext,
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:public|private)\z', Options = 'None')][string]$Domain,
     [Parameter(Mandatory = $true)][string]$TreeOid)
-  $prefix = Get-CrgContextObjectArguments -ProjectContext $ProjectContext -Domain $Domain -Oid $TreeOid
-  if (-not [string]::Equals((Get-CrgStatusGitLine -Arguments ($prefix + @('cat-file', '-t', $TreeOid)) -GitExe $ProjectContext.GitExe), 'tree', [StringComparison]::Ordinal)) { throw 'requested tree identity is not a Git tree' }
-  $commands = @(Get-Command -Name Read-CrgGitTreeBytes -Module paired-tree -CommandType Function -ListImported -ErrorAction SilentlyContinue)
-  if ($commands.Count -ne 1) { throw 'tree capture requires the already imported retained paired-tree reader' }
-  $bytes = Invoke-CrgStatusGit -Arguments ($prefix + @('ls-tree', '--full-tree', '-r', '-t', '-z', $TreeOid)) -Maximum 16777216 -GitExe $ProjectContext.GitExe
-  $null = & $commands[0] -Bytes $bytes -ObjectFormat $ProjectContext.Domains[$Domain].ObjectFormat
-  return ,([byte[]]$bytes)
+  $capture = Read-CrgCentralTreeCapture @PSBoundParameters
+  return ,$capture.Bytes
 }
 
 function Read-CrgCentralBlobBytes {
@@ -919,47 +1200,132 @@ function Read-CrgCentralPreparationSource {
   [CmdletBinding()]
   param([Parameter(Mandatory = $true)][object]$ProjectContext,
     [Parameter(Mandatory = $true)][string]$PublicTreeOid,
-    [Parameter(Mandatory = $true)][string]$PrivateTreeOid)
-  $parsers = @{}
-  foreach ($item in @(
-    @{ Name = 'Read-CrgGitTreeBytes'; Module = 'paired-tree' },
-    @{ Name = 'Read-CrgProjectConfigBytes'; Module = 'private-governance' }
-  )) {
-    $commands = @(Get-Command -Name $item.Name -Module $item.Module -CommandType Function -ListImported -ErrorAction SilentlyContinue)
-    if ($commands.Count -ne 1) { throw "preparation source requires the retained '$($item.Name)' parser" }
-    $parsers[$item.Name] = $commands[0]
-  }
-  $publicBytes = Read-CrgCentralTreeBytes -ProjectContext $ProjectContext -Domain public -TreeOid $PublicTreeOid
-  $privateBytes = Read-CrgCentralTreeBytes -ProjectContext $ProjectContext -Domain private -TreeOid $PrivateTreeOid
+    [Parameter(Mandatory = $true)][string]$PrivateTreeOid,
+    [switch]$IncludePrivateEntries, [switch]$IncludePublicEntries)
+  return Get-CrgCentralPreparationSource @PSBoundParameters
+}
+
+function Get-CrgCentralPreparationSource {
+  param([object]$ProjectContext, [string]$PublicTreeOid, [string]$PrivateTreeOid,
+    [switch]$IncludePrivateEntries, [switch]$IncludeInstructions, [switch]$IncludePublicEntries)
+  $readTree = Get-CrgCentralTreeReader
+  $trees = Read-CrgCentralPairedTreeListings -ProjectContext $ProjectContext -PublicTree $PublicTreeOid -PrivateTree $PrivateTreeOid
   $entries = @{}
-  $entries.public = & $parsers['Read-CrgGitTreeBytes'] -Bytes $publicBytes -ObjectFormat $ProjectContext.Domains.public.ObjectFormat
-  $entries.private = & $parsers['Read-CrgGitTreeBytes'] -Bytes $privateBytes -ObjectFormat $ProjectContext.Domains.private.ObjectFormat
+  foreach ($domain in @('public', 'private')) {
+    $entries[$domain] = & $readTree -Bytes $trees[$domain] -ObjectFormat $ProjectContext.Domains[$domain].ObjectFormat
+  }
+  $source = New-CrgCentralPreparationSource -ProjectContext $ProjectContext -PublicTreeOid $PublicTreeOid -PrivateTreeOid $PrivateTreeOid -Trees $trees -Entries $entries -IncludeInstructions:$IncludeInstructions
+  if ($IncludePrivateEntries) { Add-Member -InputObject $source -NotePropertyName PrivateEntries -NotePropertyValue $entries.private }
+  if ($IncludePublicEntries) { Add-Member -InputObject $source -NotePropertyName PublicEntries -NotePropertyValue $entries.public }
+  return $source
+}
+
+function Read-CrgCentralIndexedPreparationSource {
+  param([object]$ProjectContext, [System.Collections.IDictionary]$Indexes,
+    [System.Collections.IDictionary]$TreeCaptures, [System.Collections.IDictionary]$VerifiedPrivateBlobs,
+    [switch]$WorktreeCandidate)
+  if ($null -eq $Indexes -or $Indexes.Count -ne 2) { throw 'candidate preparation requires both captured index trees' }
+  $validatedState = if ($WorktreeCandidate) { 'worktree-index-tree' } else { 'copied-index-tree' }
+  $trees = @{}
+  $entries = if ($null -ne $TreeCaptures) { @{} }
+  foreach ($domain in @('public', 'private')) {
+    $index = $Indexes[$domain]
+    if ($null -eq $index -or -not [string]::Equals($index.Domain, $domain, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($index.ValidationState, $validatedState, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($index.IndexPath, $ProjectContext.Domains[$domain].IndexPath, [StringComparison]::Ordinal) -or
+        $index.TreeBytes -isnot [byte[]] -or $index.TreeBytes.Length -gt 16777216) { throw "candidate preparation has no valid captured $domain index tree" }
+    $null = Get-CrgContextObjectArguments -ProjectContext $ProjectContext -Domain $domain -Oid $index.TreeOid
+    if ($null -ne $entries) {
+      $capture = $TreeCaptures[$domain]
+      if ($null -eq $capture -or -not [StringComparer]::Ordinal.Equals($capture.Domain, $domain) -or
+          -not [StringComparer]::Ordinal.Equals($capture.TreeOid, $index.TreeOid) -or
+          $capture.Entries -isnot [object[]] -or $capture.Bytes -isnot [byte[]] -or
+          (-not [object]::ReferenceEquals($capture.Bytes, $index.TreeBytes) -and
+           -not [Linq.Enumerable]::SequenceEqual([byte[]]$capture.Bytes, [byte[]]$index.TreeBytes))) {
+        throw "candidate preparation capture differs from the held $domain index listing"
+      }
+      $entries[$domain] = $capture.Entries
+    }
+    # Keep preparation independent of the listing retained for the copied index.
+    $trees[$domain] = [byte[]]$index.TreeBytes.Clone()
+  }
+  return New-CrgCentralPreparationSource -ProjectContext $ProjectContext -PublicTreeOid $Indexes.public.TreeOid -PrivateTreeOid $Indexes.private.TreeOid -Trees $trees -Entries $entries -VerifiedPrivateBlobs $VerifiedPrivateBlobs
+}
+
+function New-CrgCentralPreparationSource {
+  param([object]$ProjectContext, [string]$PublicTreeOid, [string]$PrivateTreeOid,
+    [System.Collections.IDictionary]$Trees, [System.Collections.IDictionary]$Entries,
+    [System.Collections.IDictionary]$VerifiedPrivateBlobs, [switch]$IncludeInstructions)
+  if ($null -eq $Trees -or $Trees.public -isnot [byte[]] -or $Trees.private -isnot [byte[]]) {
+    throw 'preparation source requires both verified tree listings'
+  }
+  if ($null -eq $Entries) {
+    $parseTree = @(Get-Command -Name Read-CrgGitTreeBytes -Module paired-tree -CommandType Function -ListImported -ErrorAction SilentlyContinue)
+    if ($parseTree.Count -ne 1) { throw 'preparation source requires the retained tree parser' }
+    $Entries = @{}
+    foreach ($domain in @('public', 'private')) {
+      $Entries[$domain] = & $parseTree[0] -Bytes $Trees[$domain] -ObjectFormat $ProjectContext.Domains[$domain].ObjectFormat
+    }
+  } elseif (-not $Entries.Contains('public') -or -not $Entries.Contains('private')) {
+    throw 'preparation source requires parsed entries for both trees'
+  }
+  $parseConfig = @(Get-Command -Name Read-CrgProjectConfigBytes -Module private-governance -CommandType Function -ListImported -ErrorAction SilentlyContinue)
+  if ($parseConfig.Count -ne 1) { throw 'preparation source requires the retained project configuration parser' }
   $sources = @{}
-  foreach ($item in @(
+  $items = @(
     @{ Name = 'Config'; Path = '.crg-project/project.conf'; Maximum = 65536; Optional = $false },
     @{ Name = 'Values'; Path = 'CROSS-REVIEW-VALUES.md'; Maximum = 262144; Optional = $false },
     @{ Name = 'Mode'; Path = 'PROJECT-MODE.md'; Maximum = 16777216; Optional = $true }
-  )) {
-    $matches = @($entries.private | Where-Object { [string]::Equals($_.Path, $item.Path, [StringComparison]::Ordinal) })
-    if ($matches.Count -eq 0 -and $item.Optional) {
-      $sources[$item.Name] = [pscustomobject]@{ Present = $false; Bytes = [byte[]]@(); Entry = $null }
-      continue
+  )
+  if ($IncludeInstructions) {
+    foreach ($name in @('AGENTS.md', 'CLAUDE.md')) {
+      $items += @{ Name = $name; Path = $name; Maximum = 16777216; Optional = $false }
     }
-    if ($matches.Count -ne 1 -or -not ([string]::Equals($matches[0].Mode, '100644', [StringComparison]::Ordinal) -or [string]::Equals($matches[0].Mode, '100755', [StringComparison]::Ordinal)) -or
-        -not [string]::Equals($matches[0].Type, 'blob', [StringComparison]::Ordinal)) { throw "private preparation source '$($item.Path)' must be a regular blob" }
-    $bytes = Read-CrgCentralBlobBytes -ProjectContext $ProjectContext -Domain private -BlobOid $matches[0].Oid -Maximum $item.Maximum
-    $sources[$item.Name] = [pscustomobject]@{ Present = $true; Bytes = $bytes; Entry = $matches[0] }
   }
-  $config = & $parsers['Read-CrgProjectConfigBytes'] -Bytes $sources.Config.Bytes
+  $requests = @(
+    foreach ($item in $items) {
+      $matches = @($entries.private | Where-Object { [string]::Equals($_.Path, $item.Path, [StringComparison]::Ordinal) })
+      if ($matches.Count -eq 0 -and $item.Optional) {
+        $sources[$item.Name] = [pscustomobject]@{ Present = $false; Bytes = [byte[]]@(); Entry = $null }
+        continue
+      }
+      if ($matches.Count -ne 1 -or -not ([string]::Equals($matches[0].Mode, '100644', [StringComparison]::Ordinal) -or [string]::Equals($matches[0].Mode, '100755', [StringComparison]::Ordinal)) -or
+          -not [string]::Equals($matches[0].Type, 'blob', [StringComparison]::Ordinal)) { throw "private preparation source '$($item.Path)' must be a regular blob" }
+      $sources[$item.Name] = [pscustomobject]@{ Present = $true; Bytes = $null; Entry = $matches[0] }
+      [pscustomobject]@{ Name = $item.Name; Oid = $matches[0].Oid; Type = 'blob'; Maximum = $item.Maximum }
+    }
+  )
+  # The caller can reuse private blobs authenticated for this exact tree.
+  # Enforce the narrower preparation-source bounds even for verified blobs.
+  $blobs = $VerifiedPrivateBlobs
+  if ($null -eq $blobs) { $blobs = Read-CrgCentralObjectBatch -ProjectContext $ProjectContext -Domain private -Requests $requests }
+  $assigned = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+  foreach ($request in $requests) {
+    $bytes = $blobs[$request.Oid]
+    if ($bytes -isnot [byte[]] -or $bytes.Length -gt $request.Maximum) { throw "preparation source '$($request.Name)' is absent or exceeds its byte bound" }
+    # Keep each source independent of equal-OID sources and of the retained context.
+    if ($null -ne $VerifiedPrivateBlobs -or -not $assigned.Add($request.Oid)) { $bytes = [byte[]]$bytes.Clone() }
+    $sources[$request.Name].Bytes = $bytes
+  }
+  $config = & $parseConfig[0] -Bytes $sources.Config.Bytes
+  $roleEntries = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+  foreach ($role in $config.Roles) { $roleEntries.Add($role.Path, [Collections.Generic.List[object]]::new()) }
+  if ($roleEntries.Count -gt 0) {
+    foreach ($domain in @('public', 'private')) {
+      foreach ($entry in $entries[$domain]) {
+        $candidates = $null
+        if ($roleEntries.TryGetValue($entry.Path, [ref]$candidates)) { $candidates.Add([pscustomobject]@{ Domain = $domain; Entry = $entry }) }
+      }
+    }
+  }
   $roles = New-Object 'System.Collections.Generic.List[object]'
   foreach ($role in $config.Roles) {
     $bindings = @()
-    foreach ($domain in @('public', 'private')) {
-      foreach ($entry in @($entries[$domain] | Where-Object { [string]::Equals($_.Path, $role.Path, [StringComparison]::Ordinal) })) {
-        if (-not ([string]::Equals($entry.Mode, '100644', [StringComparison]::Ordinal) -or [string]::Equals($entry.Mode, '100755', [StringComparison]::Ordinal)) -or
-            -not [string]::Equals($entry.Type, 'blob', [StringComparison]::Ordinal)) { throw "document role '$($role.Path)' is not a regular blob in the $domain tree" }
-        $bindings += [pscustomobject]@{ Domain = $domain; Path = $entry.Path; Mode = $entry.Mode; Oid = $entry.Oid }
-      }
+    foreach ($match in $roleEntries[$role.Path]) {
+      $entry = $match.Entry; $domain = $match.Domain
+      if (-not ([string]::Equals($entry.Mode, '100644', [StringComparison]::Ordinal) -or [string]::Equals($entry.Mode, '100755', [StringComparison]::Ordinal)) -or
+          -not [string]::Equals($entry.Type, 'blob', [StringComparison]::Ordinal)) { throw "document role '$($role.Path)' is not a regular blob in the $domain tree" }
+      $bindings += [pscustomobject]@{ Domain = $domain; Path = $entry.Path; Mode = $entry.Mode; Oid = $entry.Oid }
     }
     # A tree holds a path once, so two bindings are one leaf in each domain. Only
     # the gate writes the private database, so the private leaf is the reviewed
@@ -975,7 +1341,7 @@ function Read-CrgCentralPreparationSource {
   # Keep ownership validation with the caller's independently selected versions.
   return [pscustomobject]@{
     PublicTreeOid = $PublicTreeOid; PrivateTreeOid = $PrivateTreeOid
-    PublicTreeBytes = $publicBytes; PrivateTreeBytes = $privateBytes
+    PublicTreeBytes = $Trees.public; PrivateTreeBytes = $Trees.private
     Config = $config; ConfigBytes = $sources.Config.Bytes; ValuesBytes = $sources.Values.Bytes
     ModePresent = $sources.Mode.Present; ModeBytes = $sources.Mode.Bytes
     Sources = $sources; RoleBindings = $roles.ToArray(); ValidationState = 'captured-preparation-source'; ReadyForReview = $false
@@ -986,6 +1352,29 @@ function Get-CrgCentralIndexTree {
   [CmdletBinding()]
   param([Parameter(Mandatory = $true)][object]$ProjectContext,
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:public|private)\z', Options = 'None')][string]$Domain)
+  $index = Get-CrgCentralCopiedIndexIdentity @PSBoundParameters
+  Complete-CrgCentralIndexTreeCapture -Index $index -Capture (Read-CrgCentralTreeCapture -ProjectContext $ProjectContext -Domain $Domain -TreeOid $index.TreeOid)
+  return $index
+}
+
+function Complete-CrgCentralIndexTreeCapture {
+  param([object]$Index, [object]$Capture, [switch]$CopyBytes, [switch]$WorktreeCandidate)
+  $identityState = if ($WorktreeCandidate) { 'worktree-index-identity' } else { 'copied-index-identity' }
+  if ($null -eq $Index -or $null -eq $Capture -or
+      -not [StringComparer]::Ordinal.Equals($Index.ValidationState, $identityState) -or
+      -not [StringComparer]::Ordinal.Equals($Index.Domain, $Capture.Domain) -or
+      -not [StringComparer]::Ordinal.Equals($Index.TreeOid, $Capture.TreeOid) -or
+      $Capture.Bytes -isnot [byte[]] -or $Capture.Bytes.Length -gt 16777216) {
+    throw 'candidate index tree does not match its captured listing'
+  }
+  # Equal parent and candidate trees can share the capture, while the index
+  # record and governing source must own independent copies.
+  $Index.TreeBytes = if ($CopyBytes) { ,([byte[]]$Capture.Bytes.Clone()) } else { ,$Capture.Bytes }
+  $Index.ValidationState = if ($WorktreeCandidate) { 'worktree-index-tree' } else { 'copied-index-tree' }
+}
+
+function Get-CrgCentralCopiedIndexIdentity {
+  param([object]$ProjectContext, [string]$Domain)
   $prefix = Get-CrgContextObjectArguments -ProjectContext $ProjectContext -Domain $Domain -Oid $ProjectContext.Domains[$Domain].ParentTree
   if ($ProjectContext.Runtime.ReadFile -isnot [scriptblock]) { throw 'index capture requires the live retained launcher callback' }
   $selected = $ProjectContext.Domains[$Domain]
@@ -996,6 +1385,10 @@ function Get-CrgCentralIndexTree {
   $index = & $ProjectContext.Runtime.ReadFile -Path $expectedIndex -Maximum 67108864
   if (-not $index.Present -or $index.Bytes -isnot [byte[]]) { throw 'selected index did not provide a retained byte buffer' }
   $arguments = $prefix + @('-c', 'core.fsmonitor=false')
+  # Keep the native probe even for bytes without a link extension. Git can
+  # report an all-zero backing path when effective core.splitIndex is enabled
+  # on a plain index (observed 2026-12-06). A byte scan alone would skip the
+  # original backing-file check in that case.
   $sharedBytes = Invoke-CrgStatusGit -Arguments ($arguments + @('rev-parse', '--path-format=absolute', '--shared-index-path')) -Maximum 16384 -GitExe $ProjectContext.GitExe -IndexPath $expectedIndex
   $sharedText = [Text.UTF8Encoding]::new($false, $true).GetString($sharedBytes)
   $shared = $null; $sharedPath = ''
@@ -1021,12 +1414,28 @@ function Get-CrgCentralIndexTree {
     # GIT_OPTIONAL_LOCKS does not prevent either (2026-09-06 review finding).
     # Only the private owned copy receives those index operations. The explicit
     # hookless file sentinel applies solely to this capture child, never commits.
-    # A copied split index still locates shared writeback/expiry in real GIT_DIR
-    # (2026-09-06 merge review). Git's documented 100 threshold forbids that write.
+    # A copied split index still uses real GIT_DIR for shared-index writes.
+    # The threshold suppresses creation and expiry driven by split-index size.
     $copyArguments = $arguments + @('-c', "core.hooksPath=$($copy.HooksPath)", '-c', 'splitIndex.maxPercentChange=100')
-    $copySharedBytes = Invoke-CrgStatusGit -Arguments ($copyArguments + @('rev-parse', '--path-format=absolute', '--shared-index-path')) -Maximum 16384 -GitExe $ProjectContext.GitExe -IndexPath $copy.IndexPath
-    $copySharedText = [Text.UTF8Encoding]::new($false, $true).GetString($copySharedBytes).TrimEnd([char[]]@(13, 10)).Replace('/', '\')
-    if (-not [string]::Equals($copySharedText, $sharedPath, [StringComparison]::Ordinal)) { throw 'copied index resolves a different split-index backing path' }
+    # Every on-disk split index contains the literal 'link' extension signature.
+    # A match elsewhere (for example in a filename) keeps the native path check.
+    $checkCopyPath = $sharedPath.Length -gt 0
+    $latin1 = [Text.Encoding]::GetEncoding(28591)
+    $chunkSize = 32768
+    for ($offset = 0; -not $checkCopyPath -and $offset -lt $index.Bytes.Length; $offset += $chunkSize) {
+      # Include the next three bytes for signatures crossing a chunk boundary.
+      $count = [Math]::Min($chunkSize + 3, $index.Bytes.Length - $offset)
+      $checkCopyPath = $latin1.GetString($index.Bytes, $offset, $count).IndexOf('link', [StringComparison]::Ordinal) -ge 0
+    }
+    if ($checkCopyPath) {
+      $copySharedBytes = Invoke-CrgStatusGit -Arguments ($copyArguments + @('rev-parse', '--path-format=absolute', '--shared-index-path')) -Maximum 16384 -GitExe $ProjectContext.GitExe -IndexPath $copy.IndexPath
+      $copySharedText = [Text.UTF8Encoding]::new($false, $true).GetString($copySharedBytes).TrimEnd([char[]]@(13, 10)).Replace('/', '\')
+      if (-not [string]::Equals($copySharedText, $sharedPath, [StringComparison]::Ordinal)) { throw 'copied index resolves a different split-index backing path' }
+    } else {
+      # Repository configuration can enable split indexes after the source probe.
+      # Keep write-tree from creating a shared backing file for this plain copy.
+      $copyArguments += @('-c', 'core.splitIndex=false')
+    }
     $tree = Get-CrgStatusGitLine -Arguments ($copyArguments + @('write-tree')) -GitExe $ProjectContext.GitExe -IndexPath $copy.IndexPath
   } catch {
     $failure = $_.Exception
@@ -1046,7 +1455,7 @@ function Get-CrgCentralIndexTree {
       }
     }
   }
-  $treeBytes = Read-CrgCentralTreeBytes -ProjectContext $ProjectContext -Domain $Domain -TreeOid $tree
+  $null = Get-CrgContextObjectArguments -ProjectContext $ProjectContext -Domain $Domain -Oid $tree
   $sha = [Security.Cryptography.SHA256]::Create()
   try {
     $indexSha = ([BitConverter]::ToString($sha.ComputeHash($index.Bytes))).Replace('-', '').ToLowerInvariant()
@@ -1055,7 +1464,7 @@ function Get-CrgCentralIndexTree {
   return [pscustomobject]@{
     Domain = $Domain; IndexPath = $expectedIndex; IndexSha256 = $indexSha
     SharedIndexPath = $sharedPath; SharedIndexSha256 = $sharedSha
-    TreeOid = $tree; TreeBytes = $treeBytes; ValidationState = 'copied-index-tree'; ReadyForReview = $false
+    TreeOid = $tree; TreeBytes = $null; ValidationState = 'copied-index-identity'; ReadyForReview = $false
   }
 }
 
@@ -1068,7 +1477,6 @@ function Read-CrgCentralCommitLogBytes {
   $bounds = & $getHistoryBounds[0]
   $parent = $ProjectContext.Domains[$Domain].Parent
   $prefix = Get-CrgContextObjectArguments -ProjectContext $ProjectContext -Domain $Domain -Oid $parent
-  if (-not [string]::Equals((Get-CrgStatusGitLine -Arguments ($prefix + @('cat-file', '-t', $parent)) -GitExe $ProjectContext.GitExe), 'commit', [StringComparison]::Ordinal)) { throw 'history capture parent is not a commit object' }
   # Message bytes cannot delimit history records. Capture object identities
   # separately, then length-frame raw objects without pretty-format recoding.
   $newControl = @(Get-Command -Name New-CrgPairedIndexCopy -Module paired-diff -CommandType Function -ListImported -ErrorAction SilentlyContinue)
@@ -1086,6 +1494,8 @@ function Read-CrgCentralCommitLogBytes {
     $text = [Text.Encoding]::ASCII.GetString($ids)
     if ($text -cnotmatch ('\A(?:[0-9a-f]{' + $width + '}\n){1,' + $bounds.DomainCommitCount + '}\z')) { throw 'history capture did not return a bounded canonical commit list' }
     $shas = @($text.Substring(0, $text.Length - 1) -split "`n", 0)
+    # rev-list can peel tags. Require the exact parent here, then authenticate
+    # the parent and ancestors as commits in the raw object batch.
     if ($shas[0] -cne $parent) { throw 'history capture does not begin at the captured parent' }
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     $requests = @(foreach ($sha in $shas) {
@@ -1150,4 +1560,4 @@ function Write-CrgCentralPrivateMessageBlob {
   return $oid
 }
 
-Export-ModuleMember -Function Invoke-CrgCentralOperation, Get-CrgCentralProjectContext, Read-CrgCentralObjectBatch, Read-CrgCentralTreeBytes, Read-CrgCentralBlobBytes, Read-CrgCentralPreparationSource, Get-CrgCentralIndexTree, Read-CrgCentralCommitLogBytes, Write-CrgCentralPrivateMessageBlob
+Export-ModuleMember -Function Invoke-CrgCentralOperation, Write-CrgPhaseTiming, Get-CrgCentralProjectContext, Read-CrgCentralObjectBatch, Read-CrgCentralTreeBytes, Read-CrgCentralBlobBytes, Read-CrgCentralPreparationSource, Get-CrgCentralIndexTree, Read-CrgCentralCommitLogBytes, Write-CrgCentralPrivateMessageBlob

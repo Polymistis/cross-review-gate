@@ -85,7 +85,7 @@ single record:
 or one or more records of this exact form:
 
 ```markdown
-- `docs/deferred-scope.md`
+- `docs/project-backlog.md`
 - `docs/another-project-register.md`
 ```
 
@@ -127,9 +127,9 @@ body is the corresponding values body byte-for-byte. In the review prompt,
 that rendered project text cannot make content a change leaves as it was a
 finding (the prompt's "Scope of a finding"), so retained project text that
 asks for such findings has no effect on that content. Re-rendering the same
-inputs therefore produces identical bytes. Preparation separately replaces the
-document-role and code unit-test policy bodies under the conditions in
-`docs/project-preparation-v1.md`; both bodies lie outside every slot.
+inputs therefore produces identical bytes. Preparation applies the separate
+document-role, code unit-test and scoped capture policies outside the slots as
+specified in `docs/project-preparation-v1.md`.
 
 After assembly, the output is reparsed. The output must retain the exact
 required slot set, and every slot body must equal the selected value bytes.

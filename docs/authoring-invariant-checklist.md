@@ -194,7 +194,7 @@ session memory recurs in the next session.
 
 ## Operational rules (bind the rounds, not the code)
 
-- **Resource checkpoint**: follow `docs/resource-efficiency.md` before repeating
+- **Resource checkpoint**: identify the cause and reduce repeated work before retrying
   an operation identified as wasteful or unexpectedly slow. A reported delay is
   a diagnostic trigger, not permission to normalize the same expensive path.
   Check existing evidence, expected scope and remaining work before spending

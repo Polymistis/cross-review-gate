@@ -5,13 +5,7 @@ current lifecycle stage. The declaration is review configuration. It is
 not a work permit, a task allowlist, a branch gate, or an authorization
 channel.
 
-The original Phase B implementation landed at main
-`f166118f8eea`, followed by this repository's first `mode: stabilizing`
-declaration at `0a7f147`. That implementation treated declaration
-transitions as operator-sanctioned, isolated acts and tied activation to
-gate-component attestation. The current doctrine supersedes those
-mechanisms. Git history remains the record of the original design and
-delivery; the rules below are the current contract.
+The current doctrine supersedes the earlier declaration-transition and component-attestation rules.
 
 ## 1. Purpose and non-purpose
 

@@ -1,10 +1,6 @@
 # Port reconciliation contract (migration P1)
 
-The design contract governing every slice of the 2026-08 upstream migration
-(`docs/migration-plan-2026-08.md`). It precedes every code slice, per the
-source project's design-before-code ruling. Every slice conforms to this
-contract; a slice that needs to deviate stops and amends this document first,
-as its own docs round.
+This contract describes the historical port of the review gate into a reusable package.
 
 ## Contract
 
@@ -19,16 +15,9 @@ mechanisms receive correctness review, not adversarial hardening against a
 local actor who could delete the artifact outright — the calibration the
 source project's severity contract already encodes.
 
-**Namespace.** The complete rename mapping — every slice uses exactly this
-table, nothing renames by wildcard:
-
-| source name | package name |
-|---|---|
-| `SC_SKIP_REVIEW` | `CROSS_REVIEW_SKIP` |
-| `SC_SKIP_AUTHOR_LINT` | `CROSS_REVIEW_SKIP_AUTHOR_LINT` |
-| `SC_COMMIT_REVIEW_EFFORT` | `CROSS_REVIEW_COMMIT_EFFORT` |
-| `SC_REVIEW_PASSES` | `CROSS_REVIEW_PASSES` |
-| `SC_ALLOW_MASTER_MUTATION` | project-only — guards a machine-local hook outside this package's scope; retained project-side, no package counterpart |
+**Namespace.** The package defines `CROSS_REVIEW_SKIP`,
+`CROSS_REVIEW_SKIP_AUTHOR_LINT`, `CROSS_REVIEW_COMMIT_EFFORT` and
+`CROSS_REVIEW_PASSES`. Consumer-local hooks remain outside the package.
 
 `REVIEW_BACKEND` is package-owned, unprefixed, and unchanged. A rename lands
 with BOTH sides of each env handshake in the same slice; a half-renamed

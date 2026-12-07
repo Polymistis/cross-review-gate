@@ -4,12 +4,12 @@
 # The marked region is byte-buffer-only.
 $script:CrgUtf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
 $script:CrgUtf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$script:CrgDormantAuthorityBytes = $script:CrgUtf8NoBom.GetBytes("- No authority documents. SCOPED capture is dormant.`n")
 
 function Compare-CrgInstallValueBytes {
   param([AllowNull()][AllowEmptyCollection()][byte[]]$Left, [AllowNull()][AllowEmptyCollection()][byte[]]$Right)
   if ($null -eq $Left -or $null -eq $Right -or $Left.Length -ne $Right.Length) { return $false }
-  for ($i = 0; $i -lt $Left.Length; $i++) { if ($Left[$i] -ne $Right[$i]) { return $false } }
-  return $true
+  return [System.Linq.Enumerable]::SequenceEqual($Left, $Right)
 }
 
 function Copy-CrgInstallValueByteRange {
@@ -27,30 +27,31 @@ function Read-CrgInstallValueRecords {
   if ($Bytes.Length -eq 0 -or $Bytes.Length -gt $MaxBytes) { throw "$Label must contain 1 through $MaxBytes bytes" }
   if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) { throw "$Label has a UTF-8 BOM" }
   if ($Bytes[$Bytes.Length - 1] -ne 0x0A) { throw "$Label must end with LF" }
-  foreach ($value in $Bytes) {
-    if ($value -eq 0x0D) { throw "$Label contains CR" }
-    if (($value -lt 0x20 -and $value -ne 0x09 -and $value -ne 0x0A) -or $value -eq 0x7F) { throw "$Label contains a prohibited control byte" }
+  # Latin-1 preserves byte order and values even when UTF-8 validation will fail.
+  $control = [regex]::Match([Text.Encoding]::GetEncoding(28591).GetString($Bytes), '[\x00-\x08\x0B-\x1F\x7F]')
+  if ($control.Success) {
+    if ($control.Value[0] -eq [char]0x0D) { throw "$Label contains CR" }
+    throw "$Label contains a prohibited control byte"
   }
   try { $null = $script:CrgUtf8Strict.GetString($Bytes) }
   catch { throw "$Label is not strict UTF-8 without a BOM" }
 
   $records = New-Object 'System.Collections.Generic.List[object]'
   $start = 0
-  for ($i = 0; $i -lt $Bytes.Length; $i++) {
-    if ($Bytes[$i] -ne 0x0A) { continue }
-    [byte[]]$lineBytes = Copy-CrgInstallValueByteRange -Bytes $Bytes -Offset $start -Count ($i - $start)
-    try { $lineText = $script:CrgUtf8Strict.GetString($lineBytes) }
+  while ($start -lt $Bytes.Length) {
+    $end = [Array]::IndexOf($Bytes, [byte]0x0A, $start)
+    $length = $end - $start
+    try { $lineText = $script:CrgUtf8Strict.GetString($Bytes, $start, $length) }
     catch { throw "$Label contains an invalid UTF-8 record" }
-    $records.Add([pscustomobject]@{ Start = $start; Length = $i - $start; EndExclusive = $i + 1; Text = $lineText }) | Out-Null
-    $start = $i + 1
+    $records.Add([pscustomobject]@{ Start = $start; Length = $length; EndExclusive = $end + 1; Text = $lineText })
+    $start = $end + 1
   }
   return $records.ToArray()
 }
 
 function Assert-CrgScopedAuthorityBody {
   param([Parameter(Mandatory = $true)][byte[]]$Bytes)
-  $sentinel = $script:CrgUtf8NoBom.GetBytes("- No authority documents. SCOPED capture is dormant.`n")
-  if (Compare-CrgInstallValueBytes -Left $Bytes -Right $sentinel) { return }
+  if (Compare-CrgInstallValueBytes -Left $Bytes -Right $script:CrgDormantAuthorityBytes) { return }
   $records = Read-CrgInstallValueRecords -Bytes $Bytes -MaxBytes 65536 -Label 'scoped-authority body'
   $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
   foreach ($record in $records) {
@@ -113,23 +114,11 @@ function Assert-CrgNoReservedProjectPlaceholder {
     [Parameter(Mandatory = $true)][AllowEmptyCollection()][byte[]]$Bytes,
     [Parameter(Mandatory = $true)][string]$Label
   )
-  for ($i = 0; $i -le $Bytes.Length - 9; $i++) {
-    $word = @(0x52,0x45,0x50,0x4C,0x41,0x43,0x45)
-    $matches = $true
-    for ($j = 0; $j -lt $word.Count; $j++) {
-      $actual = $Bytes[$i + $j]
-      if ($actual -ge 0x61 -and $actual -le 0x7A) { $actual = $actual - 0x20 }
-      if ($actual -ne $word[$j]) { $matches = $false; break }
-    }
-    if (-not $matches) { continue }
-    $at = $i + 7
-    $separatorCount = 0
-    while ($at -lt $Bytes.Length -and $Bytes[$at] -in @(0x20, 0x2D, 0x5F)) { $separatorCount++; $at++ }
-    if ($separatorCount -eq 0 -or $at + 1 -ge $Bytes.Length) { continue }
-    $m = $Bytes[$at]; $e = $Bytes[$at + 1]
-    if ($m -ge 0x61 -and $m -le 0x7A) { $m = $m - 0x20 }
-    if ($e -ge 0x61 -and $e -le 0x7A) { $e = $e - 0x20 }
-    if ($m -eq 0x4D -and $e -eq 0x45) { throw "$Label contains an unresolved project placeholder" }
+  # Latin-1 preserves each raw byte. Explicit ASCII cases keep the reserved
+  # word independent of Unicode case folding.
+  $text = [Text.Encoding]::GetEncoding(28591).GetString($Bytes)
+  if ([regex]::IsMatch($text, '[Rr][Ee][Pp][Ll][Aa][Cc][Ee][ _-]+[Mm][Ee]')) {
+    throw "$Label contains an unresolved project placeholder"
   }
 }
 
@@ -295,7 +284,7 @@ function Get-CrgPreparationUnitTestLayout {
 function Get-CrgProjectPreparation {
   param([string]$Kind, [string]$RuntimeSha256, [AllowNull()][byte[]]$ConfigBytes,
     [AllowNull()][byte[]]$ValuesBytes, [bool]$ModePresent, [AllowNull()][byte[]]$ModeBytes,
-    [AllowNull()][byte[]]$TemplateBytes)
+    [AllowNull()][byte[]]$TemplateBytes, [object]$MatchingPreparation)
   # Ordinal: -ceq/-cne/-cin compare by culture and ignore characters such as U+00AD.
   if (-not ([string]::Equals($Kind, 'governing', [StringComparison]::Ordinal) -or [string]::Equals($Kind, 'candidate', [StringComparison]::Ordinal)) -or $RuntimeSha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'project preparation kind or runtime binding is invalid' }
   foreach ($item in @(
@@ -319,12 +308,75 @@ function Get-CrgProjectPreparation {
     $modeState = if ($mode.Ok) { 'valid' } else { 'fallback' }
     $modeDigest = Get-CrgPreparationDigest -Bytes $modeCopy
   }
+  $configDigest = Get-CrgPreparationDigest -Bytes $configCopy
+  $valuesDigest = Get-CrgPreparationDigest -Bytes $valuesCopy
+  $templateDigest = Get-CrgPreparationDigest -Bytes $TemplateBytes
+  if ($null -eq $MatchingPreparation) {
+    $rendered = Get-CrgRenderedPreparationPolicy -Config $config -Values $values -ModeState $modeState -Mode $mode -TemplateBytes $TemplateBytes
+    $roles = $rendered.RolesBytes; $prompt = $rendered.PromptBytes
+  } else {
+    if (-not [string]::Equals($MatchingPreparation.Kind, 'governing', [StringComparison]::Ordinal) -or
+        -not [string]::Equals($MatchingPreparation.RuntimeSha256, $RuntimeSha256, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($MatchingPreparation.ConfigSha256, $configDigest, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($MatchingPreparation.ValuesSha256, $valuesDigest, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($MatchingPreparation.ModeState, $modeState, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($MatchingPreparation.ModeSha256, $modeDigest, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($MatchingPreparation.TemplateSha256, $templateDigest, [StringComparison]::Ordinal)) {
+      throw 'retained governing render differs from the current project preparation inputs'
+    }
+    $roles = [byte[]]$MatchingPreparation.RolesBytes.Clone()
+    $prompt = [byte[]]$MatchingPreparation.PromptBytes.Clone()
+  }
+  $rolesDigest = Get-CrgPreparationDigest -Bytes $roles
+  $promptDigest = Get-CrgPreparationDigest -Bytes $prompt
+  if ($null -ne $MatchingPreparation -and
+      (-not [string]::Equals($MatchingPreparation.RolesSha256, $rolesDigest, [StringComparison]::Ordinal) -or
+       -not [string]::Equals($MatchingPreparation.PromptSha256, $promptDigest, [StringComparison]::Ordinal))) {
+    throw 'retained governing render buffers differ from their verified digests'
+  }
+  return [pscustomobject]@{
+    Kind = $Kind; RuntimeSha256 = $RuntimeSha256
+    ConfigBytes = $configCopy; ValuesBytes = $valuesCopy; ModeBytes = $modeCopy
+    RolesBytes = $roles; PromptBytes = $prompt; Config = $config; Values = $values
+    ModePresent = $ModePresent; ModeState = $modeState; Mode = $mode
+    ConfigSha256 = $configDigest; ValuesSha256 = $valuesDigest; ModeSha256 = $modeDigest
+    TemplateSha256 = $templateDigest; RolesSha256 = $rolesDigest; PromptSha256 = $promptDigest
+  }
+}
+
+function Select-CrgScopedCaptureTemplate {
+  param([byte[]]$TemplateBytes, [byte[]]$AuthorityBytes)
+  # Only the release template owns these boundaries. Project values can quote
+  # marker text and must never select a range of reviewer instructions.
+  $text = $script:CrgUtf8Strict.GetString($TemplateBytes)
+  $markers = [regex]::Matches($text, '(?m)^<!-- crg-scoped-capture-policy[^\n]*\n')
+  if ($markers.Count -ne 2 -or
+      -not [StringComparer]::Ordinal.Equals($markers[0].Value, "<!-- crg-scoped-capture-policy v1 BEGIN -->`n") -or
+      -not [StringComparer]::Ordinal.Equals($markers[1].Value, "<!-- crg-scoped-capture-policy v1 END -->`n")) {
+    throw 'scoped capture policy requires one ordered pair of exact boundaries'
+  }
+  $start = $markers[0].Index + $markers[0].Length
+  $body = $text.Substring($start, $markers[1].Index - $start)
+  $tail = $text.Substring($markers[1].Index + $markers[1].Length)
+  if (-not $tail.StartsWith("<!-- crg-render-slot v1 scoped-authority BEGIN -->`n", [StringComparison]::Ordinal) -or
+      [regex]::IsMatch($body, '(?m)^<!-- crg-')) {
+    throw 'scoped capture policy must immediately precede the authority slot and contain no other policy or slot boundary'
+  }
+  if (Compare-CrgInstallValueBytes -Left $AuthorityBytes -Right $script:CrgDormantAuthorityBytes) {
+    $body = "Omit the SCOPED: marker from every finding. Report each finding at the applicable severity and in the applicable category.`n`n"
+  }
+  return ,($script:CrgUtf8NoBom.GetBytes($text.Substring(0, $markers[0].Index) + $body + $tail))
+}
+
+function Get-CrgRenderedPreparationPolicy {
+  param([object]$Config, [object]$Values, [string]$ModeState, [object]$Mode, [byte[]]$TemplateBytes)
   $roleLines = @('crg-project-roles v1')
   foreach ($role in $config.Roles) { $roleLines += 'role ' + $role.Path + ' | ' + $role.Description }
   $roles = $script:CrgUtf8NoBom.GetBytes(($roleLines -join "`n") + "`n")
   if ($roles.Length -gt 262144) { throw 'rendered project roles exceed the byte bound' }
   $null = Get-CrgPreparationRoleLayout -Bytes $TemplateBytes
   $null = Get-CrgPreparationUnitTestLayout -Bytes $TemplateBytes
+  $TemplateBytes = Select-CrgScopedCaptureTemplate -TemplateBytes $TemplateBytes -AuthorityBytes $values.Blocks['scoped-authority']
   $prompt = Invoke-CrgInstallValueRender -Values $values -TemplateBytes $TemplateBytes -Target 'review-prompt'
   $layout = Get-CrgPreparationRoleLayout -Bytes $prompt
   if ($config.Roles.Count -gt 0) {
@@ -406,22 +458,13 @@ function Get-CrgProjectPreparation {
     $null = Get-CrgPreparationUnitTestLayout -Bytes $prompt
     $null = Get-CrgRenderSlotLayout -Bytes $prompt -Target 'review-prompt' -FinalOutput
   }
-  return [pscustomobject]@{
-    Kind = $Kind; RuntimeSha256 = $RuntimeSha256
-    ConfigBytes = $configCopy; ValuesBytes = $valuesCopy; ModeBytes = $modeCopy
-    RolesBytes = $roles; PromptBytes = $prompt; Config = $config; Values = $values
-    ModePresent = $ModePresent; ModeState = $modeState; Mode = $mode
-    ConfigSha256 = (Get-CrgPreparationDigest -Bytes $configCopy)
-    ValuesSha256 = (Get-CrgPreparationDigest -Bytes $valuesCopy); ModeSha256 = $modeDigest
-    TemplateSha256 = (Get-CrgPreparationDigest -Bytes $TemplateBytes)
-    RolesSha256 = (Get-CrgPreparationDigest -Bytes $roles); PromptSha256 = (Get-CrgPreparationDigest -Bytes $prompt)
-  }
+  return [pscustomobject]@{ RolesBytes = $roles; PromptBytes = $prompt }
 }
 
 function ConvertTo-CrgProjectPreparationBytes {
-  param([object]$Preparation)
+  param([object]$Preparation, [string]$Kind = $Preparation.Kind)
   $p = $Preparation
-  $header = @('crg-project-preparation v1', ('kind ' + $p.Kind), ('runtime-sha256 ' + $p.RuntimeSha256),
+  $header = @('crg-project-preparation v1', ('kind ' + $Kind), ('runtime-sha256 ' + $p.RuntimeSha256),
     ('config-sha256 ' + $p.ConfigSha256), ('values-sha256 ' + $p.ValuesSha256), ('mode-state ' + $p.ModeState),
     ('mode-sha256 ' + $p.ModeSha256), ('template-sha256 ' + $p.TemplateSha256),
     ('roles-sha256 ' + $p.RolesSha256), ('prompt-sha256 ' + $p.PromptSha256))
@@ -502,6 +545,28 @@ function Read-CrgProjectPreparationBytes {
   return $preparation
 }
 
+function Read-CrgPairedCandidatePreparation {
+  param([byte[]]$Bytes, [object]$Governing, [byte[]]$TemplateBytes)
+  # Governing was authenticated against this same runtime and template in the current read.
+  # An exact candidate encoding also binds malformed mode bytes, presence, and every derived output.
+  $canonical = ConvertTo-CrgProjectPreparationBytes -Preparation $Governing -Kind candidate
+  if ($null -eq $Bytes -or $Bytes.Length -ne $canonical.Length -or -not [Linq.Enumerable]::SequenceEqual($Bytes, $canonical)) {
+    return Read-CrgProjectPreparationBytes -Bytes $Bytes -ExpectedKind candidate -ExpectedRuntimeSha256 $Governing.RuntimeSha256 -TemplateBytes $TemplateBytes
+  }
+  $governingBytes = ConvertTo-CrgProjectPreparationBytes -Preparation $Governing
+  if (-not [string]::Equals($Governing.PreparationSha256, (Get-CrgPreparationDigest -Bytes $governingBytes), [StringComparison]::Ordinal)) {
+    throw 'retained governing preparation differs from the authenticated encoding'
+  }
+  $candidate = Get-CrgProjectPreparation -Kind candidate -RuntimeSha256 $Governing.RuntimeSha256 -ConfigBytes $Governing.ConfigBytes -ValuesBytes $Governing.ValuesBytes -ModePresent $Governing.ModePresent -ModeBytes $Governing.ModeBytes -TemplateBytes $TemplateBytes -MatchingPreparation $Governing
+  $candidate | Add-Member -NotePropertyName PreparationSha256 -NotePropertyValue (Get-CrgPreparationDigest -Bytes $canonical)
+  return $candidate
+}
+
+function Assert-CrgPairedModeGoverningRef {
+  param([string]$GoverningRef)
+  if ($GoverningRef -cnotmatch '\A([0-9a-f]{40}|[0-9a-f]{64})\z' -or $GoverningRef -match '\A0+\z') { throw 'paired mode requires a concrete governing private commit' }
+}
+
 function New-CrgPairedModeBlockBytes {
   [CmdletBinding()]
   param([Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][byte[]]$GoverningBytes,
@@ -509,9 +574,14 @@ function New-CrgPairedModeBlockBytes {
     [Parameter(Mandatory = $true)][string]$ExpectedRuntimeSha256,
     [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][byte[]]$TemplateBytes,
     [Parameter(Mandatory = $true)][string]$GoverningRef)
-  if ($GoverningRef -cnotmatch '\A([0-9a-f]{40}|[0-9a-f]{64})\z' -or $GoverningRef -match '\A0+\z') { throw 'paired mode requires a concrete governing private commit' }
+  Assert-CrgPairedModeGoverningRef -GoverningRef $GoverningRef
   $governing = Read-CrgProjectPreparationBytes -Bytes $GoverningBytes -ExpectedKind governing -ExpectedRuntimeSha256 $ExpectedRuntimeSha256 -TemplateBytes $TemplateBytes
-  $candidate = Read-CrgProjectPreparationBytes -Bytes $CandidateBytes -ExpectedKind candidate -ExpectedRuntimeSha256 $ExpectedRuntimeSha256 -TemplateBytes $TemplateBytes
+  $candidate = Read-CrgPairedCandidatePreparation -Bytes $CandidateBytes -Governing $governing -TemplateBytes $TemplateBytes
+  return ,(Format-CrgPairedModeBlockBytes -Governing $governing -Candidate $candidate -GoverningRef $GoverningRef)
+}
+
+function Format-CrgPairedModeBlockBytes {
+  param([object]$Governing, [object]$Candidate, [string]$GoverningRef)
   $fields = @{ State = $governing.ModeState; GoverningRef = $GoverningRef; CandidateState = ''; CandidateDetail = '' }
   if ($governing.ModeState -ceq 'valid') {
     $fields.State = 'governing'; $fields.Mode = $governing.Mode.Mode
@@ -574,8 +644,13 @@ function New-CrgFirstAttachmentModeBlockBytes {
     [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][byte[]]$CandidateBytes,
     [Parameter(Mandatory = $true)][string]$ExpectedRuntimeSha256,
     [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][byte[]]$TemplateBytes)
-  $null = Read-CrgBootstrapProjectPreparationBytes -Bytes $GoverningBytes -ExpectedRuntimeSha256 $ExpectedRuntimeSha256 -TemplateBytes $TemplateBytes
-  $candidate = Read-CrgProjectPreparationBytes -Bytes $CandidateBytes -ExpectedKind candidate -ExpectedRuntimeSha256 $ExpectedRuntimeSha256 -TemplateBytes $TemplateBytes
+  $governing = Read-CrgBootstrapProjectPreparationBytes -Bytes $GoverningBytes -ExpectedRuntimeSha256 $ExpectedRuntimeSha256 -TemplateBytes $TemplateBytes
+  $candidate = Read-CrgPairedCandidatePreparation -Bytes $CandidateBytes -Governing $governing -TemplateBytes $TemplateBytes
+  return ,(Format-CrgFirstAttachmentModeBlockBytes -Candidate $candidate -ExpectedRuntimeSha256 $ExpectedRuntimeSha256)
+}
+
+function Format-CrgFirstAttachmentModeBlockBytes {
+  param([object]$Candidate, [string]$ExpectedRuntimeSha256)
   $fields = @{ State = 'absent'; CandidateState = 'absent'; CandidateDetail = '' }
   if ($candidate.ModePresent) {
     if ($candidate.ModeState -ceq 'valid') { $fields.CandidateState = 'valid'; $fields.CandidateDetail = "mode=$($candidate.Mode.Mode)" }

@@ -8,7 +8,7 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File bootstrap.ps1 -PublishRuntime -RuntimeStore <store> -SourceRoot <source-root> -ApprovedSourceCommit <oid>
 #   powershell -NoProfile -ExecutionPolicy Bypass -File bootstrap.ps1 -PublishRuntime -RuntimeStore <store> -ReleasePackage <release-dir> -ApprovedManifestSha256 <sha256>
 #   powershell -NoProfile -ExecutionPolicy Bypass -File bootstrap.ps1 -InstallRuntimeLauncher -RuntimeStore <store> -ReleaseId <release-id>
-#   powershell -NoProfile -ExecutionPolicy Bypass -File bootstrap.ps1 -ActivateRuntime -RuntimeStore <store> -ReleaseId <release-id>
+#   powershell -NoProfile -ExecutionPolicy Bypass -File bootstrap.ps1 -ActivateRuntime -RuntimeStore <store> -ReleaseId <release-id> -ExpectedActiveReleaseId <prior-release-id|absent>
 
 [CmdletBinding()]
 param(
@@ -40,7 +40,9 @@ param(
 
   [Parameter(Mandatory = $true, ParameterSetName = 'ActivateRuntime')]
   [Parameter(Mandatory = $true, ParameterSetName = 'InstallRuntimeLauncher')]
-  [string]$ReleaseId
+  [string]$ReleaseId,
+  [Parameter(Mandatory = $true, ParameterSetName = 'ActivateRuntime')]
+  [string]$ExpectedActiveReleaseId
 )
 
 $ErrorActionPreference = 'Stop'
@@ -453,6 +455,9 @@ function Get-CrgCurrentFileList {
     @{ Src = 'scripts/shared/author-lint.ps1';            Dst = 'scripts/shared/author-lint.ps1' },
     @{ Src = 'scripts/codex/review-prompt-template.md';  Dst = 'scripts/codex/review-prompt-template.md' },
     @{ Src = 'scripts/claude/auto-review.ps1';           Dst = 'scripts/claude/auto-review.ps1' },
+    @{ Src = 'scripts/gemini/auto-review.ps1';           Dst = 'scripts/gemini/auto-review.ps1' },
+    @{ Src = 'scripts/gemini/search-mcp.ps1';            Dst = 'scripts/gemini/search-mcp.ps1' },
+    @{ Src = 'scripts/gemini/path-jail-hook.ps1';        Dst = 'scripts/gemini/path-jail-hook.ps1' },
     @{ Src = 'scripts/review-liveness.psm1';             Dst = 'scripts/review-liveness.psm1' },
     @{ Src = 'scripts/review-common.ps1';                Dst = 'scripts/review-common.ps1' },
     @{ Src = 'docs/audit-protocol.md';                   Dst = 'docs/audit-protocol.md' }
@@ -2662,7 +2667,6 @@ function Update-CrgRootedFileBytes {
   if ($null -eq $Transform) { throw "$Label has no byte transform" }
   $ufParent = Split-Path -Parent $Path
   $null = Ensure-CrgRootedDirectory -Path $ufParent -Label "$Label parent"
-  $ufPriorH = $null
   $ufPriorFs = $null
   $ufPriorPresent = $false
   $ufPriorMoved = $false
@@ -2674,30 +2678,14 @@ function Update-CrgRootedFileBytes {
   $ufStagePublished = $false
   $ufStageQuarantined = $false
   try {
-    $ufErr = 0
-    $ufPriorH = [CrgBootstrap.NativeV4]::OpenOwnedExistingFileNoFollow($Path, [ref]$ufErr)
-    if ($null -eq $ufPriorH -or $ufPriorH.IsInvalid) {
-      if ($null -ne $ufPriorH) { $ufPriorH.Dispose(); $ufPriorH = $null }
-      if ($ufErr -ne 2 -and $ufErr -ne 3) { throw "$Label '$Path' could not be opened no-follow for exact update (Win32 error $ufErr)" }
-    } else {
+    $ufPriorOwner = Open-CrgPackageSourceHold -Path $Path -RelativePath $Path -MaxLength $MaxLength -TransferableOwner -AllowAbsent
+    if ($null -ne $ufPriorOwner) {
       $ufPriorPresent = $true
-      $ufAttrs = [CrgBootstrap.NativeV4]::GetHandleAttributes($ufPriorH)
-      if ($ufAttrs -lt 0 -or ($ufAttrs -band 0x410) -ne 0 -or [CrgBootstrap.NativeV3]::GetLinkCount($ufPriorH) -ne 1) { throw "$Label '$Path' is not one ordinary non-reparse single-link file" }
-      $ufPriorFs = New-Object System.IO.FileStream($ufPriorH, [System.IO.FileAccess]::Read)
-      $ufPriorH = $null
-      if ($ufPriorFs.Length -gt $MaxLength) { throw "$Label '$Path' exceeds the $MaxLength-byte bound" }
-      $ufOld = New-Object byte[] ([int]$ufPriorFs.Length)
-      $ufRead = 0
-      while ($ufRead -lt $ufOld.Length) {
-        $ufGot = $ufPriorFs.Read($ufOld, $ufRead, $ufOld.Length - $ufRead)
-        if ($ufGot -le 0) { break }
-        $ufRead += $ufGot
-      }
-      if ($ufRead -ne $ufOld.Length) { throw "$Label '$Path' could not be read completely through its retained handle" }
-      $ufPriorFs.Position = 0
+      $ufPriorFs = $ufPriorOwner.Stream
+      $ufOld = $ufPriorOwner.Bytes
     }
 
-    $ufTransformRows = @(& $Transform $ufOld)
+    $ufTransformRows = @(& $Transform $ufOld $ufPriorPresent)
     if ($ufTransformRows.Count -ne 1 -or $ufTransformRows[0] -isnot [psobject] -or
         $ufTransformRows[0].PSObject.Properties['Ok'] -eq $null -or $ufTransformRows[0].Ok -cne $true -or
         $ufTransformRows[0].PSObject.Properties['Bytes'] -eq $null -or $ufTransformRows[0].Bytes -isnot [byte[]]) {
@@ -2764,7 +2752,8 @@ function Update-CrgRootedFileBytes {
     $ufState = if ($null -eq $ufPriorRemnant) { 'ok' } else { 'committed-with-recovery' }
     return [pscustomobject]@{ State = $ufState; Changed = $true; Created = (-not $ufPriorPresent); PreviousBytes = $ufOld; Bytes = $ufDesired; PriorRemnant = $ufPriorRemnant }
   } catch {
-    $ufFailure = $_.Exception.Message
+    $ufCause = $_.Exception
+    $ufFailure = $ufCause.Message
     if ($null -ne $ufStageFs -and -not $ufStagePublished) {
       if (-not $ufStageQuarantined -or [CrgBootstrap.NativeV3]::GetLinkCount($ufStageFs.SafeFileHandle) -eq 1) { $null = Remove-CrgOwnedScratchHandle -Path $ufStagePath -Stream $ufStageFs -Label "$Label candidate stage"; $ufStageFs = $null }
     } elseif ($null -ne $ufStageH -and -not $ufStageH.IsInvalid) {
@@ -2778,12 +2767,11 @@ function Update-CrgRootedFileBytes {
         else { $ufFailure = "$ufFailure; exact prior remains at '$ufRecoveryPath' because no-replace restore failed (Win32 error $ufRestoreErr)" }
       } else { $ufFailure = "$ufFailure; exact prior remains at '$ufRecoveryPath' after losing single-link shape" }
     }
-    throw $ufFailure
+    throw [IO.IOException]::new("$Label '$Path': $ufFailure", $ufCause)
   } finally {
     if ($null -ne $ufStageFs) { $ufStageFs.Dispose() }
     if ($null -ne $ufStageH) { $ufStageH.Dispose() }
     if ($null -ne $ufPriorFs) { $ufPriorFs.Dispose() }
-    if ($null -ne $ufPriorH) { $ufPriorH.Dispose() }
   }
 }
 
@@ -2835,13 +2823,13 @@ function Open-CrgPackageSourceHold {
     if ($null -eq $psH -or $psH.IsInvalid) {
       if ($null -ne $psH) { $psH.Dispose(); $psH = $null }
       if ($AllowAbsent -and $psErr -in @(2, 3)) { return $null }
-      throw "package source '$RelativePath' could not be opened no-follow under the retained package root (Win32 error $psErr)"
+      throw "file '$Path' could not be opened no-follow under the retained root (Win32 error $psErr)"
     }
     $psAttrs = [CrgBootstrap.NativeV4]::GetHandleAttributes($psH)
-    if ($psAttrs -lt 0 -or ($psAttrs -band 0x410) -ne 0 -or [CrgBootstrap.NativeV3]::GetLinkCount($psH) -ne 1) { throw "package source '$RelativePath' is not one ordinary non-reparse single-link file" }
+    if ($psAttrs -lt 0 -or ($psAttrs -band 0x410) -ne 0 -or [CrgBootstrap.NativeV3]::GetLinkCount($psH) -ne 1) { throw "file '$Path' is not one ordinary non-reparse single-link file" }
     $psFs = New-Object System.IO.FileStream($psH, [System.IO.FileAccess]::Read)
     $psH = $null
-    if ($psFs.Length -gt $MaxLength) { throw "package source '$RelativePath' exceeds the $MaxLength-byte bound" }
+    if ($psFs.Length -gt $MaxLength) { throw "file '$Path' exceeds the $MaxLength-byte bound" }
     $psBytes = New-Object byte[] ([int]$psFs.Length)
     $psRead = 0
     while ($psRead -lt $psBytes.Length) {
@@ -2849,7 +2837,7 @@ function Open-CrgPackageSourceHold {
       if ($psGot -le 0) { break }
       $psRead += $psGot
     }
-    if ($psRead -ne $psBytes.Length -or [CrgBootstrap.NativeV3]::GetLinkCount($psFs.SafeFileHandle) -ne 1) { throw "package source '$RelativePath' could not be read completely while retaining single-link identity" }
+    if ($psRead -ne $psBytes.Length -or [CrgBootstrap.NativeV3]::GetLinkCount($psFs.SafeFileHandle) -ne 1) { throw "file '$Path' could not be read completely while retaining single-link identity" }
     $psFs.Position = 0
     $psResult = [pscustomobject]@{ Path = $Path; RelativePath = $RelativePath; Stream = $psFs; Bytes = $psBytes }
     $psFs = $null
@@ -2966,6 +2954,7 @@ function Get-CrgRuntimePayloadPaths {
     'scripts/paired-review-input.psm1', 'scripts/paired-diff.psm1', 'scripts/paired-preparation.psm1',
     'scripts/paired-process.psm1', 'scripts/paired-review-session.psm1', 'scripts/paired-operation.psm1',
     'scripts/paired-project-operation.psm1', 'scripts/paired-git-operation.psm1', 'scripts/paired-stage.psm1',
+    'scripts/paired-worktree-objects.psm1', 'scripts/paired-worktree-publication.psm1',
     'scripts/paired-retention.psm1', 'scripts/paired-resume-state.psm1', 'scripts/paired-state.psm1',
     'scripts/first-attachment-context.psm1', 'scripts/first-attachment-preparation.psm1',
     'scripts/central-attachment.psm1', 'scripts/central-guards.psm1', 'scripts/central-publication.psm1',
@@ -3297,6 +3286,7 @@ function Invoke-CrgCentralRuntimeOperation {
     $rtInput = Get-CrgRuntimeAbsolutePath -Path $ReleasePackage -Label 'ReleasePackage'
   } elseif ($Operation -cin @('ActivateRuntime', 'InstallRuntimeLauncher')) {
     if ($ReleaseId -cnotmatch '\A[0-9a-f]{64}\z') { throw 'ReleaseId must be a lowercase SHA-256' }
+    if ($Operation -ceq 'ActivateRuntime' -and $ExpectedActiveReleaseId -cnotmatch '\A(absent|[0-9a-f]{64})\z') { throw 'ExpectedActiveReleaseId must be a lowercase SHA-256 or absent' }
     if ((Get-CrgPathOccupantKind -Path $rtStore) -cne 'directory') { throw 'activation or launcher installation requires an existing runtime store' }
   } else { throw 'unknown central runtime operation' }
   if ($null -ne $rtInput -and ((Test-CrgRuntimePathContains -Parent $rtInput -Child $rtStore) -or (Test-CrgRuntimePathContains -Parent $rtStore -Child $rtInput))) { throw 'runtime store must not overlap the publication input' }
@@ -3413,12 +3403,9 @@ function Invoke-CrgCentralRuntimeOperation {
       Assert-CrgRuntimeLauncherDeclaration -Bytes @($rtRelease.Owners | Where-Object { [string]::Equals($_.RelativePath, 'scripts/central-launcher.ps1', [System.StringComparison]::Ordinal) })[0].Bytes
       [byte[]]$rtDesired = [System.Text.Encoding]::ASCII.GetBytes("crg-runtime-active v1`nrelease $ReleaseId`n")
       $rtUpdate = Update-CrgRootedFileBytes -Path (Join-Path $rtStore 'active-release') -MaxLength 95 -Label 'central active release' -Transform {
-        param([byte[]]$Previous)
-        # An existing empty file is malformed, not the helper's empty buffer
-        # for positive absence. A held prior cannot disappear during this check;
-        # a later winner after absence remains protected by no-replace publish.
-        $rtPreviousId = $null
-        if ($Previous.Length -gt 0 -or (Get-CrgPathOccupantKind -Path (Join-Path $rtStore 'active-release')) -cne 'empty') { $rtPreviousId = Read-CrgRuntimeActiveBytes -Bytes $Previous }
+        param([byte[]]$Previous, [bool]$PriorPresent)
+        $rtPreviousId = if ($PriorPresent) { Read-CrgRuntimeActiveBytes -Bytes $Previous } else { 'absent' }
+        if ($rtPreviousId -cne $ExpectedActiveReleaseId) { throw "central active release changed: expected $ExpectedActiveReleaseId, found $rtPreviousId" }
         # The loader must execute even an unchanged selector; re-affirmation
         # cannot excuse missing execution capabilities.
         if (@($rtMissingCapabilities).Count -gt 0) {

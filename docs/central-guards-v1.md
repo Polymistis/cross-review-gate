@@ -113,7 +113,7 @@ child quiescence permits exact cleanup.
 
 First attachment accepts an absent hook, the exact central shim, or an exact
 recognized stock CRG pre-commit dispatcher plus matching v1 digest. Recognized
-stock digests are derived from the literal dispatcher in `83b40f6:bootstrap.ps1`
+stock digests are derived from the literal dispatcher in the legacy bootstrap dispatcher
 and released `v2.1.0:bootstrap.ps1`, each with LF and CRLF bytes. A capability
 marker and self-supplied matching sidecar alone do not classify custom code as
 stock. Other legacy variants require explicit preservation/adoption work.

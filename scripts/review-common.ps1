@@ -1,7 +1,8 @@
 # Review feedback (the non-blocking findings notice), verdict
 # classification, consistency-document, project-mode, prompt-assembly,
 # argument-quoting, replacement-suppression, attribute-neutral
-# Git and console code-page functions for the review hosts.
+# Git and console code-page functions for the review hosts, and the flow
+# every review host runs around its provider part (Invoke-CrgReviewHost).
 #
 # Dot-sourced, never imported as a module: these functions must run in the
 # loading script's own scope. A module function would not see that script's $ErrorActionPreference (the
@@ -157,10 +158,10 @@ function Get-NonBlockingFindingsLeadText {
 }
 
 # A passing review's non-blocking finding lines grouped by what each cites,
-# in print order: QUALITY (legacy NON-BLOCKER) citing product code or
+# in print order: QUALITY citing product code or
 # configuration -- including one with no valid opening citation -- then
 # QUALITY citing records or documentation, then NOTE. Lines are taken exactly
-# as given, never trimmed: anything but a `QUALITY:`, `NON-BLOCKER:` or `NOTE:` finding line is
+# as given, never trimmed: anything but a `QUALITY:` or `NOTE:` finding line is
 # dropped, and only an ordinally identical repeat is dropped, in first-seen
 # order. The opening citation is looked for after only space, tab, LF, VT,
 # FF and CR; text that then opens with other .NET white space, such as a
@@ -182,7 +183,7 @@ function Get-NonBlockingFindingGroups {
   $awkSpace = [char[]]@(0x20, 0x09, 0x0A, 0x0B, 0x0C, 0x0D)
   foreach ($text in @($Lines)) {
     if ($null -eq $text) { continue }
-    $m = [regex]::Match($text, '\A(?<sev>QUALITY|NON-BLOCKER|NOTE):(?<rest>.*)\z')
+    $m = [regex]::Match($text, '\A(?<sev>QUALITY|NOTE):(?<rest>.*)\z')
     if (-not $m.Success -or -not $seen.Add($text)) { continue }
     if ([string]::Equals($m.Groups['sev'].Value, 'NOTE', [System.StringComparison]::Ordinal)) { $notes.Add($text); continue }
     $rest = $m.Groups['rest'].Value.TrimStart($awkSpace)
@@ -198,7 +199,7 @@ function Get-NonBlockingFindingGroups {
 
 # A verdict's non-blocking finding lines, exactly the lines
 # Get-VerdictExitCode counts: the text is split at LF only, and a line counts
-# when it starts with the exact `QUALITY:`, `NON-BLOCKER:` or `NOTE:` prefix.
+# when it starts with the exact `QUALITY:` or `NOTE:` prefix.
 # One CR before a LF belongs to the line ending; any other CR, one at the end
 # of the text included, is part of its line. The lines are
 # written to the pipeline, so callers take @(Get-NonBlockingFindingLines ...).
@@ -206,7 +207,7 @@ function Get-NonBlockingFindingGroups {
 function Get-NonBlockingFindingLines {
   param([string]$Artifact)
   foreach ($line in ($Artifact -split '\r?\n')) {
-    if ($line -cmatch '\A(?:QUALITY|NON-BLOCKER|NOTE):') { $line }
+    if ($line -cmatch '\A(?:QUALITY|NOTE):') { $line }
   }
 }
 
@@ -324,8 +325,8 @@ function ConvertTo-CrgStructureFold {
 # made QUALITY NON-BLOCKING: only BLOCKER (exit 2) and malformed / fail-closed
 # output (exit 3) abort the gate; QUALITY-only and NOTE-only PASS (exit 0).
 #   0 = PASS: CLEAN with VERDICT: CLEAN, NOTE-only with VERDICT: NON-BLOCKING,
-#       or QUALITY-only (incl. legacy NON-BLOCKER) with VERDICT: NON-BLOCKING.
-#       The QualityCount / LegacyNbCount / NoteCount fields stay populated so the
+#       or QUALITY-only with VERDICT: NON-BLOCKING.
+#       The QualityCount / NoteCount fields stay populated so the
 #       caller shows QUALITY and NOTE as non-blocking findings (a consumer
 #       should not label a NOTE- or QUALITY-bearing verdict CLEAN, since the
 #       verdict file still contains those entries).
@@ -339,8 +340,10 @@ function ConvertTo-CrgStructureFold {
 #   3 = malformed / inconsistent verdict: a MISSING `VERDICT:` line (zero
 #       lines -- including the BLOCKER case, which then fails closed rather
 #       than exit 2), a wrong `VERDICT:` line for a QUALITY/NOTE/zero-finding
-#       set, duplicate `VERDICT:` lines, a severity prefix that is not one of
-#       the exact names, malformed category enumeration, or empty input.
+#       set, duplicate `VERDICT:` lines, a category or severity name in a
+#       spelling other than the exact one, the retired NON-BLOCKER prefix, a
+#       line that stands where the layout has no place for it (the comment in
+#       the function states where each line stands), or empty input.
 function Get-VerdictExitCode {
   param([string]$Verdict)
 
@@ -360,10 +363,10 @@ function Get-VerdictExitCode {
   }
 
   $base.BlockerCount  = ([regex]::Matches($Verdict, '(?m)^BLOCKER:')).Count
-  # The forward severity prefix is QUALITY (renamed from NON-BLOCKER).
-  # Counting the legacy prefix separately keeps in-flight
-  # verdicts produced against an older prompt template from regressing to
-  # CLEAN, while making the legacy count visible in the log.
+  # NON-BLOCKER is the retired name of QUALITY. A verdict that carries the
+  # prefix is refused by the layout reader below; the count is for the
+  # hosts' logs and for Resolve-ClaudeFailureClassification, which takes any
+  # counted line as the sign of a review.
   $base.QualityCount  = ([regex]::Matches($Verdict, '(?m)^QUALITY:')).Count
   $base.LegacyNbCount = ([regex]::Matches($Verdict, '(?m)^NON-BLOCKER:')).Count
   $base.NoteCount     = ([regex]::Matches($Verdict, '(?m)^NOTE:')).Count
@@ -378,24 +381,36 @@ function Get-VerdictExitCode {
   #
   # Duplicate VERDICT lines are malformed too: reviewer output is an untrusted
   # boundary, and ambiguity must fail closed rather than silently picking the
-  # first. Zero VERDICT lines surfaces as $base.VerdictText = '' and falls
-  # through to the per-severity branches, each of which checks
-  # $base.VerdictText against the expected value and fails closed when the
-  # line is missing.
+  # first. Zero VERDICT lines leaves $base.VerdictText = ''; the layout
+  # reader below refuses such a text.
+  #
+  # The category names are recognized the same way, so that a row in a
+  # near-miss spelling is refused as one and the layout reader meets each
+  # name in its exact spelling alone. A near-miss spelling is refused once
+  # the VERDICT line is taken, like every refusal of the layout reader.
+  $expectedCategories = @(
+    'PLAN-DRIFT','SILENT-FAILURE','TOMBSTONE-OR-SHIM','CROSS-CRATE-CONTRACT',
+    'LOADER-OR-ASSET-EDGE','CONVENTION-ADHERENCE','TEST-QUALITY','DOC-VS-CODE-DRIFT'
+  )
+  $structureRe = [regex]('\A(' + ((@($expectedCategories) + @('BLOCKER', 'QUALITY', 'NON-BLOCKER', 'NOTE', 'VERDICT') | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\s*:')
+  $lines = $Verdict -split "`n"
+  $names = New-Object string[] $lines.Length
   $verdictLines = New-Object 'System.Collections.Generic.List[string]'
-  foreach ($line in ($Verdict -split "`n")) {
+  $misspelled = ''
+  for ($i = 0; $i -lt $lines.Length; $i++) {
+    $line = $lines[$i]
     $fold = ConvertTo-CrgStructureFold -Line $line
     if ($null -eq $fold) {
-      $base.Diagnostic = 'a verdict line could not be normalized for the severity and VERDICT line checks'
+      $base.Diagnostic = 'a verdict line could not be normalized for the category, severity and VERDICT line checks'
       return $base
     }
-    $structure = [regex]::Match($fold, '\A(BLOCKER|QUALITY|NON-BLOCKER|NOTE|VERDICT)\s*:')
+    $structure = $structureRe.Match($fold)
     if (-not $structure.Success) { continue }
     $name = $structure.Groups[1].Value
+    $names[$i] = $name
     if ([string]::Equals($name, 'VERDICT', [System.StringComparison]::Ordinal)) { $verdictLines.Add($line); continue }
-    if (-not $line.StartsWith("${name}:", [System.StringComparison]::Ordinal)) {
-      $base.Diagnostic = "a line spells the severity prefix $name in a form other than the exact '${name}:'"
-      return $base
+    if ($misspelled.Length -eq 0 -and -not $line.StartsWith("${name}:", [System.StringComparison]::Ordinal)) {
+      $misspelled = "verdict line $($i + 1) spells the name $name in a form other than the exact '${name}:'"
     }
   }
   # Only TRAILING whitespace is removed, with the regex class `\s` the log
@@ -411,83 +426,128 @@ function Get-VerdictExitCode {
     return $base
   }
   $base.VerdictText = if ($verdictLines.Count -eq 1) { [regex]::Replace($verdictLines[0], '\s+\z', '') } else { '' }
-
-  # Per-category enumeration sanity check. The prompt requires the reviewer to
-  # write `<CATEGORY>: <count>` or `<CATEGORY>: none` for each of the eight
-  # named categories before the verdict line, exactly once per category.
-  # The per-category sum must equal the per-severity sum because the
-  # prompt assigns each finding ONE primary category and ONE severity
-  # entry. A mismatch (e.g. `SILENT-FAILURE: 1` with zero severity-
-  # prefixed entries) means the output is malformed and would otherwise
-  # let a finding-bearing verdict exit 0.
-  $expectedCategories = @(
-    'PLAN-DRIFT','SILENT-FAILURE','TOMBSTONE-OR-SHIM','CROSS-CRATE-CONTRACT',
-    'LOADER-OR-ASSET-EDGE','CONVENTION-ADHERENCE','TEST-QUALITY','DOC-VS-CODE-DRIFT'
-  )
-  $categoryTotal = 0
-  foreach ($cat in $expectedCategories) {
-    # Every column-one row naming the category counts toward its cardinality,
-    # whatever follows the colon: counting only well-formed rows let a valid row
-    # plus a malformed duplicate (`PLAN-DRIFT: invalid`) pass as one. The value
-    # must sit on the row itself; `\s` also matches line breaks, which let a bare
-    # `PLAN-DRIFT:` take its count from the next line.
-    $rowCount = ([regex]::Matches($Verdict, "(?m)^" + [regex]::Escape($cat) + ":")).Count
-    $perCatRe = [regex]("(?m)^" + [regex]::Escape($cat) + ":[^\S\r\n]*(?<v>none|\d+)[^\S\r\n]*\r?$")
-    $matches = $perCatRe.Matches($Verdict)
-    if ($rowCount -ne 1 -or $matches.Count -ne 1) {
-      $base.ExitCode = 3
-      $base.Diagnostic = "category '$cat' has $rowCount row(s), $($matches.Count) well-formed (expected exactly 1 well-formed row)"
-      return $base
-    }
-    $v = $matches[0].Groups['v'].Value
-    # Ordinal: -eq/-ne compare by culture and ignore characters such as U+00AD.
-    if (-not [string]::Equals($v, 'none', [System.StringComparison]::Ordinal)) {
-      # Use TryParse with a small upper bound (10000) instead of [int]
-      # cast. Reviewer output is untrusted; a bare digit run like
-      # `PLAN-DRIFT: 999999999999999999` would throw on [int] cast and
-      # surface as an unhandled process exit rather than the documented
-      # exit-3 fail-closed classification (leaking a raw exit that a
-      # consumer could misread as a verdict). TryParse + bound routes the
-      # failure through the explicit exit-3 fail-closed path.
-      $parsed = 0
-      if (-not [int]::TryParse($v, [ref]$parsed) -or $parsed -gt 10000) {
-        $base.ExitCode = 3
-        $base.Diagnostic = "category '$cat' has count '$v' that is non-numeric or exceeds 10000"
-        return $base
-      }
-      $categoryTotal += $parsed
-    }
+  if ($misspelled.Length -gt 0) {
+    $base.Diagnostic = $misspelled
+    return $base
   }
-  $severityTotal = $base.BlockerCount + $base.QualityCount + $base.LegacyNbCount + $base.NoteCount
+
+  # Where the lines of the verdict stand, after the prompt template's
+  # "Required output format": the category rows, each followed by as many
+  # indented finding lines as its count announces; the VERDICT line; then
+  # the finding entries in the order BLOCKER, QUALITY, NOTE, each with the
+  # indented lines of its body, or, in a verdict without findings, at most
+  # one line in column one, its summary. The rows stand in any order and a
+  # line of white space alone stands anywhere; a line anywhere else is
+  # refused. The per-category sum must equal the
+  # per-severity sum because the prompt assigns each finding ONE primary
+  # category and ONE severity entry.
+  # What a line holds is not read: no citation, description or explanation
+  # is required of a finding line or an entry, and the summary line is not
+  # required. A check of the first three was
+  # built with this reader and refused in review on 2026-12-04. Its pattern
+  # for a citation accepted tokens that name no file and refused paths the
+  # snapshot admits (a file name with a space, a name without a dot), and
+  # the template gives no encoding that tells such a path from prose.
+  # Refusing an indented line under a NOTE entry, which the format then
+  # gave one line, was tried on 2026-12-05 and dropped: of the verdicts
+  # kept on this machine, a share of the passing ones explain a NOTE in
+  # indented lines, and each would have ended with exit 3. The format gives
+  # a NOTE entry an optional body since.
+  # Rules on the shape of a single line, wherever it stood, were tried and
+  # refused in review on 2026-12-02: whether an indented line is a finding
+  # line, a quoted row or an explanation depends on where it stands. A second
+  # reader of the layout beside this function was refused the same day,
+  # because two readers of one grammar have to agree on every line both read.
+  # Do not retry any of them.
+  # The counts above and the VERDICT line stay as taken from the whole text,
+  # whatever is refused here: Resolve-ClaudeFailureClassification tells a
+  # failed run that left fragments of a review by them.
+  $seenCategories = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+  $severityOrder = [string[]]@('BLOCKER', 'QUALITY', 'NOTE')
+  $owed = 0
+  $categoryTotal = 0
+  $afterVerdict = $false
+  $entryRank = -1
+  $summary = $false
+  $refusal = ''
+  for ($i = 0; $i -lt $lines.Length; $i++) {
+    $line = $lines[$i]
+    if ($line.EndsWith("`r", [System.StringComparison]::Ordinal)) { $line = $line.Substring(0, $line.Length - 1) }
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    $indented = $line -cmatch '\A[ \t]'
+    $name = [string]$names[$i]
+    if ([string]::Equals($name, 'NON-BLOCKER', [System.StringComparison]::Ordinal)) { $refusal = "the line opens with the retired prefix 'NON-BLOCKER:'"; break }
+    if (-not $afterVerdict) {
+      if ($indented) {
+        if ($owed -eq 0) { $refusal = 'the indented line stands where no category row counts a finding line'; break }
+        $owed--
+        continue
+      }
+      if ($owed -ne 0) { $refusal = 'the line stands where the category row above still counts a finding line'; break }
+      if ([string]::Equals($name, 'VERDICT', [System.StringComparison]::Ordinal)) {
+        if ($seenCategories.Count -ne $expectedCategories.Count) { $refusal = 'the VERDICT line stands before a row of every category'; break }
+        $afterVerdict = $true
+        continue
+      }
+      if ([Array]::IndexOf($expectedCategories, $name) -lt 0) { $refusal = 'the line is neither a category row nor a finding line under one'; break }
+      if (-not $seenCategories.Add($name)) { $refusal = "category '$name' has a second row"; break }
+      $value = [regex]::Match($line.Substring($name.Length + 1), '\A[ \t]*(?<v>none|[0-9]+)[ \t]*\z').Groups['v'].Value
+      if ($value.Length -eq 0) { $refusal = "the row of category '$name' holds neither a count nor 'none'"; break }
+      if (-not [string]::Equals($value, 'none', [System.StringComparison]::Ordinal)) {
+        # TryParse with a bound, not an [int] cast: a digit run too long for
+        # an int would throw and end the process with an exit code that is
+        # no classification.
+        $parsed = 0
+        if (-not [int]::TryParse($value, [ref]$parsed) -or $parsed -gt 10000) { $refusal = "the count of category '$name' exceeds 10000"; break }
+        $owed = $parsed
+        $categoryTotal += $parsed
+      }
+      continue
+    }
+    if ($indented) {
+      if ($entryRank -lt 0) { $refusal = 'the indented line stands under no finding entry'; break }
+      continue
+    }
+    $rank = [Array]::IndexOf($severityOrder, $name)
+    if ($rank -ge 0) {
+      if ($summary) { $refusal = 'a finding entry stands after the summary line'; break }
+      if ($rank -lt $entryRank) { $refusal = "the $name entry stands after an entry of a lower severity"; break }
+      $entryRank = $rank
+      continue
+    }
+    if ($name.Length -gt 0) { $refusal = "a row of category '$name' stands after the VERDICT line"; break }
+    if ($entryRank -ge 0 -or $summary) { $refusal = 'the line in column one is neither a finding entry nor the one summary line'; break }
+    $summary = $true
+  }
+  if ($refusal.Length -gt 0) {
+    $base.Diagnostic = "verdict line $($i + 1): $refusal"
+    return $base
+  }
+  if (-not $afterVerdict) {
+    $base.Diagnostic = 'no VERDICT line follows the category rows'
+    return $base
+  }
+  $severityTotal = $base.BlockerCount + $base.QualityCount + $base.NoteCount
   if ($categoryTotal -ne $severityTotal) {
     $base.ExitCode = 3
     $base.Diagnostic = "per-category sum ($categoryTotal) does not match per-severity sum ($severityTotal); verdict is malformed"
     return $base
   }
 
-  # BLOCKER precedence -- but a MISSING VERDICT: line is malformed output, not a
-  # blocker verdict. Distinguish the two cases per the prompt's precedence note
-  # and the AGENTS.md verdict contract:
-  #   * ZERO VERDICT: lines (VerdictText == '') -> malformed output -> exit 3
-  #     (fail closed; the reviewer never emitted a verdict line at all).
-  #   * a VERDICT: line is PRESENT but inconsistent/malformed-word + BLOCKER
-  #     -> exit 2 (BLOCKER precedence over a wrong line; the more conservative
-  #     signal wins -- a blocker WAS reported).
+  # BLOCKER precedence, per the prompt's precedence note: the VERDICT line
+  # is present here (the layout reader refused a text without one), and with
+  # a BLOCKER entry even a line of the wrong or a malformed word ends with
+  # exit 2. The more conservative signal wins: a blocker WAS reported.
   if ($base.BlockerCount -gt 0) {
-    if ($base.VerdictText.Length -eq 0) {
-      $base.ExitCode = 3
-      $base.Diagnostic = 'BLOCKER findings but no VERDICT: line (missing verdict is malformed output)'
-      return $base
-    }
     $base.ExitCode = 2
     return $base
   }
 
-  # QUALITY (or legacy NON-BLOCKER) without BLOCKER -> exit 0 (PASS with
+  # QUALITY without BLOCKER -> exit 0 (PASS with
   # NON-BLOCKING findings). The 2026-07 severity contract made QUALITY
   # non-blocking: only BLOCKER (exit 2) and malformed output (exit 3) abort the
-  # gate. QUALITY findings are NOT dropped -- $base.QualityCount / LegacyNbCount
-  # stay populated so the caller shows them to the submitting session
+  # gate. QUALITY findings are NOT dropped -- $base.QualityCount
+  # stays populated so the caller shows them to the submitting session
   # (Write-NonBlockingFindingsNotice). The verdict line must
   # still be VERDICT: NON-BLOCKING (findings exist, so CLEAN is inconsistent;
   # BLOCKED is inconsistent without a BLOCKER); a wrong/missing line is malformed
@@ -496,10 +556,10 @@ function Get-VerdictExitCode {
   # log readers compare it. Any case folding would let one matcher accept a
   # line another rejects: -ne compares by culture, and culture regex matching
   # folds U+212A (Kelvin sign) onto K.
-  if ($base.QualityCount -gt 0 -or $base.LegacyNbCount -gt 0) {
+  if ($base.QualityCount -gt 0) {
     if (-not [string]::Equals($base.VerdictText, 'VERDICT: NON-BLOCKING', [System.StringComparison]::Ordinal)) {
       $base.ExitCode = 3
-      $base.Diagnostic = "QUALITY/legacy findings but verdict is '$($base.VerdictText)' (expected 'VERDICT: NON-BLOCKING')"
+      $base.Diagnostic = "QUALITY findings but verdict is '$($base.VerdictText)' (expected 'VERDICT: NON-BLOCKING')"
       return $base
     }
     $base.ExitCode = 0
@@ -1534,7 +1594,7 @@ function Join-ReviewPromptAssembly {
 # each element per the CommandLineToArgvW rules, for a Start-Process
 # -ArgumentList or a ProcessStartInfo.Arguments string. `Start-Process -ArgumentList
 # <array>` joins elements with spaces WITHOUT quoting, so a runner path under
-# a temp root such as `C:\Users\Jane Doe\...` would split and the child
+# a temp root such as `<temporary folder with spaces>\...` would split and the child
 # PowerShell could not load the runner: the review would fail before any
 # verdict. Passing ONE pre-quoted string preserves argument boundaries. PURE.
 function Convert-ToProcArgString {
@@ -1810,8 +1870,49 @@ function Set-CrgNoReplaceObjects {
 # write/delete, and exact
 # same-handle disposition removes only objects created by this run.
 function Initialize-CrgAttributeNeutralNative {
-  if ('CrgAttributeNeutral.NativeV1' -as [type]) { return }
-  Add-Type -ErrorAction Stop -TypeDefinition @'
+  if ('CrgAttributeNeutral.NativeV1' -as [type] -and 'CrgAttributeNeutral.DiffCaptureV2' -as [type]) { return }
+  $captureSource = @'
+namespace CrgAttributeNeutral {
+  using System;
+  using System.IO;
+  using System.Threading.Tasks;
+
+  public static class DiffCaptureV2 {
+    private static readonly byte[] PatchHeader = System.Text.Encoding.ASCII.GetBytes("diff --git ");
+
+    // Git --patch-with-stat -z emits nothing for an empty diff. Drain stdout
+    // before judging the first NUL: a later NUL can belong to raw patch data.
+    public static async Task<bool> CopyAsync(Stream source, MemoryStream stat, MemoryStream patch) {
+      byte[] buffer = new byte[81920];
+      int count;
+      while ((count = await source.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) != 0) {
+        int separator = Array.IndexOf(buffer, (byte)0, 0, count);
+        if (separator < 0) {
+          stat.Write(buffer, 0, count);
+          continue;
+        }
+        stat.Write(buffer, 0, separator);
+        patch.Write(buffer, separator + 1, count - separator - 1);
+        await source.CopyToAsync(patch).ConfigureAwait(false);
+        if (stat.Length == 0 || stat.GetBuffer()[stat.Length - 1] != (byte)'\n') return false;
+        if (patch.Length == 0) return true;
+        if (patch.Length < PatchHeader.Length) return false;
+        byte[] patchBytes = patch.GetBuffer();
+        for (int i = 0; i < PatchHeader.Length; i++) {
+          if (patchBytes[i] != PatchHeader[i]) return false;
+        }
+        return true;
+      }
+      return stat.Length == 0;
+    }
+  }
+}
+'@
+  if ('CrgAttributeNeutral.NativeV1' -as [type]) {
+    Add-Type -ErrorAction Stop -TypeDefinition $captureSource
+    return
+  }
+  Add-Type -ErrorAction Stop -TypeDefinition (@'
 namespace CrgAttributeNeutral {
   using System;
   using System.IO;
@@ -2104,7 +2205,7 @@ namespace CrgAttributeNeutral {
     }
   }
 }
-'@
+'@ + $captureSource)
 }
 
 function Enter-CrgAttributeNeutralDirectoryChain {
@@ -2178,9 +2279,25 @@ function New-CrgAttributeNeutralControlFile {
   }
   $record = [pscustomobject]@{ Path = [System.IO.Path]::GetFullPath($Path); Handle = $handle; Label = $Label }
   [void]$Custody.ControlFiles.Add($record)
-  $writeError = 0
-  if (-not [CrgAttributeNeutral.NativeV1]::WriteUtf8Exact($handle, $Text, [ref]$writeError) -or -not [CrgAttributeNeutral.NativeV1]::IsOrdinarySingleLinkFile($handle)) {
-    throw "$Label could not be established as one flushed ordinary single-link file (Win32 error $writeError)"
+  # Git needs these create-new bytes in the system cache before reopening the
+  # file. A non-owning stream leaves the original handle in native custody.
+  $added = $false; $borrowed = $null; $stream = $null
+  try {
+    $handle.DangerousAddRef([ref]$added)
+    $borrowed = [Microsoft.Win32.SafeHandles.SafeFileHandle]::new($handle.DangerousGetHandle(), $false)
+    $stream = [IO.FileStream]::new($borrowed, [IO.FileAccess]::Write, 8192, $false)
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes($Text)
+    $stream.Write($bytes, 0, $bytes.Length)
+    $stream.Flush($false)
+  } finally {
+    try { if ($null -ne $stream) { $stream.Dispose() } }
+    finally {
+      if ($null -ne $borrowed) { $borrowed.Dispose() }
+      if ($added) { $handle.DangerousRelease() }
+    }
+  }
+  if (-not [CrgAttributeNeutral.NativeV1]::IsOrdinarySingleLinkFile($handle)) {
+    throw "$Label could not be established as one ordinary single-link file"
   }
   $postHookError = 0
   $postHookText = [CrgAttributeNeutral.NativeV1]::ReadUtf8Exact($handle, [ref]$postHookError)
@@ -2317,7 +2434,8 @@ function Test-CrgGitChildQuiescent {
 function Invoke-CrgAttributeNeutralGitChild {
   param(
     [hashtable]$Context,
-    [string[]]$GitArgs
+    [string[]]$GitArgs,
+    [switch]$PatchWithStat
   )
   Assert-CrgAttributeNeutralContextStable -Context $Context -Boundary 'pre-child custody check'
   $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -2371,13 +2489,18 @@ function Invoke-CrgAttributeNeutralGitChild {
   $proc = New-Object System.Diagnostics.Process
   $proc.StartInfo = $psi
   $output = New-Object IO.MemoryStream
+  $statOutput = if ($PatchWithStat) { New-Object IO.MemoryStream }
   $errors = New-Object CrgBoundedCapture.SinkV1 ([long]65536)
   $started = $false; $confirmed = $false; $stdoutTask = $null; $stderrTask = $null; $failure = $null
   try {
     if (-not $proc.Start()) { throw 'Git process did not start' }
     $started = $true
     $proc.StandardInput.Close()
-    $stdoutTask = $proc.StandardOutput.BaseStream.CopyToAsync($output)
+    if ($PatchWithStat) {
+      $stdoutTask = [CrgAttributeNeutral.DiffCaptureV2]::CopyAsync($proc.StandardOutput.BaseStream, $statOutput, $output)
+    } else {
+      $stdoutTask = $proc.StandardOutput.BaseStream.CopyToAsync($output)
+    }
     $stderrTask = $proc.StandardError.BaseStream.CopyToAsync($errors)
     # A Git that never exits must not stall the review; the deadline sits far
     # above any diff the compared trees produce, and the cleanup check below
@@ -2386,7 +2509,7 @@ function Invoke-CrgAttributeNeutralGitChild {
     # Bounded even after the root's exit: a worker that outlives the root can
     # hold a pipe open, and the cleanup check then decides.
     if (-not [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($stdoutTask, $stderrTask), 10000)) { throw 'attribute-neutral Git output did not reach end of file after the root exited' }
-    $null = $stdoutTask.GetAwaiter().GetResult()
+    $framingValid = $stdoutTask.GetAwaiter().GetResult()
     $null = $stderrTask.GetAwaiter().GetResult()
     $confirmed = $true
     if ($errors.Exceeded) { throw "attribute-neutral Git stderr exceeded the 65536-byte capture bound (exit $($proc.ExitCode))" }
@@ -2396,6 +2519,10 @@ function Invoke-CrgAttributeNeutralGitChild {
       Stdout = [Text.UTF8Encoding]::new($false).GetString($stdoutBytes)
       StdoutBytes = $stdoutBytes
       Stderr = [Text.UTF8Encoding]::new($false).GetString($errors.ToArray())
+    }
+    if ($PatchWithStat -and $result.ExitCode -eq 0) {
+      [byte[]]$statBytes = $statOutput.ToArray()
+      $result.Stat = @{ StdoutBytes = $statBytes; Stdout = [Text.UTF8Encoding]::new($false).GetString($statBytes) }
     }
   } catch { $failure = $_.Exception; throw }
   finally {
@@ -2411,17 +2538,21 @@ function Invoke-CrgAttributeNeutralGitChild {
       throw $uncertain
     }
     $output.Dispose()
+    if ($null -ne $statOutput) { $statOutput.Dispose() }
     $proc.Dispose()
   }
   Assert-CrgAttributeNeutralContextStable -Context $Context -Boundary 'post-child custody check'
+  if ($PatchWithStat -and $result.ExitCode -eq 0 -and -not $framingValid) { throw 'attribute-neutral patch and stat output has invalid Git framing' }
   return $result
 }
 
 # Contract: the caller resolves and pins the source object directory,
 # chooses the Git executable and the scratch parent, owns Custody, and builds
-# its result from the returned runs, each of which has exited 0. The caller
-# closes Custody (Close-CrgAttributeNeutralContext) on success and on any
-# failure that does not carry CrgUncertainGitChild, which is when each child's
+# its result from the returned evidence. VerifiedIdenticalTrees requires the
+# caller to verify that both arguments name the same concrete tree in the
+# source domain. The caller closes Custody (Close-CrgAttributeNeutralContext)
+# on success and on any failure that does not carry CrgUncertainGitChild,
+# which is when each child's
 # root process has exited and every holder of its output pipes has closed
 # them. A failure
 # carrying it can leave a child using the context, so the caller keeps Custody strongly referenced (attached to a
@@ -2430,7 +2561,7 @@ function Invoke-CrgAttributeNeutralGitChild {
 # throws.
 function Invoke-CrgAttributeNeutralDiffRuns {
   param([hashtable]$Custody, [string]$GitExe, [string]$SourceObjects, [string]$ObjectFormat,
-    [string]$TempParent, [string[]]$CompareArgs, [hashtable]$State)
+    [string]$TempParent, [string[]]$CompareArgs, [hashtable]$State, [switch]$VerifiedIdenticalTrees)
   $State.Phase = 'temporary context creation'
   $parent = [System.IO.Path]::GetFullPath($TempParent)
   if (-not [System.IO.Directory]::Exists($parent)) { throw "temporary parent '$parent' does not exist" }
@@ -2517,19 +2648,1165 @@ function Invoke-CrgAttributeNeutralDiffRuns {
     '--ignore-submodules=none'
   )
   $State.Phase = 'patch, stat, and name-status extraction'
-  $patchRun = Invoke-CrgAttributeNeutralGitChild -Context $ctx -GitArgs ($common + @('--src-prefix=a/', '--dst-prefix=b/') + $CompareArgs)
-  $statRun = Invoke-CrgAttributeNeutralGitChild -Context $ctx -GitArgs ($common + @('--stat') + $CompareArgs)
-  $nameRun = Invoke-CrgAttributeNeutralGitChild -Context $ctx -GitArgs ($common + @('--name-status') + $CompareArgs)
-  foreach ($run in @(
-      @{ Name = 'patch'; Result = $patchRun },
-      @{ Name = 'stat'; Result = $statRun },
-      @{ Name = 'name-status'; Result = $nameRun }
-    )) {
+  $patchArgs = $common + @('--src-prefix=a/', '--dst-prefix=b/')
+  if ($VerifiedIdenticalTrees) { $patchArgs += '--exit-code' }
+  else { $patchArgs += '--patch-with-stat', '-z' }
+  $patchRun = Invoke-CrgAttributeNeutralGitChild -Context $ctx -GitArgs ($patchArgs + $CompareArgs) -PatchWithStat:(-not $VerifiedIdenticalTrees)
+  $runs = @(@{ Name = 'patch'; Result = $patchRun })
+  if (-not $VerifiedIdenticalTrees) {
+    $nameRun = Invoke-CrgAttributeNeutralGitChild -Context $ctx -GitArgs ($common + @('--name-status') + $CompareArgs)
+    $runs += @{ Name = 'name-status'; Result = $nameRun }
+  }
+  foreach ($run in $runs) {
     if ($run.Result.ExitCode -ne 0) {
       $detail = $run.Result.Stderr.Trim()
       if ($detail.Length -gt 1000) { $detail = $detail.Substring(0, 1000) + '...' }
       throw "attribute-neutral $($run.Name) extraction failed (git exit $($run.Result.ExitCode)): $detail"
     }
   }
+  if ($VerifiedIdenticalTrees) {
+    # The live patch also checks that the isolated Git can resolve the alternate.
+    if ($patchRun.StdoutBytes.Length -ne 0) { throw 'attribute-neutral identical-tree patch produced unexpected stdout bytes' }
+    $statRun = @{ Stdout = ''; StdoutBytes = [byte[]]::new(0) }
+    $nameRun = @{ Stdout = ''; StdoutBytes = [byte[]]::new(0) }
+  } else { $statRun = $patchRun.Stat }
   return @{ Patch = $patchRun; Stat = $statRun; NameStatus = $nameRun }
+}
+
+# Decodes one JSON text for a review host and refuses a repeated member name.
+# `ConvertFrom-Json` keeps the last of two members with the same name and
+# reports nothing (Windows PowerShell 5.1, observed 2026-11-29), so a count of
+# the decoded properties cannot show that a provider record carried a member
+# once. The text is therefore first read as RFC 8259 tokens, with no meaning
+# given to any member name, and each member name, its escapes decoded, is
+# compared ordinally with the other names of the same object, at every depth.
+# Do not replace the token pass with the framework's data-contract JSON
+# reader (tried 2026-11-29): that reader turns a leading
+# `__type` member into an attribute of the object, so a second `__type`
+# member was not seen as a repeat. A string is scanned forward with IndexOfAny,
+# not matched by a regular expression (also tried 2026-11-29): the backtracking
+# engine keeps state for every character of a long string. A member name
+# with an unpaired surrogate is refused: a decoder may replace such a code
+# unit, which would make two names that differ here the same name after
+# decoding. Nesting is bounded so that a record the decoder would refuse for
+# depth is not scanned to its full depth, and the bound follows the decoder
+# of the running engine so that the scan never refuses for depth a record
+# that decoder decodes. Windows PowerShell's `ConvertFrom-Json` has no depth
+# setting: it decodes the number of nested containers used below and refuses
+# one more (observed 2026-11-30, 5.1.26100). An engine whose `ConvertFrom-Json`
+# has `-Depth` is given that engine's documented default explicitly, and the
+# scan allows one container more than that setting, so the decoder alone
+# decides at the edge however it counts. Throws on a repeated name, on text
+# that is not one RFC 8259 value within these bounds and on text
+# `ConvertFrom-Json` refuses.
+# Kept across calls of ConvertFrom-CrgUniqueJson: a host decodes every record
+# of a stream, and none of this depends on the record.
+$script:CrgUniqueJsonSetup = $null
+function ConvertFrom-CrgUniqueJson {
+  param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text, [switch]$RequireObject)
+  if ($null -eq $script:CrgUniqueJsonSetup) {
+    $tokenPattern = '\G[ \t\n\r]*(?:(?<quote>")|(?<number>-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)|(?<literal>true|false|null)|(?<punctuation>[{}\[\],:]))'
+    # A string ends at a quote; a backslash starts an escape; a control
+    # character is not allowed inside a string.
+    $stopList = New-Object 'System.Collections.Generic.List[char]'
+    $stopList.Add([char]'"'); $stopList.Add([char]'\')
+    for ($code = 0; $code -lt 32; $code++) { $stopList.Add([char]$code) }
+    $depth = 0
+    if ((Get-Command -Name ConvertFrom-Json -CommandType Cmdlet -ErrorAction Stop).Parameters.ContainsKey('Depth')) { $depth = 1024 }
+    $script:CrgUniqueJsonSetup = [pscustomobject]@{
+      Tokens = [regex]::new($tokenPattern, [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+      Stops = $stopList.ToArray()
+      Whitespace = " `t`n`r".ToCharArray()
+      DecoderDepth = $depth
+      MaximumDepth = $(if ($depth -gt 0) { $depth + 1 } else { 101 })
+      UnpairedSurrogate = [regex]::new('[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    }
+  }
+  $tokens = $script:CrgUniqueJsonSetup.Tokens
+  $stops = $script:CrgUniqueJsonSetup.Stops
+  $whitespace = $script:CrgUniqueJsonSetup.Whitespace
+  $decoderDepth = $script:CrgUniqueJsonSetup.DecoderDepth
+  $maximumDepth = $script:CrgUniqueJsonSetup.MaximumDepth
+  # One entry per open container: the member names seen so far for an object,
+  # $null for an array.
+  $open = New-Object 'System.Collections.Generic.Stack[object]'
+  $expect = 'value'
+  $position = 0
+  while ($true) {
+    $token = $tokens.Match($Text, $position)
+    if (-not $token.Success) { break }
+    $position = $token.Index + $token.Length
+    $isString = $token.Groups['quote'].Success
+    $lexeme = ''
+    if ($isString) {
+      $start = $position
+      while ($true) {
+        $stop = $Text.IndexOfAny($stops, $position)
+        if ($stop -lt 0) { throw 'JSON text is not one RFC 8259 value' }
+        $character = $Text[$stop]
+        if ($character.Equals([char]'"')) { $position = $stop + 1; break }
+        if (-not $character.Equals([char]'\') -or $stop + 1 -ge $Text.Length) { throw 'JSON text is not one RFC 8259 value' }
+        $escape = $Text[$stop + 1]
+        if ('"\/bfnrt'.IndexOf($escape) -ge 0) { $position = $stop + 2 }
+        elseif ($escape.Equals([char]'u') -and $stop + 5 -lt $Text.Length -and [regex]::IsMatch($Text.Substring($stop + 2, 4), '\A[0-9A-Fa-f]{4}\z')) { $position = $stop + 6 }
+        else { throw 'JSON text is not one RFC 8259 value' }
+      }
+    } else { $lexeme = $token.Value.TrimStart($whitespace) }
+    $closed = $false
+    if ([string]::Equals($expect, 'value', [System.StringComparison]::Ordinal) -or [string]::Equals($expect, 'value-or-end', [System.StringComparison]::Ordinal)) {
+      if ([string]::Equals($lexeme, '{', [System.StringComparison]::Ordinal)) {
+        if ($open.Count -ge $maximumDepth) { throw 'JSON text nests deeper than the decoder accepts' }
+        $open.Push((New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal))); $expect = 'name-or-end'; continue
+      }
+      if ([string]::Equals($lexeme, '[', [System.StringComparison]::Ordinal)) {
+        if ($open.Count -ge $maximumDepth) { throw 'JSON text nests deeper than the decoder accepts' }
+        $open.Push($null); $expect = 'value-or-end'; continue
+      }
+      if ([string]::Equals($lexeme, ']', [System.StringComparison]::Ordinal) -and [string]::Equals($expect, 'value-or-end', [System.StringComparison]::Ordinal)) { $null = $open.Pop(); $closed = $true }
+      elseif ($token.Groups['punctuation'].Success) { throw 'JSON text is not one RFC 8259 value' }
+      else { $closed = $true }
+    } elseif ([string]::Equals($expect, 'name', [System.StringComparison]::Ordinal) -or [string]::Equals($expect, 'name-or-end', [System.StringComparison]::Ordinal)) {
+      if ($isString) {
+        $name = $Text.Substring($start, $position - 1 - $start)
+        if ($name.IndexOf([char]'\') -ge 0) {
+          $name = [regex]::Replace($name, '\\(?:u([0-9A-Fa-f]{4})|(.))', [System.Text.RegularExpressions.MatchEvaluator] {
+              param($escaped)
+              if ($escaped.Groups[1].Success) { return [string][char][Convert]::ToInt32($escaped.Groups[1].Value, 16) }
+              $letter = $escaped.Groups[2].Value
+              if ([string]::Equals($letter, 'b', [System.StringComparison]::Ordinal)) { return [string][char]8 }
+              if ([string]::Equals($letter, 'f', [System.StringComparison]::Ordinal)) { return [string][char]12 }
+              if ([string]::Equals($letter, 'n', [System.StringComparison]::Ordinal)) { return [string][char]10 }
+              if ([string]::Equals($letter, 'r', [System.StringComparison]::Ordinal)) { return [string][char]13 }
+              if ([string]::Equals($letter, 't', [System.StringComparison]::Ordinal)) { return [string][char]9 }
+              return $letter
+            })
+        }
+        if ($script:CrgUniqueJsonSetup.UnpairedSurrogate.IsMatch($name)) { throw 'JSON text has a member name with an unpaired surrogate' }
+        if (-not $open.Peek().Add($name)) { throw 'JSON text repeats a member name within one object' }
+        $expect = 'colon'; continue
+      }
+      if ([string]::Equals($lexeme, '}', [System.StringComparison]::Ordinal) -and [string]::Equals($expect, 'name-or-end', [System.StringComparison]::Ordinal)) { $null = $open.Pop(); $closed = $true }
+      else { throw 'JSON text is not one RFC 8259 value' }
+    } elseif ([string]::Equals($expect, 'colon', [System.StringComparison]::Ordinal)) {
+      if (-not [string]::Equals($lexeme, ':', [System.StringComparison]::Ordinal)) { throw 'JSON text is not one RFC 8259 value' }
+      $expect = 'value'; continue
+    } elseif ([string]::Equals($expect, 'comma-or-end', [System.StringComparison]::Ordinal)) {
+      $inObject = $null -ne $open.Peek()
+      if ([string]::Equals($lexeme, ',', [System.StringComparison]::Ordinal)) { $expect = if ($inObject) { 'name' } else { 'value' }; continue }
+      if (($inObject -and [string]::Equals($lexeme, '}', [System.StringComparison]::Ordinal)) -or (-not $inObject -and [string]::Equals($lexeme, ']', [System.StringComparison]::Ordinal))) { $null = $open.Pop(); $closed = $true }
+      else { throw 'JSON text is not one RFC 8259 value' }
+    } else { throw 'JSON text is not one RFC 8259 value' }
+    if ($closed) { $expect = if ($open.Count -eq 0) { 'done' } else { 'comma-or-end' } }
+  }
+  if (-not [string]::Equals($expect, 'done', [System.StringComparison]::Ordinal) -or $Text.Substring($position).Trim($whitespace).Length -ne 0) { throw 'JSON text is not one RFC 8259 value' }
+  # Checked on the text and not on the decoded value: ConvertFrom-Json hands
+  # an array to the pipeline, and a pipeline can deliver a one-element array
+  # as its element, so the decoded value does not show the root's type.
+  if ($RequireObject -and -not $Text.TrimStart($whitespace).StartsWith('{', [System.StringComparison]::Ordinal)) { throw 'JSON text is not one JSON object' }
+  if ($decoderDepth -gt 0) { return ConvertFrom-Json -InputObject $Text -Depth $decoderDepth -ErrorAction Stop }
+  return ConvertFrom-Json -InputObject $Text -ErrorAction Stop
+}
+
+# The flow every review host runs around its provider's review program.
+# scripts/<provider>/auto-review.ps1 holds only what differs per provider and
+# passes it to Invoke-CrgReviewHost as a provider description.
+#
+# One copy, because the hosts used to repeat this flow and a correction to
+# one copy had to be repeated in the others (operator, 2026-11-29). In this
+# file and not in one of its own, which was tried on 2026-12-01 and dropped:
+# a file of its own is one more payload that every host needs, which release
+# admission and paired dispatch would then have to require, while a release
+# already has to carry this file for its hosts. Do not split the flow out
+# without adding the new file to those checks.
+#
+# The provider's functions run below Invoke-CrgReviewHost on the call stack,
+# so they see its variables. A provider function therefore takes what it
+# needs from the context object it is given, or from the host's own
+# parameters, and never from a variable of the flow.
+#
+# The provider description is a dictionary:
+#   Name                  the backend name the paired records carry.
+#   LogTag                the prefix of the flow's own console lines.
+#   HostScriptPath        the host's own $PSCommandPath; the paired input
+#                         reader checks that path against the release.
+#   ScratchPrefix         the scratch folder's name prefix.
+#   ScratchFileNames      every file the host and its review program write
+#                         into the scratch folder (New-CrgPairedHostScratch
+#                         states why each is named). The flow adds its own.
+#   InstructionFileNames  file names the flow refuses in the folders above
+#                         the review root. The host states why each is named.
+#   RunInReviewRoot       $true when the review program takes its working
+#                         folder from the process, not from an argument.
+#   Effort                the REVIEW-EFFORT value of the artifact header.
+#   ScheduledPassCount    the pass count the successful-artifact reader
+#                         expects.
+#   SnapshotArguments (optional)
+#                         a script block taking Scratch, Holds and State in
+#                         a context with HostInput.Kind, HostInput.Closed and
+#                         a copy of HostInput.RuntimeManifestBytes, and
+#                         returning a dictionary of further named arguments
+#                         of the provider snapshot that only this
+#                         provider's snapshot takes; GeminiRuntimePaths is
+#                         the only such argument, and the flow refuses every
+#                         other name. It runs inside the flow once the
+#                         scratch folder exists and before the snapshot is
+#                         made, and a failure refuses the run.
+#   Prepare (optional)    what precedes the review invocation: checks, which
+#                         may start the review program for a capability
+#                         probe. A failure here ends the run before the
+#                         heartbeat and the kept logs exist.
+#   Invoke                starts the review program for the review and waits
+#                         for it. Starts the context's heartbeat and
+#                         stopwatch at the launch.
+#   KeepLogs (optional)   copies the review program's logs out of the scratch
+#                         folder. The flow calls it after asking the
+#                         heartbeat to stop, whenever Invoke was entered, also
+#                         when the stop was not confirmed (which the flow
+#                         reports): the heartbeat of a provider that gives it
+#                         no process to watch would count the time of a slow
+#                         copy as the review program's silence. It reports a
+#                         failure and never ends the run.
+#   Resolve               classifies the result. Sets the context's Outcome to
+#                         a dictionary with GateExit, VerdictText (the
+#                         artifact body, or $null for no artifact),
+#                         SummaryLines and, with GateExit 4 only, Exhaustion:
+#                         a dictionary with the SignatureClass and
+#                         ProcessOutcome of the exhaustion sidecar. The flow
+#                         writes the sidecar, after the artifact when there is
+#                         one: the paired session requires a verdict beside
+#                         a Codex sidecar, so a Codex sidecar must not exist
+#                         without one. A Claude exhaustion has no artifact
+#                         body and its sidecar stands alone. Exhaustion
+#                         may carry FailureBody, text the flow tries to keep
+#                         as <stem>.errored.txt when the sidecar could not
+#                         be written.
+# Prepare, Invoke, KeepLogs and Resolve are script blocks taking the context
+# object. Prepare, Invoke and Resolve may end the run themselves with
+# `exit 3` once the reason is printed; the flow's cleanup still runs. The
+# pipeline output of each is discarded, so each reports with Write-Host and
+# returns results through the context's State and Outcome. The context's
+# Scratch is the scratch object: a provider part names a working file with
+# Get-CrgReviewHostWorkingFile, and the shared functions write and read the
+# file through handles. LivenessLog is the stream the provider part hands
+# to the heartbeat's Start, or null when the log could not be opened.
+#
+# A working file whose path goes to the review program is held with
+# Open-CrgReviewHostScratchHold, which adds the handles to the context's
+# Holds. The flow disposes those and then removes the scratch folder once
+# the paired completion is confirmed (the review program's descendants have
+# ended, the retained input is unchanged and the snapshot is removed) and
+# the heartbeat's stop is confirmed. Otherwise it does neither: the handles
+# end with the process and the scratch folder stays. The hold of a program
+# or script file that the review program is started from, or starts, has
+# another lifetime: Open-CrgReviewProgramHold keeps it to the end of the
+# host process, and it does not go into Holds.
+
+# How a host starts. A host file has no param block of its own. PowerShell
+# applies a file's param block before any line of the file runs, so a start
+# it refused (a mandatory argument left out, a value an attribute refuses, a
+# name no parameter has) ended the process with PowerShell's exit code 1,
+# which is none of a host's exit codes. That was the shape until 2026-12-04.
+# A host now holds everything it held, the param block first, in one script
+# block literal, which a try around it dot-sources with the file's
+# arguments. Whatever error leaves the block ends in the catch with a
+# message and exit 3: a start PowerShell refused, and equally an error the
+# wrapper does not handle, which ended with the same exit code 1 before. The
+# two are not told apart and the block is held in no variable, so a host
+# keeps nothing about its own start that a caller's arguments, a variable of
+# the calling session, another runspace or a host started inside this one
+# could change. The parameters, PowerShell's common parameters among them,
+# are bound to the block as they were to the file. Dot-sourced, the block
+# runs in the scope of the file, so the wrapper's variables and preferences
+# stay where they were: under `powershell -File`, which is how the paired
+# session starts a host, that is the global scope, where the modules a host
+# loads see them.
+#
+# A try with a catch around the wrapper changes one thing for its code.
+# Under ErrorActionPreference Continue, an error that ends only its
+# statement where no try encloses it (a failing .NET call, say) leaves the
+# block and ends in the catch (run with Windows PowerShell 5.1 on
+# 2026-12-04). Invoke-CrgReviewHost sets Continue only inside its own try
+# and restores the earlier value in the finally, and a try without a catch
+# lets such an error leave as well (same run), so no statement of a host
+# went on after such an error before either.
+#
+# The try and its catch stand in each host and not in this file, because
+# nothing of this file may be loaded before the arguments are bound: this
+# file sets $script:CrgUniqueJsonSetup when it loads, and a caller could
+# then name that variable for PowerShell to overwrite before the host reads
+# it. Loaded by the block, as before, this file sets its variables after the
+# binding.
+#
+# Tried and refused in review on 2026-12-04:
+# - a block holding the param block alone, dot-sourced, with the common
+#   parameters refused. A common parameter bound that way does not set the
+#   preference of the script, refusing it broke starts that had worked, and
+#   -OutVariable could overwrite what the host read after the binding.
+# - a mark that the block's first statement set, by which the last lines
+#   told a refused start from a failure of the wrapper and threw the failure
+#   again. As a value of the process (AppDomain data) the mark was shared by
+#   hosts running side by side in one process, and under a name for each
+#   runspace by a host started inside another.
+# - the block in a variable that the last lines dot-sourced. The assignment
+#   stood outside the try, where a session that holds a constant of that
+#   name makes it fail.
+# Tried the same day and dropped:
+# - the same mark in a variable. A caller can have PowerShell write a
+#   variable of any name, and -PipelineVariable clears its variable when the
+#   block ends, which read as a refused start.
+# - calling the block with `&`. The wrapper's variables and preferences
+#   were then one scope below the file's, where a module does not see
+#   them: started with -Verbose, a host no longer printed the "Exporting
+#   function" lines of the modules it imports.
+# - binding the arguments first to a body-less copy of the param block made
+#   from the block's syntax tree. Microsoft Defender removed the trial
+#   script that held those lines from the disk.
+# Do not retry any of them.
+
+# Names a working file of the run's scratch folder for the functions that
+# write it and keep a copy of it (Open-CrgPairedHostScratchFile reaches the
+# file without a path). Partial is empty, or the reason why a copy of the
+# file would not be a complete log: whoever knows that reason sets it, and
+# the kept copy is then named as a partial one.
+function Get-CrgReviewHostWorkingFile {
+  param([Parameter(Mandatory = $true)][object]$Context, [Parameter(Mandatory = $true)][string]$Name)
+  return [pscustomobject]@{ Scratch = $Context.Scratch; Name = $Name; Partial = '' }
+}
+
+function Open-CrgReviewHostScratchHold {
+  param([Parameter(Mandatory = $true)][object]$Context, [Parameter(Mandatory = $true)][string]$Name)
+  $hold = Open-CrgPairedHostScratchFileHold -Scratch $Context.Scratch -Name $Name
+  foreach ($handle in $hold.Handles) { $Context.Holds.Add($handle) }
+  return $hold
+}
+
+function Test-CrgSharingViolation {
+  param([System.Management.Automation.ErrorRecord]$ErrorRecord)
+  # The exception of a failed constructor call arrives wrapped.
+  for ($failure = $ErrorRecord.Exception; $null -ne $failure; $failure = $failure.InnerException) {
+    # ERROR_SHARING_VIOLATION, as a Win32 error and as an HRESULT.
+    if ($failure -is [System.ComponentModel.Win32Exception] -and $failure.NativeErrorCode -eq 32) { return $true }
+    if ($failure -is [System.IO.IOException] -and $failure.HResult -eq -2147024864) { return $true }
+  }
+  return $false
+}
+
+# Keeps a log of the run in the attempt folder. The copy is written through
+# Write-CrgPairedHostEvidence: inside the held attempt folder, under a name
+# that must be free, complete or not at all, and streamed, because a log has
+# no upper size. A kept log is forensic material, so a miss is reported and
+# never fails the review. No decision of the review rests on a copy.
+#
+# The source is File or Source. File is a working file of the scratch folder
+# (Get-CrgReviewHostWorkingFile), read through a handle on the file the
+# scratch created and never by its name. Source is a path, for a file the
+# Codex host's runner wrote by name: the copy is whatever the name leads to
+# when it is read. RefuseEmpty reports an empty source and keeps nothing.
+#
+# A copy is complete only of a source that cannot change while it is read,
+# so the source is opened refusing writers. When that open is refused with a
+# sharing violation, another handle on the file stands in the way, which
+# need not be a writer and need not stay; the file is then read as it
+# stands, sharing everything. Any other failure to open is reported as what
+# it is, and nothing is kept. Every copy takes the length the source shows
+# once it is open and copies no more than that, so a file that keeps growing
+# cannot hold up the run. The copy read beside another handle, and the copy
+# of a file that carries a Partial reason, is kept as
+# <Destination>.partial-copy with a warning that says why. The result is the
+# path of the kept file, Destination for a complete copy, or an empty string
+# when nothing was kept, so that the caller's messages can tell the three
+# apart. The complete name says that the file was at rest and was copied
+# whole, not that its writer wrote everything it meant to: a heartbeat that
+# had to drop an append says so on the console, once.
+#
+# Tried and refused in review on 2026-12-01: Copy-Item -Force to the
+# destination's path, which replaces whatever that path leads to; reading a
+# scratch file by its name for the copy; and keeping a copy read beside a
+# writer under the complete name.
+function Save-CrgReviewHostForensicCopy {
+  [CmdletBinding()]
+  param([object]$HostInput,
+    [Parameter(Mandatory = $true, ParameterSetName = 'File')][AllowNull()][object]$File,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Source')][string]$Source,
+    [string]$Destination, [string]$Label, [string]$LogTag, [switch]$RefuseEmpty)
+  $stream = $null; $partial = ''; $target = $Destination
+  try {
+    if ([string]::Equals($PSCmdlet.ParameterSetName, 'File', [System.StringComparison]::Ordinal)) {
+      if ($null -eq $File) { throw 'the run did not get as far as naming the working file' }
+      $partial = [string]$File.Partial
+      $handle = $null
+      try { $handle = Open-CrgPairedHostScratchFile -Scratch $File.Scratch -Name $File.Name -Access 'read' }
+      catch { if (-not (Test-CrgSharingViolation -ErrorRecord $_)) { throw } }
+      if ($null -eq $handle) {
+        if ($partial.Length -eq 0) { $partial = 'another handle on the file refused a read that excludes writers, so the file was read as it stood' }
+        $handle = Open-CrgPairedHostScratchFile -Scratch $File.Scratch -Name $File.Name -Access 'read-beside-writer'
+      }
+      try { $stream = [System.IO.FileStream]::new($handle, [System.IO.FileAccess]::Read) } catch { $handle.Dispose(); throw }
+    } else {
+      try { $stream = [System.IO.FileStream]::new($Source, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read) }
+      catch { if (-not (Test-CrgSharingViolation -ErrorRecord $_)) { throw } }
+      if ($null -eq $stream) {
+        $partial = 'another handle on the file refused a read that excludes writers, so the file was read as it stood'
+        $stream = [System.IO.FileStream]::new($Source, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read,
+          ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+      }
+    }
+    $length = $stream.Length
+    if ($RefuseEmpty -and $length -eq 0) {
+      Write-Host "$LogTag WARN: $Label is empty; nothing is kept"
+      return ''
+    }
+    if ($partial.Length -gt 0) { $target = $Destination + '.partial-copy' }
+    Write-CrgPairedHostEvidence -HostInput $HostInput -Path $target -Source $stream -SourceLength $length
+    if ($partial.Length -gt 0) { Write-Host "$LogTag WARN: $Label is kept as a partial copy, ${target}: $partial" }
+    return $target
+  } catch {
+    Write-Host "$LogTag WARN: failed to preserve $Label to ${target}: $($_.Exception.Message)"
+    return ''
+  } finally {
+    if ($null -ne $stream) { $stream.Dispose() }
+  }
+}
+
+# One line of printable ASCII, cut to Limit characters, from text that a
+# review program or a decoder supplied. Printed as it is, such text could
+# start a line that reads as a wrapper message or push the end of the
+# transcript out of view. The cut comes first, so the work stays bounded.
+function ConvertTo-CrgConsoleLine {
+  param([AllowNull()][AllowEmptyString()][string]$Text, [int]$Limit = 160)
+  if ([string]::IsNullOrEmpty($Text)) { return '' }
+  $cut = if ($Text.Length -gt $Limit) { $Text.Substring(0, $Limit) } else { $Text }
+  return [regex]::Replace($cut, '[^\x20-\x7E]', '?')
+}
+
+# Keeps the text a host classified as a failed run as <stem>.errored.txt,
+# with no generated header, so that the kept text is the text that was
+# classified. Whitespace alone is not kept. A failed write only warns: the
+# fail-closed exit already stands.
+function Save-CrgReviewHostErroredBody {
+  param([object]$HostInput, [string]$Stem, [AllowNull()][AllowEmptyString()][string]$Text, [string]$LogTag)
+  if ([string]::IsNullOrWhiteSpace($Text)) { return }
+  $erroredFile = $Stem + '.errored.txt'
+  try {
+    Write-CrgPairedHostEvidence -HostInput $HostInput -Path $erroredFile -Bytes ([System.Text.UTF8Encoding]::new($false).GetBytes($Text))
+    Write-Host "$LogTag preserved errored run body -> $erroredFile"
+  } catch {
+    Write-Host "$LogTag WARN: could not preserve the errored run body to '$erroredFile' ($($_.Exception.Message))"
+  }
+}
+
+# A stream that writes a working file of the scratch folder. The file is
+# emptied first, so that what it holds is what this stream wrote.
+function Open-CrgScratchFileStream {
+  param([Parameter(Mandatory = $true)][object]$File)
+  $handle = Open-CrgPairedHostScratchFile -Scratch $File.Scratch -Name $File.Name -Access 'write'
+  try {
+    $stream = [System.IO.FileStream]::new($handle, [System.IO.FileAccess]::Write)
+    $stream.SetLength(0)
+    return $stream
+  } catch { $handle.Dispose(); throw }
+}
+
+# Runs a review program whose stdout is a stream of JSON records, one per
+# line, and returns the program's exit code with the stream's result record.
+#
+# The result record is taken from the lines as they arrive from the program
+# and is never read back from the stream file: a file under %TEMP% is reached
+# by its name, and a name can lead to other content by the time it is read.
+# The stream file is the heartbeat's evidence and the kept transcript.
+#
+# StreamFile and StderrFile are working files of the scratch folder
+# (Get-CrgReviewHostWorkingFile). Each is written through a handle on the
+# file the scratch created and never by its path: a write by path goes to
+# whatever the path leads to. The handles are closed when the program has
+# ended, so that the files can then be read by other handles.
+#
+# The stream grammar: every non-blank line is one JSON object with no
+# repeated member name; exactly one object has the member named ResultMember
+# with the JSON string value `result`; that record is the last non-blank
+# line. The member check is exact: a name that differs in letter case, or a
+# value that is not a JSON string, does not make a result record. Ok is false
+# with a Reason otherwise. A line is blank only by the whitespace of the JSON
+# grammar, and every other line reaches the decoder unchanged: String.Trim
+# also removes Unicode spaces, which the grammar refuses around a record. The
+# first refusal stands and the rest of the output is still read, so that the
+# program can end. Only the result record is retained, because the review
+# wait has no timeout and a stream has no upper size.
+#
+# Windows PowerShell 5.1 writes a native command's `1>` redirection as
+# UTF-16LE with a byte-order mark (docs/authoring-invariant-checklist.md,
+# class 1), so the stream file is written here as UTF-8 without one, with LF
+# line ends, flushed per line so that it grows for the heartbeat. Stderr is
+# merged into the pipeline and written to its file from there, line by line,
+# because the `2>` redirection takes a path and not a handle.
+# A line of either file that cannot be written ends the run with an error
+# once the program has ended, whatever the program's exit code: a kept file
+# would otherwise be shorter than what the program wrote. Each file fails by
+# itself: the other one is written to the end. Both files carry a Partial
+# reason from before they are opened until the output is written to the end,
+# so that a run that ends anywhere in between keeps partial copies; a file
+# whose write failed keeps its reason.
+#
+# Stopwatch, when given, is started immediately before the program, so that
+# the duration it measures begins at the launch and not at this function's
+# own preparation.
+function Invoke-NativeStreamCapture {
+  param(
+    [Parameter(Mandatory)][string]$Exe,
+    [string[]]$ExeArgs = @(),
+    [Parameter(Mandatory)][AllowEmptyString()][string]$InputText,
+    [Parameter(Mandatory)][object]$StreamFile,
+    [Parameter(Mandatory)][object]$StderrFile,
+    [Parameter(Mandatory)][string]$ResultMember,
+    [System.Diagnostics.Stopwatch]$Stopwatch
+  )
+  $scan = @{ Reason = ''; Line = ''; Record = $null; ResultCount = 0; LastIsResult = $false; SawNonBlank = $false; LineNumber = 0; StreamWriteFailure = ''; StderrWriteFailure = '' }
+  $exitCode = $null
+  $jsonWhitespace = [char[]]@(' ', "`t", "`r", "`n")
+  $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+  $writer = $null
+  $stderrWriter = $null
+  # A stderr line merged with `2>&1` arrives as an error record, which `Stop`
+  # would raise as a terminating error (Windows PowerShell 5.1).
+  $ErrorActionPreference = 'Continue'
+  $StreamFile.Partial = 'the capture of the program output did not complete'
+  $StderrFile.Partial = $StreamFile.Partial
+  try {
+    $writer = [System.IO.StreamWriter]::new((Open-CrgScratchFileStream -File $StreamFile), $utf8NoBom)
+    $writer.NewLine = "`n"
+    $stderrWriter = [System.IO.StreamWriter]::new((Open-CrgScratchFileStream -File $StderrFile), $utf8NoBom)
+    $stderrWriter.NewLine = "`n"
+    Set-CrgNoReplaceObjects
+    if ($null -ne $Stopwatch) { $Stopwatch.Start() }
+    $InputText | & $Exe @ExeArgs 2>&1 | ForEach-Object {
+      if ($_ -is [System.Management.Automation.ErrorRecord]) {
+        if ($scan.StderrWriteFailure.Length -eq 0) {
+          try { $stderrWriter.WriteLine([string]$_); $stderrWriter.Flush() } catch { $scan.StderrWriteFailure = [string]$_.Exception.Message }
+        }
+        return
+      }
+      $text = [string]$_
+      if ($scan.StreamWriteFailure.Length -eq 0) {
+        try { $writer.WriteLine($text); $writer.Flush() } catch { $scan.StreamWriteFailure = [string]$_.Exception.Message }
+      }
+      $scan.LineNumber++
+      if ($scan.Reason.Length -gt 0 -or $text.Trim($jsonWhitespace).Length -eq 0) { return }
+      $scan.SawNonBlank = $true
+      $record = $null
+      try { $record = ConvertFrom-CrgUniqueJson -Text $text -RequireObject } catch {
+        # A decoder message can quote text of the record.
+        $scan.Reason = "stream line $($scan.LineNumber) was refused as a JSON record ($(ConvertTo-CrgConsoleLine -Text ([string]$_.Exception.Message)))"
+        return
+      }
+      if ($record -isnot [System.Management.Automation.PSCustomObject]) {
+        $scan.Reason = "stream line $($scan.LineNumber) is not a JSON object"
+        return
+      }
+      # Ordinal: -ceq compares by culture and ignores characters such as U+00AD.
+      $marker = @($record.PSObject.Properties | Where-Object { [string]::Equals($_.Name, $ResultMember, [System.StringComparison]::Ordinal) })
+      $isResult = $marker.Count -eq 1 -and ($marker[0].Value -is [string]) -and [string]::Equals($marker[0].Value, 'result', [System.StringComparison]::Ordinal)
+      if ($isResult) {
+        $scan.ResultCount++
+        if ($scan.ResultCount -gt 1) { $scan.Reason = 'the stream carries more than one result record'; return }
+        $scan.Line = $text
+        $scan.Record = $record
+      }
+      $scan.LastIsResult = $isResult
+    }
+    $exitCode = $LASTEXITCODE
+  } finally {
+    if ($null -ne $writer) { try { $writer.Dispose() } catch { if ($scan.StreamWriteFailure.Length -eq 0) { $scan.StreamWriteFailure = [string]$_.Exception.Message } } }
+    if ($null -ne $stderrWriter) { try { $stderrWriter.Dispose() } catch { if ($scan.StderrWriteFailure.Length -eq 0) { $scan.StderrWriteFailure = [string]$_.Exception.Message } } }
+  }
+  $writeFailures = @()
+  $StreamFile.Partial = if ($scan.StreamWriteFailure.Length -gt 0) { 'a write to the file failed during the run' } else { '' }
+  $StderrFile.Partial = if ($scan.StderrWriteFailure.Length -gt 0) { 'a write to the file failed during the run' } else { '' }
+  if ($scan.StreamWriteFailure.Length -gt 0) { $writeFailures += "the activity stream ($($scan.StreamWriteFailure))" }
+  if ($scan.StderrWriteFailure.Length -gt 0) { $writeFailures += "stderr ($($scan.StderrWriteFailure))" }
+  if ($writeFailures.Count -gt 0) { throw "a kept file of the run could not be written in full: $([string]::Join('; ', $writeFailures))" }
+  $reason = $scan.Reason
+  if ($reason.Length -eq 0) {
+    if (-not $scan.SawNonBlank) { $reason = 'the stream is empty' }
+    elseif ($scan.ResultCount -eq 0) { $reason = 'the stream carries no result record' }
+    elseif (-not $scan.LastIsResult) { $reason = 'records trail the result record' }
+  }
+  if ($reason.Length -gt 0) { return [pscustomobject]@{ Exit = $exitCode; Ok = $false; Line = ''; Record = $null; Reason = $reason } }
+  return [pscustomobject]@{ Exit = $exitCode; Ok = $true; Line = $scan.Line; Record = $scan.Record; Reason = '' }
+}
+
+# Holds the path of a program or script file that a review program, or a
+# program it starts, is started from (Open-CrgPairedHostFileHold: the path
+# of an installed file may pass through links, and the path of the file
+# they lead to is held). The file must lie on a local volume, in folders
+# this user can list.
+#
+# This host never releases the hold; it ends with the host process. A
+# program started from the path (a probe, the review program, a descendant
+# of either) can outlive every point at which the host could confirm that it
+# stopped, and a release before that lets the path lead to another file
+# while it is still in use. An earlier form released the hold of the review
+# program when its probe failed or its version was refused; refused in
+# review on 2026-12-01.
+#
+# Not covered: a host that exits while descendants of its review program
+# are still running; from then on the paths are no longer held. Where the
+# review session started the host, the session waits a bounded interval
+# and terminates what is left (scripts/paired-review-session.psm1); a host
+# started any other way has no such owner. Such a run has already failed
+# closed: Invoke-CrgReviewHost exits 3 when the completion does not
+# confirm that the descendants ended, so no verdict rests on what runs
+# after the exit. Covering it needs an owner of the handles that outlives
+# the host, which is not built.
+function Open-CrgReviewProgramHold {
+  param([Parameter(Mandatory = $true)][string]$Path)
+  $hold = Open-CrgPairedHostFileHold -Path $Path
+  if ($null -eq $script:CrgReviewProgramHolds) { $script:CrgReviewProgramHolds = New-Object 'System.Collections.Generic.List[object]' }
+  $script:CrgReviewProgramHolds.Add($hold)
+  return $hold
+}
+
+# Runs `<program> --version` within bounds and returns its stdout. Ok is
+# false with a Reason for a run that did not complete cleanly. LaunchPath is
+# the spelling the host launches the review program by, so that the program
+# whose version is checked is named as the launch names it.
+function Invoke-CrgReviewProgramVersionProbe {
+  param([Parameter(Mandatory = $true)][string]$LaunchPath, [Parameter(Mandatory = $true)][string]$Name)
+  $proc = $null
+  try {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $LaunchPath
+    $psi.Arguments = '--version'
+    $psi.WorkingDirectory = (Get-Location).Path
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    # A version line is short, so each stream keeps its first 4 KiB and an
+    # overflow fails the probe.
+    Initialize-CrgBoundedSinkNative
+    $stdoutSink = New-Object CrgBoundedCapture.SinkV1 ([long]4096)
+    $stderrSink = New-Object CrgBoundedCapture.SinkV1 ([long]4096)
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $stdoutTask = $proc.StandardOutput.BaseStream.CopyToAsync($stdoutSink)
+    $stderrTask = $proc.StandardError.BaseStream.CopyToAsync($stderrSink)
+    if (-not $proc.WaitForExit(30000)) {
+      return [pscustomobject]@{ Ok = $false; Stdout = ''; Reason = "$Name --version did not exit within 30 seconds" }
+    }
+    if (-not [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($stdoutTask, $stderrTask), 10000)) {
+      return [pscustomobject]@{ Ok = $false; Stdout = ''; Reason = "$Name --version output did not end after the process exited" }
+    }
+    $null = $stdoutTask.GetAwaiter().GetResult(); $null = $stderrTask.GetAwaiter().GetResult()
+    if ($stdoutSink.Exceeded -or $stderrSink.Exceeded) {
+      return [pscustomobject]@{ Ok = $false; Stdout = ''; Reason = "$Name --version printed more than its 4096-byte capture bound" }
+    }
+    $stdout = [System.Text.UTF8Encoding]::new($false).GetString($stdoutSink.ToArray())
+    $stderr = [System.Text.UTF8Encoding]::new($false).GetString($stderrSink.ToArray())
+    if ($proc.ExitCode -ne 0 -or -not [string]::IsNullOrEmpty($stderr)) {
+      return [pscustomobject]@{ Ok = $false; Stdout = ''; Reason = "$Name --version did not complete cleanly" }
+    }
+    return [pscustomobject]@{ Ok = $true; Stdout = $stdout; Reason = '' }
+  } catch {
+    return [pscustomobject]@{ Ok = $false; Stdout = ''; Reason = "$Name executable/version capability probe failed" }
+  } finally {
+    # A probe that has not exited (the bounded wait ran out, or a step threw)
+    # is stopped; one that outlives the stop stays referenced instead of
+    # being disposed while it may still run.
+    if ($proc) {
+      $exited = $false
+      try {
+        if (-not $proc.HasExited) { try { $proc.Kill() } catch { }; $null = $proc.WaitForExit(5000) }
+        $exited = $proc.HasExited
+      } catch { }
+      if ($exited) { $proc.Dispose() }
+      else {
+        if ($null -eq $script:CrgRetainedUncertainGitOwners) { $script:CrgRetainedUncertainGitOwners = New-Object 'System.Collections.Generic.List[object]' }
+        $script:CrgRetainedUncertainGitOwners.Add([pscustomobject]@{ Process = $proc; Reason = "$Name --version outlived its stop" })
+      }
+    }
+  }
+}
+
+function Invoke-CrgReviewHost {
+  param(
+    [System.Collections.IDictionary]$Provider,
+    [string]$PreparedPairPath,
+    [string]$PreparedPairSha256,
+    [string]$PreparedPublicTreeSha256,
+    [string]$PreparedPrivateTreeSha256,
+    [string]$PreparedOrigin,
+    [string]$OutDir
+  )
+
+  $ErrorActionPreference = 'Stop'
+  $crgHostTag = '[auto-review]'
+  $crgHostSetupTimer = [Diagnostics.Stopwatch]::StartNew()
+  $writeCrgHostSetupTiming = {
+    param([string]$Phase)
+    $crgHostSetupTimer.Stop()
+    try { Write-Host "[crg-timing] phase=$Phase elapsed-ms=$($crgHostSetupTimer.ElapsedMilliseconds)" -ErrorAction Stop }
+    catch { try { [Console]::Error.WriteLine("[crg-timing] WARN: timing output for phase '$Phase' failed ($($_.Exception.Message))") } catch { } }
+    $crgHostSetupTimer.Restart()
+  }
+  try {
+    if ($null -eq $Provider) { throw 'no provider description was given' }
+    foreach ($crgHostKey in @('Name', 'LogTag', 'HostScriptPath', 'ScratchPrefix', 'ScratchFileNames', 'InstructionFileNames',
+        'RunInReviewRoot', 'Effort', 'ScheduledPassCount', 'Invoke', 'Resolve')) {
+      if (-not $Provider.Contains($crgHostKey) -or $null -eq $Provider[$crgHostKey]) { throw "the provider description lacks '$crgHostKey'" }
+    }
+    if ($Provider['Invoke'] -isnot [scriptblock] -or $Provider['Resolve'] -isnot [scriptblock] -or
+        ($Provider.Contains('Prepare') -and $Provider['Prepare'] -isnot [scriptblock]) -or
+        ($Provider.Contains('KeepLogs') -and $Provider['KeepLogs'] -isnot [scriptblock]) -or
+        ($Provider.Contains('SnapshotArguments') -and $Provider['SnapshotArguments'] -isnot [scriptblock]) -or
+        $Provider['RunInReviewRoot'] -isnot [bool] -or $Provider['ScheduledPassCount'] -isnot [int]) {
+      throw 'a member of the provider description has the wrong type'
+    }
+    $crgHostTag = [string]$Provider['LogTag']
+  } catch {
+    Write-Host "$crgHostTag ERROR: the review wrapper passed an unusable provider description ($($_.Exception.Message)) - failing closed."
+    exit 3
+  }
+
+  try {
+    Set-CrgNoReplaceObjects
+  } catch {
+    Write-Host "$crgHostTag ERROR: could not establish the raw GIT_NO_REPLACE_OBJECTS singleton before the first Git proof: $($_.Exception.Message)"
+    exit 3
+  }
+
+  # UTF-8 for native command pipes: the Windows PowerShell 5.1 defaults mangle
+  # multi-byte characters of the prompt and of the review program's output.
+  # Only this process's cached encodings change, never the console window
+  # shared with the invoking shell; the finally at the end of this function
+  # puts back the values returned here so the wrapper leaves the process as it
+  # found it.
+  $crgConsoleInputSwitched = $false
+  try {
+    $crgSavedConsoleInputEncoding = Set-CrgProcessConsoleEncoding -ConsoleInput -Encoding ([System.Text.UTF8Encoding]::new($false))
+    $crgConsoleInputSwitched = $true
+    $crgSavedConsoleOutputEncoding = Set-CrgProcessConsoleEncoding -Encoding ([System.Text.UTF8Encoding]::new($false))
+  } catch {
+    Write-Host "$crgHostTag ERROR: the console encodings could not be set to UTF-8 ($($_.Exception.Message)) - failing closed."
+    if ($crgConsoleInputSwitched) { try { $null = Set-CrgProcessConsoleEncoding -ConsoleInput -Encoding $crgSavedConsoleInputEncoding } catch { } }
+    exit 3
+  }
+  try {
+    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
+    # Git reference-backend redirects, replacement refs, grafts, and shallow
+    # boundaries can make every successful HEAD/parent/tree read describe a
+    # caller-selected history. Inspect the raw process environment
+    # case-insensitively before the first Git probe, then disable ordinary
+    # refs/replace and default graft lookup for every trusted read below.
+    $crgHistoryOverrideNames = @('GIT_REPLACE_REF_BASE', 'GIT_GRAFT_FILE', 'GIT_SHALLOW_FILE', 'GIT_REFERENCE_BACKEND')
+    $crgAttributeOverrideNames = @('GIT_ATTR_SOURCE', 'GIT_ATTR_NOSYSTEM')
+    $crgHistoryOverrideSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($crgHistoryOverrideName in $crgHistoryOverrideNames) { [void]$crgHistoryOverrideSet.Add($crgHistoryOverrideName) }
+    $crgAttributeOverrideSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($crgAttributeOverrideName in $crgAttributeOverrideNames) { [void]$crgAttributeOverrideSet.Add($crgAttributeOverrideName) }
+    $crgHistoryOverridesFound = [System.Collections.Generic.List[string]]::new()
+    $crgAttributeOverridesFound = [System.Collections.Generic.List[string]]::new()
+    try {
+      $crgRawProcessEnvironment = [Environment]::GetEnvironmentVariables([EnvironmentVariableTarget]::Process)
+      foreach ($crgRawEnvironmentName in $crgRawProcessEnvironment.Keys) {
+        $crgRawEnvironmentNameText = [string]$crgRawEnvironmentName
+        if ($crgHistoryOverrideSet.Contains($crgRawEnvironmentNameText)) { $crgHistoryOverridesFound.Add($crgRawEnvironmentNameText) }
+        if ($crgAttributeOverrideSet.Contains($crgRawEnvironmentNameText)) { $crgAttributeOverridesFound.Add($crgRawEnvironmentNameText) }
+      }
+    } catch {
+      Write-Host "$crgHostTag ERROR: could not inspect the raw process environment before the first Git proof: $($_.Exception.Message)"
+      exit 3
+    }
+    # Ordinal sort: Sort-Object -Unique compares by culture and case-insensitively.
+    # The names are distinct environment keys, so no dedupe is needed.
+    if ($crgHistoryOverridesFound.Count -gt 0) {
+      $crgHistoryOverridesFound.Sort([System.StringComparer]::Ordinal)
+      Write-Host "$crgHostTag ERROR: refusing Git history-resolution override env var(s): $(@($crgHistoryOverridesFound) -join ', '). Unset every named variable and re-run."
+      exit 3
+    }
+    if ($crgAttributeOverridesFound.Count -gt 0) {
+      $crgAttributeOverridesFound.Sort([System.StringComparer]::Ordinal)
+      Write-Host "$crgHostTag ERROR: refusing Git attribute-resolution override env var(s): $(@($crgAttributeOverridesFound) -join ', '). Unset every named variable and re-run."
+      exit 3
+    }
+    [Environment]::SetEnvironmentVariable('GIT_GRAFT_FILE', '\\.\NUL', [EnvironmentVariableTarget]::Process)
+    if (-not [string]::Equals([Environment]::GetEnvironmentVariable('GIT_GRAFT_FILE', [EnvironmentVariableTarget]::Process), '\\.\NUL', [System.StringComparison]::Ordinal)) {
+      Write-Host "$crgHostTag ERROR: could not establish the controlled GIT_GRAFT_FILE=\\.\NUL boundary before the first Git proof."
+      exit 3
+    }
+
+    # Every trusted review copy carries scripts/review-liveness.psm1 beside
+    # this file, so the import is exact.
+    try {
+      Import-Module -Name (Join-Path $PSScriptRoot 'review-liveness.psm1') -DisableNameChecking -ErrorAction Stop
+    } catch {
+      Write-Host "$crgHostTag ERROR: the shared reviewer-liveness module could not be loaded ($($_.Exception.Message)) - failing closed."
+      exit 3
+    }
+
+    $crgHostInput = $null
+    $crgHostSnapshot = $null
+    try {
+      foreach ($crgHostModule in @('private-governance', 'paired-governance', 'paired-tree', 'review-preparation',
+          'project-preparation', 'paired-review-input', 'paired-diff', 'paired-preparation')) {
+        Import-Module -Name (Join-Path $PSScriptRoot ($crgHostModule + '.psm1')) -Force -DisableNameChecking -ErrorAction Stop
+      }
+      # The paired parent supplies one canonical raw Path; the shared input
+      # boundary asserts that spelling without mutating the inherited
+      # selection. PS7 preserves empty variables when a managed null call
+      # binds as an empty string, so startup must not repair the inherited
+      # Path through a managed setter.
+      $crgHostInput = Open-CrgPairedHostInput -HostScriptPath ([string]$Provider['HostScriptPath']) -PreparedPairPath $PreparedPairPath `
+        -PreparedPairSha256 $PreparedPairSha256 -PreparedPublicTreeSha256 $PreparedPublicTreeSha256 `
+        -PreparedPrivateTreeSha256 $PreparedPrivateTreeSha256 -OutDir $OutDir -Backend ([string]$Provider['Name']) -PreparedOrigin $PreparedOrigin
+    } catch {
+      Write-Host "$crgHostTag ERROR: paired input preparation failed: $($_.Exception.Message)"
+      exit 3
+    }
+
+    & $writeCrgHostSetupTiming 'review.wrapper-input'
+
+    # The live coordinator owns the private attempt directory; the shared
+    # reader has already validated the exact operation/attempt path and
+    # retained identity. Every file this run keeps there starts with one stem,
+    # which the paired session matches when it looks for the verdict.
+    $crgHostStem = Join-Path $crgHostInput.OutDir ("review-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + "-" + $crgHostInput.ScopeTag)
+    $crgHostContext = [pscustomobject]@{
+      HostInput   = $crgHostInput
+      FullPrompt  = $crgHostInput.FullPrompt
+      Stem        = $crgHostStem
+      VerdictFile = $crgHostStem + '.md'
+      Work        = ''
+      Scratch     = $null
+      ReviewRoot  = ''
+      Heartbeat   = $null
+      StallMs     = 0
+      LivenessLog = $null
+      Holds       = [System.Collections.Generic.List[object]]::new()
+      Stopwatch   = [System.Diagnostics.Stopwatch]::new()
+      State       = @{}
+      Outcome     = $null
+    }
+
+    # The folder and its working files are created inside the try below, so a
+    # failure to create them is mapped to exit 3 and still releases the paired
+    # input.
+    $crgHostScratch = $null
+    $crgHostHeartbeatStopped = $true
+    $crgHostLivenessStream = $null
+    try {
+      $crgHostScratch = New-CrgPairedHostScratch -Prefix ([string]$Provider['ScratchPrefix']) -FileNames ([string[]](@($Provider['ScratchFileNames']) + @('liveness.jsonl')))
+      $crgHostContext.Work = $crgHostScratch.Path
+      $crgHostContext.Scratch = $crgHostScratch
+      $crgHostSnapshotArguments = @{}
+      if ($Provider.Contains('SnapshotArguments')) {
+        # Scratch setup can verify the runtime manifest without receiving the
+        # authenticated bundle or constructor used after the callback returns.
+        $crgHostSnapshotContext = [pscustomobject]@{
+          Scratch = $crgHostScratch; Holds = $crgHostContext.Holds; State = $crgHostContext.State
+          HostInput = [pscustomobject]@{ Kind = $crgHostInput.Kind; Closed = $crgHostInput.Closed; RuntimeManifestBytes = [byte[]]$crgHostInput.RuntimeManifestBytes.Clone() }
+        }
+        $crgHostSnapshotSource = & $Provider['SnapshotArguments'] $crgHostSnapshotContext
+        if ($crgHostSnapshotSource -isnot [System.Collections.IDictionary]) { throw "the provider part's SnapshotArguments did not give a dictionary" }
+        # The entries are enumerated: `.Keys` on a hashtable gives the value
+        # of an entry named Keys before it gives the key collection.
+        foreach ($crgHostSnapshotArgument in $crgHostSnapshotSource.GetEnumerator()) {
+          if ($crgHostSnapshotArgument.Key -isnot [string] -or -not [string]::Equals($crgHostSnapshotArgument.Key, 'GeminiRuntimePaths', [System.StringComparison]::Ordinal)) {
+            throw "the provider part's SnapshotArguments gave '$($crgHostSnapshotArgument.Key)', which is not an argument of one provider's snapshot"
+          }
+          $crgHostSnapshotArguments[$crgHostSnapshotArgument.Key] = $crgHostSnapshotArgument.Value
+        }
+      }
+      try {
+        $crgHostSnapshot = & $crgHostInput.NewProviderSnapshot -TempParent $crgHostScratch.Path `
+          -ExpectedTempParentHandle $crgHostScratch.Handle @crgHostSnapshotArguments
+      } catch {
+        $crgHostInput.ProviderSnapshotFailure = $_.Exception
+        throw
+      }
+      $crgHostContext.ReviewRoot = $crgHostSnapshot.Root
+      & $writeCrgHostSetupTiming 'review.wrapper-snapshot'
+
+      # The host names instruction files of its review program. No release
+      # carries a file in the folders above the review root, which lies under
+      # %TEMP%, so one of those names there refuses the run, whether or not
+      # the program as the host starts it would read the file.
+      $crgHostCheckPath = $crgHostSnapshot.Root
+      while ($crgHostCheckPath -and $crgHostCheckPath.Length -gt 0) {
+        $crgHostParent = Split-Path -Parent $crgHostCheckPath
+        if ([string]::Equals($crgHostParent, $crgHostCheckPath, [System.StringComparison]::OrdinalIgnoreCase) -or [string]::IsNullOrEmpty($crgHostParent)) { break }
+        foreach ($crgHostInstructionName in @($Provider['InstructionFileNames'])) {
+          if (Test-Path -LiteralPath (Join-Path $crgHostParent ([string]$crgHostInstructionName))) {
+            Write-Host "$crgHostTag ERROR: the folder '$crgHostParent' above the review root contains '$crgHostInstructionName', an instruction file name of the review program that no folder above the review root may hold."
+            Write-Host "$crgHostTag        The review root is under %TEMP% ('$env:TEMP'); check whether %TEMP% lies inside a project checkout. Failing closed."
+            exit 3
+          }
+        }
+        $crgHostCheckPath = $crgHostParent
+      }
+
+      $crgHostUnit = $crgHostInput.InputBundle.Metadata.ReviewUnit
+      Write-Host "$crgHostTag scope=PreparedPair unit=$($crgHostUnit.ReviewUnitSha256) public-tree=$($crgHostUnit.Fields['public-tree']) private-tree=$($crgHostUnit.Fields['private-tree'])"
+      Write-Host "$crgHostTag review root -> $($crgHostSnapshot.Root) (trusted; reviewed source in REVIEW_SRC/, git-less, read-only)"
+      Write-Host "$crgHostTag verdict  -> $($crgHostContext.VerdictFile)"
+
+      if ($Provider.Contains('Prepare')) { $null = & $Provider['Prepare'] $crgHostContext }
+
+      Assert-CrgPairedReadContext -Context $crgHostInput.ReadContext -InputBundle $crgHostInput.InputBundle
+      Assert-CrgPairedInputSnapshot -Snapshot $crgHostSnapshot
+
+      # Heartbeat and its evidence (docs/reviewer-liveness-design.md): the
+      # review program's output files grow while it works, the beat samples
+      # them and escalates to a self-clearing STALL-SUSPECT after the resolved
+      # quiet threshold. The liveness log holds the timestamped samples and is
+      # announced so an operator or supervising agent can follow it live.
+      $crgHostStall = Resolve-StallWarnMs -Raw $env:CROSS_REVIEW_STALL_WARN_SECS
+      if (-not $crgHostStall.Ok) {
+        Write-Host "$crgHostTag ERROR: CROSS_REVIEW_STALL_WARN_SECS='$($env:CROSS_REVIEW_STALL_WARN_SECS)' is not a valid stall-warning threshold (integer seconds, 30..86400) - an invocation/config error, not a review finding. Aborting."
+        exit 3
+      }
+      $crgHostContext.StallMs = $crgHostStall.Ms
+      $crgHostLivenessFile = "$crgHostStem-r$PID.liveness.jsonl"
+      $crgHostLivenessWork = Get-CrgReviewHostWorkingFile -Context $crgHostContext -Name 'liveness.jsonl'
+      # The heartbeat appends to its log through this stream, a handle on the
+      # file the scratch created, so no append depends on what the file's
+      # name leads to by then. The log is forensic material and the
+      # heartbeat reports to the console without one, so a failed open costs
+      # the log and not the review.
+      try {
+        $crgHostLivenessStream = Open-CrgScratchFileStream -File $crgHostLivenessWork
+        Write-Host "$crgHostTag liveness log -> $(Join-Path $crgHostScratch.Path 'liveness.jsonl') (timestamped evidence samples; preserved to $crgHostLivenessFile)"
+      } catch {
+        Write-Host "$crgHostTag WARN: the liveness log could not be opened ($($_.Exception.Message)); the heartbeat reports to the console only and this run has no liveness artifact"
+      }
+      $crgHostContext.LivenessLog = $crgHostLivenessStream
+      $crgHostContext.Heartbeat = Get-AdversarialReviewHeartbeat
+
+      # A review program runs Git of its own (plugin and worktree handling).
+      # Inherited GIT_INDEX_FILE / GIT_DIR and the like would point that Git
+      # at the caller's repository: a Codex review once wrote plugin objects
+      # into the index of the commit under review. The variables are removed
+      # for the review program and put back after it. Every Git read the
+      # review itself needs has run by this point.
+      $crgHostGitEnvNames = @(
+        'GIT_INDEX_FILE', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_OBJECT_DIRECTORY',
+        'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_REFERENCE_BACKEND',
+        'GIT_PREFIX', 'GIT_CEILING_DIRECTORIES', 'GIT_CONFIG',
+        'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT'
+      )
+      $crgHostSavedGitEnv = @{}
+      $crgHostPushed = $false
+      $crgHostEntered = $false
+      $crgHostPreviousEap = $ErrorActionPreference
+      try {
+        foreach ($crgHostGitEnvName in $crgHostGitEnvNames) {
+          $crgHostGitEnvValue = [Environment]::GetEnvironmentVariable($crgHostGitEnvName)
+          if ($null -eq $crgHostGitEnvValue) { continue }
+          $crgHostSavedGitEnv[$crgHostGitEnvName] = $crgHostGitEnvValue
+          # A removal that fails without notice would leave the review
+          # program with the variable, so the removal is verified.
+          try {
+            Remove-Item -LiteralPath "Env:$crgHostGitEnvName" -ErrorAction Stop
+          } catch {
+            Write-Host "$crgHostTag ERROR: failed to scrub git env var '$crgHostGitEnvName' ($($_.Exception.Message)); refusing to start the review program with a git env that may point at a live repository."
+            exit 3
+          }
+          if ($null -ne [Environment]::GetEnvironmentVariable($crgHostGitEnvName)) {
+            Write-Host "$crgHostTag ERROR: git env var '$crgHostGitEnvName' persisted after Remove-Item; refusing to start the review program with a git env that may point at a live repository."
+            exit 3
+          }
+        }
+        if ($Provider['RunInReviewRoot']) {
+          # The review program resolves relative paths (./DIFF.patch,
+          # ./REVIEW_SRC/...) against the process working folder, and its
+          # confinement to the review root assumes that folder. A failed
+          # switch must not let the program start in the caller's folder.
+          try {
+            Push-Location -LiteralPath $crgHostSnapshot.Root -ErrorAction Stop
+            $crgHostPushed = $true
+          } catch {
+            Write-Host "$crgHostTag ERROR: Push-Location to '$($crgHostSnapshot.Root)' failed: $($_.Exception.Message)"
+            Write-Host "$crgHostTag        The review program's confinement depends on the working folder being the review root. Aborting."
+            exit 3
+          }
+        }
+        & $writeCrgHostSetupTiming 'review.wrapper-preflight'
+
+        # Continue, so that a review program writing to stderr or ending
+        # with a nonzero exit code does not raise a terminating error.
+        $crgHostEntered = $true
+        # The provider part starts the heartbeat, so from here only a
+        # confirmed stop says that it is not running.
+        $crgHostHeartbeatStopped = $false
+        $ErrorActionPreference = 'Continue'
+        $null = & $Provider['Invoke'] $crgHostContext
+      } finally {
+        if ($crgHostEntered) {
+          $crgHostStopFailure = ''
+          try { $crgHostHeartbeatStopped = [bool]$crgHostContext.Heartbeat.Stop() }
+          catch { $crgHostStopFailure = " ($($_.Exception.Message))" }
+          if (-not $crgHostHeartbeatStopped) {
+            Write-Host "$crgHostTag WARN: the heartbeat thread did not confirm quiescence$crgHostStopFailure; its log can lack records, and the scratch folder stays in place until this process ends"
+            $crgHostLivenessWork.Partial = 'the heartbeat was not confirmed stopped, so records can be missing'
+          } elseif ($null -ne $crgHostLivenessStream) {
+            # Closed once no beat can write, so that the copy below reads a
+            # file at rest.
+            try { $crgHostLivenessStream.Dispose() }
+            catch { $crgHostLivenessWork.Partial = "the log's stream could not be closed ($($_.Exception.Message))" }
+          }
+          # Guarded, so that a failure to keep a log skips neither the
+          # liveness log nor the restoration below.
+          if ($Provider.Contains('KeepLogs')) {
+            try { $null = & $Provider['KeepLogs'] $crgHostContext }
+            catch { Write-Host "$crgHostTag WARN: the review program's logs could not be kept ($($_.Exception.Message))" }
+          }
+          # The post-run audit reads the liveness log to reconstruct quiet
+          # intervals and escalations the console alone cannot show.
+          if ($null -ne $crgHostLivenessStream) {
+            $null = Save-CrgReviewHostForensicCopy -HostInput $crgHostInput -File $crgHostLivenessWork -Destination $crgHostLivenessFile -Label 'the liveness log' -LogTag $crgHostTag -RefuseEmpty
+          }
+        }
+        if ($crgHostPushed) { Pop-Location }
+        foreach ($crgHostGitEnvName in @($crgHostSavedGitEnv.Keys)) {
+          Set-Item -LiteralPath "Env:$crgHostGitEnvName" -Value $crgHostSavedGitEnv[$crgHostGitEnvName] -ErrorAction SilentlyContinue
+        }
+        $ErrorActionPreference = $crgHostPreviousEap
+      }
+
+      $null = & $Provider['Resolve'] $crgHostContext
+      $crgHostOutcome = $crgHostContext.Outcome
+      if ($crgHostOutcome -isnot [System.Collections.IDictionary] -or $crgHostOutcome['GateExit'] -isnot [int] -or
+          $crgHostOutcome['GateExit'] -notin @(0, 2, 3, 4) -or
+          ($null -ne $crgHostOutcome['VerdictText'] -and $crgHostOutcome['VerdictText'] -isnot [string]) -or
+          ($null -eq $crgHostOutcome['VerdictText'] -and $crgHostOutcome['GateExit'] -in @(0, 2))) {
+        throw 'the provider part returned no usable outcome'
+      }
+      $crgHostExhaustion = $crgHostOutcome['Exhaustion']
+      if ($crgHostOutcome['GateExit'] -eq 4) {
+        if ($crgHostExhaustion -isnot [System.Collections.IDictionary] -or $crgHostExhaustion['SignatureClass'] -isnot [string] -or
+            $crgHostExhaustion['ProcessOutcome'] -isnot [string]) { throw 'the provider part returned exit 4 without the exhaustion classification' }
+        # The paired session refuses a Codex sidecar without a verdict beside
+        # it, so neither artifact is written for such an outcome.
+        if ($null -eq $crgHostOutcome['VerdictText'] -and [string]::Equals([string]$Provider['Name'], 'codex', [System.StringComparison]::Ordinal)) {
+          throw 'the Codex provider part returned exit 4 without a verdict body'
+        }
+      } elseif ($null -ne $crgHostExhaustion) { throw 'the provider part returned an exhaustion classification without exit 4' }
+      $crgHostGateExit = [int]$crgHostOutcome['GateExit']
+      $crgHostArtifactRefused = $false
+      $crgHostArtifactFile = ''
+      if ($null -ne $crgHostOutcome['VerdictText']) {
+        Assert-CrgPairedReadContext -Context $crgHostInput.ReadContext -InputBundle $crgHostInput.InputBundle
+        Assert-CrgPairedInputSnapshot -Snapshot $crgHostSnapshot
+        # REVIEW-DURATION-SECS (docs/reviewer-liveness-design.md): wall time
+        # from the launch, where the provider part starts the stopwatch, so
+        # wrapper setup time and clock steps stay out of the stamp. A
+        # stopwatch that was never started would stamp zero seconds, which
+        # reads as a measured duration, so that is refused. The exit code
+        # comes from the provider part's classification of the verdict text,
+        # not from the artifact, so the header cannot change the
+        # classification; the paired artifact reader checks the stamp's form.
+        if (-not $crgHostContext.Stopwatch.IsRunning) { throw 'the provider part returned a verdict without starting the stopwatch at the launch' }
+        $crgHostDurationSecs = Get-ReviewDurationSecs -ElapsedSeconds $crgHostContext.Stopwatch.Elapsed.TotalSeconds
+        $crgHostDescriptorFields = $crgHostInput.InputBundle.Metadata.Descriptor.Fields
+        $crgHostArtifactBytes = & $crgHostInput.ArtifactWriter -ReviewUnitBytes $crgHostInput.InputBundle.Buffers['review-unit.txt'] `
+          -PublicObjectFormat $crgHostDescriptorFields['public-object-format'] -PrivateObjectFormat $crgHostDescriptorFields['private-object-format'] `
+          -DescriptorSha256 $crgHostInput.InputBundle.DescriptorSha256 -DisplayDiffSha256 $crgHostInput.DiffSha256 `
+          -Backend ([string]$Provider['Name']) -Effort ([string]$Provider['Effort']) -DurationSecs ([string]$crgHostDurationSecs) -VerdictText $crgHostOutcome['VerdictText']
+        if ($crgHostGateExit -eq 0) {
+          try { Assert-CrgPairedHostSuccessArtifact -HostInput $crgHostInput -ArtifactBytes $crgHostArtifactBytes -ScheduledPassCount $Provider['ScheduledPassCount'] }
+          catch {
+            $crgHostArtifactRefused = $true
+            $crgHostGateExit = 3
+            # Reported before the artifact is kept, so a failure to keep it
+            # does not hide why the result is not a pass.
+            Write-Host "$crgHostTag ERROR: the review classifies as passed but the paired artifact reader refuses the artifact ($($_.Exception.Message)) - failing closed"
+          }
+        }
+        # An artifact the paired reader refuses is kept as forensic evidence
+        # under a name no reader takes for a verdict, so that this refusal
+        # does not leave a passing verdict under the verdict name beside
+        # exit 3.
+        $crgHostArtifactFile = if ($crgHostArtifactRefused) { $crgHostContext.VerdictFile -replace '\.md\z', '.refused.txt' } else { $crgHostContext.VerdictFile }
+        Write-CrgPairedHostEvidence -HostInput $crgHostInput -Path $crgHostArtifactFile -Bytes $crgHostArtifactBytes
+      }
+      if ($crgHostGateExit -eq 4) {
+        # After the artifact: a failure above ends the run as exit 3 and
+        # leaves no sidecar announcing a fallback.
+        $crgHostSidecarOk = Write-CrgPairedExhaustionSidecar -HostInput $crgHostInput -Path ($crgHostStem + '.exhaustion.json') -Backend ([string]$Provider['Name']) `
+          -SignatureClass $crgHostExhaustion['SignatureClass'] -ProcessOutcome $crgHostExhaustion['ProcessOutcome']
+        if ($crgHostSidecarOk -isnot [bool] -or -not $crgHostSidecarOk) {
+          Write-Host "$crgHostTag ERROR: exhaustion was classified but the durable sidecar could not be written - failing closed (exit 3) instead of offering a fallback without evidence."
+          $crgHostGateExit = 3
+          if ($crgHostExhaustion['FailureBody'] -is [string]) {
+            Save-CrgReviewHostErroredBody -HostInput $crgHostInput -Stem $crgHostStem -Text $crgHostExhaustion['FailureBody'] -LogTag $crgHostTag
+          }
+        }
+      }
+      $crgHostSummary = @($crgHostOutcome['SummaryLines'] | Where-Object { -not [string]::IsNullOrEmpty([string]$_) })
+      if ($crgHostSummary.Count -gt 0) { Write-Host '' }
+      # A summary line can quote the reviewer's own VERDICT line.
+      foreach ($crgHostSummaryLine in $crgHostSummary) { Write-Host "$crgHostTag $(ConvertTo-CrgConsoleLine -Text ([string]$crgHostSummaryLine) -Limit 400)" }
+      if ($crgHostArtifactRefused) { Write-Host "$crgHostTag refused artifact kept at $crgHostArtifactFile" }
+      exit $crgHostGateExit
+    }
+    catch {
+      # An uncaught terminating error would otherwise leave with PowerShell's
+      # default error exit code 1, which is no code of the wrapper contract.
+      # Exit 3 is the documented fail-closed code for a failed invocation.
+      Write-Host "$crgHostTag ERROR: unhandled wrapper failure: $($_.Exception.Message)"
+      Write-Host "$crgHostTag        $($_.InvocationInfo.PositionMessage)"
+      exit 3
+    }
+    finally {
+      $crgHostCleanupAllowed = $false
+      try {
+        $crgHostCompletion = Complete-CrgPairedHostInput -HostInput $crgHostInput -ProviderSnapshot $crgHostSnapshot
+        $crgHostCleanupAllowed = $crgHostCompletion -is [bool] -and $crgHostCompletion
+      } catch {
+        Write-Host "$crgHostTag WARN: paired completion could not confirm cleanup: $($_.Exception.Message)"
+      }
+      if (-not $crgHostCleanupAllowed) {
+        Write-Host "$crgHostTag ERROR: paired review completion is unconfirmed; retained scratch at $($crgHostContext.Work)"
+      }
+      # A heartbeat whose stop was not confirmed can still sample the working
+      # files by path and write its log, so the scratch folder stays; the
+      # log's stream and the provider part's holds end with this process. A
+      # run that never reached the provider part closes the stream here,
+      # because an open file cannot be deleted.
+      if ($crgHostCleanupAllowed -and $null -ne $crgHostScratch -and -not $crgHostHeartbeatStopped) {
+        Write-Host "$crgHostTag WARN: the scratch folder $($crgHostScratch.Path) is left in place, because the heartbeat was not confirmed stopped"
+      }
+      if ($crgHostHeartbeatStopped -and $null -ne $crgHostLivenessStream) {
+        try { $crgHostLivenessStream.Dispose() }
+        catch { Write-Host "$crgHostTag WARN: the liveness log's stream could not be closed ($($_.Exception.Message))" }
+      }
+      if ($crgHostCleanupAllowed -and $null -ne $crgHostScratch -and $crgHostHeartbeatStopped) {
+        # The provider part's holds are released only here, where the
+        # completion above confirmed that the review program's descendants
+        # have ended: released earlier, a late open by path would go to
+        # whatever the path leads to by then. They go first because a held
+        # file cannot be deleted; a handle that cannot be released shows
+        # below as a file the cleanup could not remove.
+        foreach ($crgHostHold in @($crgHostContext.Holds)) { try { $crgHostHold.Dispose() } catch { } }
+        # What the cleanup leaves is reported and the exit code stays as
+        # classified: exit 3 here would make the review session drop the
+        # result of a finished review.
+        try {
+          $crgHostScratchClosed = Close-CrgPairedHostScratch -Scratch $crgHostScratch
+          if (-not $crgHostScratchClosed.Ok) {
+            Write-Host "$crgHostTag WARN: scratch cleanup did not remove everything under $($crgHostScratch.Path):"
+            foreach ($crgHostScratchLeft in $crgHostScratchClosed.Left) { Write-Host "$crgHostTag        $crgHostScratchLeft" }
+          }
+        } catch {
+          Write-Host "$crgHostTag WARN: scratch cleanup of $($crgHostScratch.Path) could not be completed: $($_.Exception.Message)"
+        }
+      }
+      if (-not $crgHostCleanupAllowed) { exit 3 }
+    }
+  } finally {
+    try {
+      $null = Set-CrgProcessConsoleEncoding -ConsoleInput -Encoding $crgSavedConsoleInputEncoding
+    } catch { Write-Warning "auto-review.ps1: could not put back the cached console input encoding ($($_.Exception.Message))." }
+    try {
+      $null = Set-CrgProcessConsoleEncoding -Encoding $crgSavedConsoleOutputEncoding
+    } catch { Write-Warning "auto-review.ps1: could not put back the cached console output encoding ($($_.Exception.Message))." }
+  }
 }

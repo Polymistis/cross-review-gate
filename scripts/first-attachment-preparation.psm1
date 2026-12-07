@@ -40,11 +40,9 @@ function Get-CrgCentralFirstAttachmentReviewInput {
     @{ Module = 'central-context'; Name = 'Read-CrgCentralBlobBytes' },
     @{ Module = 'central-context'; Name = 'Read-CrgCentralObjectBatch' },
     @{ Module = 'central-context'; Name = 'Read-CrgCentralCommitLogBytes' },
-    @{ Module = 'central-context'; Name = 'Write-CrgCentralPrivateMessageBlob' },
     @{ Module = 'project-preparation'; Name = 'New-CrgBootstrapProjectPreparationBytes' },
     @{ Module = 'project-preparation'; Name = 'Read-CrgBootstrapProjectPreparationBytes' },
     @{ Module = 'project-preparation'; Name = 'New-CrgProjectPreparationBytes' },
-    @{ Module = 'paired-tree'; Name = 'Read-CrgPairedTreeBytes' },
     @{ Module = 'paired-diff'; Name = 'Get-CrgPairedGitDiffEvidence' },
     @{ Module = 'paired-review-input'; Name = 'New-CrgPreparedFirstAttachmentBundleBytes' }
   )) { $commands[$item.Name] = Get-CrgFirstAttachmentPreparationCommand -Module $item.Module -Name $item.Name }
@@ -86,10 +84,24 @@ function Get-CrgCentralFirstAttachmentReviewInput {
   $preparations.governing = & $commands['New-CrgBootstrapProjectPreparationBytes'] -RuntimeSha256 $runtime.Id -TemplateBytes $template
   $sources = [ordered]@{}
   $sources.governing = & $commands['Read-CrgBootstrapProjectPreparationBytes'] -Bytes $preparations.governing -ExpectedRuntimeSha256 $runtime.Id -TemplateBytes $template
-  $sources.candidate = & $commands['Read-CrgCentralPreparationSource'] -ProjectContext $ProjectContext -PublicTreeOid $indexes.public.TreeOid -PrivateTreeOid $indexes.private.TreeOid
+  $sources.candidate = & $commands['Read-CrgCentralPreparationSource'].Module {
+    param($ProjectContext, $Indexes)
+    Read-CrgCentralIndexedPreparationSource -ProjectContext $ProjectContext -Indexes $Indexes
+  } $ProjectContext $indexes
   $source = $sources.candidate
   $preparations.candidate = & $commands['New-CrgProjectPreparationBytes'] -Kind candidate -RuntimeSha256 $runtime.Id -ConfigBytes $source.ConfigBytes -ValuesBytes $source.ValuesBytes -ModePresent $source.ModePresent -ModeBytes $source.ModeBytes -TemplateBytes $template
-  $trees = & $commands['Read-CrgPairedTreeBytes'] -PublicTreeBytes $indexes.public.TreeBytes -PrivateTreeBytes $indexes.private.TreeBytes -PublicObjectFormat $ProjectContext.Domains.public.ObjectFormat -PrivateObjectFormat $ProjectContext.Domains.private.ObjectFormat -GoverningConfigBytes $sources.governing.ConfigBytes -CandidateConfigBytes $sources.candidate.ConfigBytes
+  $bundleModule = $commands['New-CrgPreparedFirstAttachmentBundleBytes'].Module
+  $treeArguments = @{
+    PublicTreeBytes = $indexes.public.TreeBytes
+    PrivateTreeBytes = $indexes.private.TreeBytes
+    PublicObjectFormat = $ProjectContext.Domains.public.ObjectFormat
+    PrivateObjectFormat = $ProjectContext.Domains.private.ObjectFormat
+  }
+  $treeBasis = & $bundleModule {
+    param($Trees, $GoverningConfig, $CandidateConfig)
+    Read-CrgPreparedTreeBasis @Trees -GoverningConfigBytes $GoverningConfig -CandidateConfigBytes $CandidateConfig
+  } $treeArguments $sources.governing.ConfigBytes $sources.candidate.ConfigBytes
+  $trees = $treeBasis.Trees
   & $commands['Assert-CrgCandidateGrokRecord'] -CandidateConfigBytes $sources.candidate.ConfigBytes
   $blobs = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
   [long]$totalBytes = 0
@@ -127,7 +139,6 @@ function Get-CrgCentralFirstAttachmentReviewInput {
       $evidence.Add($domain + '.history', (& $commands['Read-CrgCentralCommitLogBytes'] -ProjectContext $ProjectContext -Domain $domain))
     }
   }
-  $messageOid = & $commands['Write-CrgCentralPrivateMessageBlob'] -ProjectContext $ProjectContext -Bytes $MessageBytes
   $evidence.Add('COMMIT-MESSAGE.txt', $MessageBytes)
   $identity = [ordered]@{
     'operation-id' = $OperationId; 'project-id' = $attachment.ProjectId; 'attachment-sha256' = $attachmentSha
@@ -138,12 +149,14 @@ function Get-CrgCentralFirstAttachmentReviewInput {
     'public-tree' = $indexes.public.TreeOid; 'private-tree' = $indexes.private.TreeOid
     'private-baseline-tree' = $emptyTree; 'runtime-manifest-sha256' = $runtime.Id
   }
-  $bundle = & $commands['New-CrgPreparedFirstAttachmentBundleBytes'] -IdentityFields $identity -PublicObjectFormat $ProjectContext.Domains.public.ObjectFormat -PrivateObjectFormat $ProjectContext.Domains.private.ObjectFormat -GoverningPreparationBytes $preparations.governing -CandidatePreparationBytes $preparations.candidate -PublicTreeBytes $indexes.public.TreeBytes -PrivateTreeBytes $indexes.private.TreeBytes -RuntimeTemplateBytes $template -ContextBlobBuffers $blobs -EvidenceBuffers $evidence
-  if (-not [string]::Equals($bundle.Metadata.ReviewUnit.Fields['message-private-blob'], $messageOid, [StringComparison]::Ordinal) -or
-      $bundle.Metadata.ReviewUnit.RequiresReview -isnot [bool] -or -not $bundle.Metadata.ReviewUnit.RequiresReview) { throw 'first-attachment assembly differs from the private message write or mandatory review boundary' }
+  $bundle = & $bundleModule {
+    param($Trees, $Identity, $Preparations, $Template, $Blobs, $Evidence, $Basis)
+    New-CrgPreparedBundleCore @Trees -IdentityFields $Identity -GoverningPreparationBytes $Preparations.governing -CandidatePreparationBytes $Preparations.candidate -RuntimeTemplateBytes $Template -ContextBlobBuffers $Blobs -EvidenceBuffers $Evidence -Origin 'first-attachment-v1' -RetainedTreeBasis $Basis
+  } $treeArguments $identity $preparations $template $blobs $evidence $treeBasis
+  if ($bundle.Metadata.ReviewUnit.RequiresReview -isnot [bool] -or -not $bundle.Metadata.ReviewUnit.RequiresReview) { throw 'first-attachment assembly did not require review' }
   return [pscustomobject]@{
     Schema = 1; HasChanges = $hasChanges; RequiresReview = $true; Indexes = $indexes; PreparationSources = $sources
-    ContextBlobBuffers = $blobs; ContextByteCount = $totalBytes; MessagePrivateBlob = $messageOid; Bundle = $bundle
+    ContextBlobBuffers = $blobs; ContextByteCount = $totalBytes; Bundle = $bundle
     ValidationState = 'captured-first-attachment-git-input-data'; ReadyForReview = $false
     PendingBindings = @('retained-bootstrap-runtime-and-project-custody', 'proposed-attachment-custody',
       'message-and-candidate-object-retention', 'materialized-context-custody', 'current-review-child-provenance', 'final-first-attachment-publication-guards')

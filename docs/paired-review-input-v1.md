@@ -45,7 +45,7 @@ after the applicable acquisition checks.
 ## Internal PreparedPair invocation
 
 The integration interface is the `PreparedPair` parameter set, the only
-parameter set of each existing Codex/Claude review host:
+parameter set of each Codex, Claude and Gemini review host:
 
 ```text
 -PreparedPairPath <absolute descriptor path>
@@ -55,10 +55,19 @@ parameter set of each existing Codex/Claude review host:
 -OutDir <owned private attempt directory>
 ```
 
+A host declares its parameters on the script block that holds the wrapper
+and not on the file, so that a start PowerShell refuses ends with exit 3
+("How a host starts" in `scripts/review-common.ps1`). `Get-Command -Syntax`
+on a host file therefore shows no parameters.
+
 Codex also requires explicit
 `ReviewPasses` and nonempty `ReasoningEffort`; neither is resolved from ambient
 child configuration. Existing tier validation remains unchanged. Claude retains
-its existing model/effort and single-pass interface. Provider-specific
+its existing model/effort and single-pass interface. Gemini
+(`scripts/gemini/auto-review.ps1`) runs one pass and takes, beside the
+prepared-pair parameters, an optional `-Model` and no other provider
+parameter (no effort and no budget); an `agy` model ID carries its reasoning
+tier, so the artifact records `REVIEW-EFFORT: n/a`. Provider-specific
 parameters are constrained by the live coordinator's captured policy.
 No environment variable chooses a different pair or preparation.
 The descriptor is input, never a receipt, PASS token or publication capability.
@@ -80,8 +89,139 @@ Matching files alone cannot supply any of those guarantees.
 
 ### Provider-host connection
 
-Each existing review host imports the paired modules from the executed release
-after its function declarations. The host performs no
+A review host is `scripts/<backend>/auto-review.ps1` running the flow in
+`scripts/review-common.ps1`, which every host dot-sources. `Invoke-CrgReviewHost`
+in that file owns what the hosts have in common: process setup, the paired
+input, the scratch folder, the provider snapshot, the check of the folders
+above the review root for instruction files, removal of the Git variables for
+the review program, the heartbeat, the kept liveness log, the verdict artifact
+and the cleanup. The host's own file holds the provider part and passes it as
+a provider description: the names the flow needs, an optional `Prepare` for
+what precedes the review invocation (checks, which may start the review
+program for a capability probe), an optional `SnapshotArguments` for
+further arguments of that provider's snapshot (`GeminiRuntimePaths` is the
+only name the flow forwards), `Invoke` to run the review
+program, an
+optional `KeepLogs` to copy the program's own logs after the flow has asked
+the heartbeat to stop (an unconfirmed stop is reported and the copy still
+runs), and `Resolve` to classify the result into a gate exit, an artifact
+body, summary lines and, for exit 4, the exhaustion classification. The flow
+writes the exhaustion sidecar from that classification, after the verdict
+artifact when the outcome has one; when the sidecar cannot be written, the
+flow exits 3 and tries to keep the failure text the classification carries
+(a failed write of that text only warns). The
+comment above `Invoke-CrgReviewHost` lists the members. The flow imports the
+paired modules from the executed release.
+
+Files under `%TEMP%` are reached by name, and a name can lead to another
+file at each use. The stream file and stderr file of the Claude and Gemini
+hosts and every host's liveness log are therefore written, and copied into
+the attempt
+folder, without a path: through `Open-CrgPairedHostScratchFile`, a handle
+opened by the file's name inside the scratch folder's own handle and checked
+to be the file the scratch created. The folders above the scratch folder
+take no part, so this adds no condition to the ones `New-CrgPairedHostScratch`
+already sets. The Claude and Gemini hosts run their review program through
+`Invoke-NativeStreamCapture`, which returns the result record taken from the
+lines as they arrived and does not read it back from the stream file. The
+heartbeat appends to the liveness log through a stream the flow opens that
+way; where the stream cannot be opened the heartbeat reports to the console
+only and the review goes on.
+
+Other files are still reached by name. After a run that did not end cleanly
+the Claude host reads the stream file and the stderr file by name, for its
+authentication guidance and for the stderr lines it prints. The Codex host
+and its per-pass runner reach all of their working files by name: the
+argument list, the prompt, and each pass's exit code, verdict, events and
+stderr files. The heartbeat samples the sizes of the files it watches by
+name. When the heartbeat's stop is not confirmed, the flow leaves the
+scratch folder in place and names it in a warning.
+
+A file that the Gemini host hands to `agy` by path is held first.
+`Open-CrgPairedHostFileHold` opens the file once by its path and then holds
+that file's own path from the root of its volume, with every link and every
+substituted drive letter resolved: every folder is opened by its name inside
+the handle of the folder above it, never through a link, and held against
+renaming and deletion, and the file is held against writing, renaming and
+deletion and must be the file the path led to. The hold carries the path
+spelled by the volume's GUID name, which a changed drive letter does not
+redirect. It needs a file on a local volume that has a GUID name, below
+folders the caller can list; where a hold cannot be taken the Gemini host
+exits 3. Held this way:
+
+- The `agy` program. The Gemini host's `Get-GeminiReviewCapability` holds
+  the path before the version check, and the check
+  (`Invoke-CrgReviewProgramVersionProbe`, which the Claude host uses too,
+  with its own path) and the launch start the program by the volume
+  spelling. The path of an installed program may pass through links: the
+  hold is then taken on the path of the file the links lead to.
+- The session settings file, written through a handle, then held, read back
+  through the hold and handed to `agy` in the volume spelling. This hold is
+  taken before the snapshot is made, so the folders from the volume root
+  down to the scratch folder are held when the snapshot derives the paths
+  it writes into its harness. `Open-CrgPairedHostScratchFileHold` also ties
+  the hold to the scratch folder's own path: the held file must lie in the
+  folder the scratch's handle holds, and every folder of the scratch
+  folder's path, opened without following a link, must be the held folder
+  at the same depth; otherwise the Gemini host exits 3.
+- The harness programs of the Gemini snapshot: the PowerShell program, the
+  hook script and the file server script, named in the snapshot's
+  configuration by the volume spelling (the scripts as `\\?\Volume{...}`,
+  the PowerShell program as `\\.\Volume{...}`; the comment at the Gemini
+  host's `Get-GeminiSnapshotArguments` records why). The scripts are
+  files of the executed release: `Assert-CrgPairedHostRuntimeFile` requires
+  each held file to have the length and SHA-256 the release manifest gives
+  for it.
+
+The holds of programs and scripts end with the host process, because the
+host cannot confirm when the last program started from them has ended. A
+host that exits while descendants of `agy` still run leaves those paths
+unheld from then on. Where the review session started the host, the
+session terminates what is left after a bounded interval; a host started
+any other way has no such owner. Such a host has exited 3, so no verdict
+rests on what runs after its exit. The
+settings hold is in the context's `Holds`: the flow disposes those, and then
+removes the scratch folder, once the paired completion is confirmed (the
+review program's descendants have ended, the retained input is unchanged
+and the snapshot is removed) and the heartbeat's stop is confirmed;
+otherwise it does neither.
+
+The Gemini snapshot names its root by drive letter in the inventory's root
+line and in the file server's arguments, as the published snapshot does:
+the volume spelling is longer, and the file server bounds the root and an
+entry's path together. `agy` itself takes the agent definition, the hook list
+and the file server configuration from its working folder, and found the
+agent definition only when that folder was named through a drive letter
+(the comment at the Gemini host's `RunInReviewRoot` records the runs; the
+hook list and the file server configuration were not run under the other
+spellings). On that path the folders
+from the volume root to the scratch folder are held by the settings hold,
+and the review root, its folders and its files by the snapshot. The drive
+letter is not held: made to lead elsewhere while `agy` starts, it gives
+`agy` another folder's agent text, hook list and file server command. The
+tool limits of the session settings do not come from that folder. A drive letter changed while a review runs is
+not handled. A new entry in a held folder is not prevented either: the
+shared flow lists the snapshot's folders before the launch and after a run
+that returned a verdict (`Assert-CrgPairedInputSnapshot`) and observes
+nothing in between, so an entry that is in `.agents` only while `agy` runs
+is not seen.
+
+`Save-CrgReviewHostForensicCopy` keeps each log through
+`Write-CrgPairedHostEvidence`, under a name that must be free. The stream
+and stderr files of the Claude and Gemini hosts and the liveness log are
+read through a handle, as above, and the Codex host's files by name. The source is opened
+refusing writers, so that a complete copy is of a file that did not change
+while it was read, and a copy takes the length the source shows once it is
+open and no more. A file is kept as `<name>.partial-copy`, with a warning
+that says which case applies: when another handle on the file refused that
+open and the file was read as it stood, when the capture of the program's
+output did not complete or a write to the file failed, and, for the
+liveness log, when the heartbeat was not confirmed stopped. The complete
+name says that the file was at rest and was copied whole. It does not say
+that the writer wrote every record it meant to: a heartbeat that had to
+drop an append says so on the console, once.
+
+The host performs no
 ambient Git scope capture, loose prompt/mode/consistency lookup or
 public/default output selection.
 
@@ -101,31 +241,100 @@ No public logs path or environment-selected pending destination participates.
 The private coordinator owns path custody and output retention through child
 completion. Runtime/input readers remain held by the host as well.
 
+`New-CrgPairedHostScratch -Prefix -FileNames` in `paired-diff` creates the
+host's scratch folder under `%TEMP%` and, inside it, every working file the
+run writes, each as a new entry through its parent's handle; a taken name
+and a device name are refused. It keeps a handle on the folder and on each
+file until `Close-CrgPairedHostScratch -Scratch`. The handle on the folder
+denies rename and deletion of the folder. The handle on a file has attribute access only and
+shares everything, so the host, its runner and the provider program write and
+read the file by path as before, and a file that no writer reached stays
+empty. A host passes the folder handle to the provider snapshot constructor as
+`-ExpectedTempParentHandle` and closes the scratch only after
+`Complete-CrgPairedHostInput` returned true.
+
+`Close-CrgPairedHostScratch` deletes exactly the files the scratch was created
+with and then the folder; it lists nothing and deletes nothing by path. A file
+is deleted through a handle that excludes every other reader, writer and
+deleter, and only when that handle and the handle held since creation show the
+same file while both are open. Another entry under the name, a file not
+confirmed to be an ordinary single-link file and a file that cannot be opened
+exclusively within a short fixed time are left in place; no attribute is
+changed. A deletion counts when the name is then absent from the held folder
+(Win32 error 2). The folder is deleted only when it is then empty, so a file written under
+a name the scratch was not created with keeps the folder in place. The hold on
+the folder has no delete access, because the provider snapshot pins the
+folder, so the close exchanges it for an owning handle and requires the same
+folder; a folder that cannot be opened again as the same folder is reported
+as not removed.
+
+`Ok` is true only when the folder's name is confirmed absent from `%TEMP%` and
+`Left` is empty. `Left` names, with the reason, each file or folder that is
+not confirmed removed. A host prints `Left` as warnings and keeps the exit
+code of the review. When paired completion is unconfirmed the host does not
+close the scratch, leaves the folder in place and exits 3, as before. These
+functions use a native type of their own in `paired-diff`, separate from
+`CrgAttributeNeutral.NativeV1`, whose members are fixed.
+
 `New-CrgPairedProviderSnapshot -InputBundle -RuntimeTemplateBytes -TempParent
 -Backend` revalidates and copies the input into a separate owned provider root
 (and accepts optional `-ExpectedTempParentHandle` to verify the opened scratch
 parent matches a retained handle identity).
+For a live review, `Open-CrgPairedHostInput` binds the private constructor to
+the authenticated bundle and held read context from the executed runtime.
+Provider scratch setup receives the runtime manifest and scratch state. The
+bound constructor accepts scratch and provider options and materializes the
+authenticated input. The provider snapshot still verifies the complete path
+set and digests through the new file and directory holds before use.
 The original parent input remains unchanged. Evidence files retain the fixed
 names above directly beside REVIEW_SRC. Codex receives a runtime-owned root
 AGENTS.md trust frame; candidate instructions remain exclusively under REVIEW_SRC.
 For `-Backend gemini`, `-GeminiRuntimePaths` supplies runtime-owned
 `PowerShellExe`, `McpServerScript`, `HookScript`, and `AgentSystemPrompt`
-values and materializes an isolated `.agents/` harness beside `REVIEW_SRC`
+values (each path by drive letter, or by the volume's GUID as a host that
+holds the files names it) and materializes an isolated `.agents/` harness beside `REVIEW_SRC`
 (`snapshot-inventory.txt` in `crg-gemini-snapshot-inventory v1` format with
 explicit empty `dir` records under a shared 64 MiB bound,
 `agents/crg-reviewer/agent.md`, `hooks.json`, and
-`plugins/crg/{plugin,mcp_config}.json` using LF-only UTF-8). The standalone
+`plugins/crg/{plugin,mcp_config}.json` using LF-only UTF-8). The
 `scripts/gemini/search-mcp.ps1` stdio MCP server verifies `snapshot-inventory.txt`
 against `-InventorySha256`, pins ordinary non-reparse handles inside `-ReviewRoot`,
 and exposes read-only `list_files`, `read_file`, and `grep_files` tools; the
-standalone `scripts/gemini/path-jail-hook.ps1` PreToolUse hook parses strict
+`scripts/gemini/path-jail-hook.ps1` PreToolUse hook parses strict
 JSON and fails closed (`deny`) for every tool outside those three MCP tools.
-Live paired dispatch, a Gemini review host wrapper, and central runtime
-manifest publication are not wired by this standalone harness.
+`scripts/gemini/auto-review.ps1` is the Gemini review host: the shared flow
+with Gemini's provider part, launching `agy` 1.5.21 or newer in headless
+`stream-json` mode with `--agent crg-reviewer` and a session settings file
+that carries the tool limits: review is requested for an action no allow
+rule covers, the only allow rule is `mcp(crg_search/*)`, and deny rules name
+commands, file writes, built-in file reads and URL access. The host documents the tool restrictions and the limits of verification. The agent definition, the file server and the hook are
+the second layer. As the Codex and Claude hosts do, the host removes the
+trailing whitespace of the response and gives that one text to the shared
+classifier and to the artifact.
+The host adds no verdict rule of its own. It does not check that the
+stream shows the capture being read, and it checks no layout of a verdict
+beyond that classifier. The reader of successful artifacts gives a
+Gemini body to the same classifier and looks for no pass framing in it.
+The host takes `agy` from its
+installer's folder (`agy\bin` below the user's local application data
+folder, asked of the system and not read from a variable) and from
+nowhere else. The CLI may retain conversation data in its user profile. The host requests no retention setting. The host never returns
+exit 4: every `ERROR` result record
+fails closed as exit 3, because no `agy` exhaustion error text is known, and
+the exhaustion readers refuse `gemini`.
+`Open-CrgPairedHostInput` supplies the
+Gemini tool rules, and `bootstrap.ps1` packages the Gemini scripts into a
+release. Paired dispatch does not schedule Gemini: `Get-CrgPairedSessionPolicy`
+selects Codex and Claude only.
 The delivered prompt combines fixed paired framing, governing mode and compiled
-governing PROMPT.md. Reviewers receive the scope's policy-authority
-statements inline and read the complete validated SCOPE.md from the evidence
-snapshot; the identity listing is not duplicated in the prompt. Existing provider tool restrictions,
+governing `PROMPT.md`. Reviewers receive the scope's policy-authority
+statements inline. The prepared-file reader compares `SCOPE.md` against the
+scope rendered from the pinned unit before the host includes the complete file
+as captured data. Larger scopes and other renderings remain available through
+the evidence file. The host includes the complete canonical consistency
+envelope for `skipped-not-configured` and `skipped-not-in-diff`. Reviewers read
+a produced envelope, the complete diff and the commit message from the
+snapshot. Existing provider tool restrictions,
 ancestor-instruction checks, launch, liveness and semantic verdict logic remain.
 Codex additionally corroborates each runner's reported exit file with that
 current Process object's observed exit; a mismatch is invocation failure, never
@@ -195,6 +404,20 @@ sidecar when the receipt records them, as `leg-N-attempt-N.transcript`,
 `.verdict` and `.exhaustion` records under the private
 `refs/crg-pairs/<receipt-sha256>` (`docs/paired-retention-v1.md`).
 
+`Write-CrgPairedHostEvidence -HostInput -Path` writes the verdict, the
+exhaustion sidecar and a preserved errored body into OutDir from `-Bytes`,
+and a copied activity, error or liveness log from `-Source` with
+`-SourceLength`, the number of bytes to take. The file is created
+new under a `.partial` name relative to the held OutDir, written and flushed
+through the handle that creation returned, and renamed through that handle;
+the rename refuses an existing name. `Assert-CrgPairedHostSuccessArtifact
+-HostInput -ArtifactBytes -ScheduledPassCount` runs the origin's
+successful-artifact reader over the bytes a host is about to report as passed.
+When that reader refuses them, the host exits 3 and keeps the artifact as
+`.refused.txt` in place of the verdict file. The JSON records that a
+host's classifiers read are decoded with `ConvertFrom-CrgUniqueJson`
+(`scripts/review-common.ps1`), which refuses a repeated member name.
+
 `Write-CrgPairedExhaustionSidecar -HostInput -Path -Backend -SignatureClass
 -ProcessOutcome` exclusively writes the existing `token-exhaustion` kind with
 paired-v1 identity instead of reviewTreeOid. The host calls this writer only
@@ -236,11 +459,15 @@ not filesystem selectors. The caller owns bounded acquisition and custody.
 The caller imports `private-governance`, `paired-governance`, `paired-tree`,
 `review-preparation` and `project-preparation` from the same retained approved
 runtime. RuntimeTemplateBytes is the exact independently retained runtime prompt
-template, including document-role policy boundaries. The byte reader
-resolves only already imported exported functions by named module/command;
-missing/ambiguous dependencies refuse without ambient module autoload. Module
-names do not authenticate runtime files, so retained-runtime provenance remains
-an explicit caller obligation.
+template, including document-role policy boundaries. The byte reader resolves
+exported dependencies among already imported functions by module and command
+name. Candidate preparation reading resolves the private paired candidate reader
+within the module of the selected governing reader. Mode rendering resolves the
+private formatter and applicable ref validator within the exact selected
+project-preparation module. Missing or ambiguous
+dependencies refuse without ambient module autoload. Module names do not
+authenticate runtime files, so retained-runtime provenance remains an explicit
+caller obligation.
 
 The descriptor reader checks exact grammar/digest and consistency selection
 against `Read-CrgProjectConfigBytes` output. The bundle reader reuses
@@ -253,9 +480,17 @@ envelope refuses. An alleged untouched name-status cannot hide a positively
 parsed section in that raw patch. Leaf and message bytes also reproduce the
 named Git blob OIDs using the respective object format; existence, retention
 and listing-to-pinned-tree provenance still require the caller's actual capture.
+Live capture passes its checked tree entries and leaf map to the private
+constructor. The constructor verifies the listings, object formats and
+recompiled ownership configurations against that result before building the
+inventory. The prepared-file reader independently builds its tree model and
+owns the listing bytes used for caller pin checks before reading any context
+leaf.
 
-Both preparation buffers are reparsed and exactly recompiled with the required
-kind, unit runtime identity and supplied runtime template. Each config must match
+Both preparation buffers must match exact compilation with the required kind,
+unit runtime identity and supplied runtime template. Within a single pair, the
+compiler can reuse the governing render under the complete candidate byte
+comparison specified in `project-preparation-v1.md`. Each config must match
 the corresponding explicit config input. PROMPT.md must equal the governing
 compiled prompt. PROJECT-MODE.txt must equal New-CrgPairedModeBlockBytes with the
 unit's private-parent OID. Candidate values and mode are checked against regular
@@ -281,9 +516,20 @@ encoding; no returned metadata becomes an approval token.
 
 `scripts/paired-preparation.psm1` supplies the dependent internal
 `Get-CrgCentralStagedReviewInput -ProjectContext -OperationId -PreviousPairSha256
--MessageBytes -TempParent -MaximumBlobBytes` interface.
+-MessageBytes -TempParent -MaximumBlobBytes [-PreparationTimer]` interface.
 The caller imports the capture, compiler and bundle modules from the retained
 runtime first. No launcher operation or public caller override is added here.
+
+The optional `-PreparationTimer` accepts a caller-started `Diagnostics.Stopwatch`.
+When supplied, timing requires exactly one imported `Write-CrgPhaseTiming` from
+`central-context` at the selected retained runtime module path. The timing writer
+reports elapsed milliseconds and restarts the stopwatch at each boundary.
+`commit.preparation-indexes` follows copied-index tree identity comparison and,
+for unchanged trees, tree listing capture. For changed trees,
+`commit.preparation-sources` follows diff, tree listing, preparation source and
+context blob capture. `commit.preparation-bundle` follows history acquisition and
+bundle assembly, including derivation and verification of the message digest and
+blob ID. Timing leaves operation and runtime custody with the live coordinator.
 
 Capture and check the attached project record against the explicit context,
 then capture both retained indexes. Two unchanged trees return HasChanges=false
@@ -296,11 +542,12 @@ project-size quota applies. Every declared context file remains mandatory,
 without truncation or omission.
 Symlink bytes and gitlink metadata remain data, not materialization support.
 
-Capture both raw-domain diffs and pinned histories, write/read back the exact
-message blob only in the private database, and call the deterministic constructor.
-Identity fields come from captured association, parents, indexes and runtime;
-only the live coordinator supplies the operation and preceding-pair IDs.
-The result retains indexes, both source bindings, context bytes, message identity
+Capture both raw-domain diffs and pinned histories, and pass the exact message
+bytes to the deterministic constructor for the review-unit digest and private blob
+ID. The live coordinator writes and verifies the message object after passing
+review and live publication checks. Identity fields come from captured association,
+parents, indexes and runtime; only the live coordinator supplies the operation and
+preceding-pair IDs. The result retains indexes, both source bindings, context bytes
 and assembled bundle. All successful results have ReadyForReview=false.
 
 This command performs Git preparation, not approval. The preceding-pair digest
@@ -324,7 +571,7 @@ digests and the message blob OID are calculated, never accepted as overrides.
 EvidenceBuffers is an exact case-sensitive map of raw byte arrays:
 public.patch, private.patch, public.stat, private.stat, public.name-status,
 private.name-status, public.history, private.history and COMMIT-MESSAGE.txt.
-The constructor recompiles both preparations, validates the full candidate tree
+The constructor verifies both preparations, validates the full candidate tree
 ownership union and every supplied blob, builds an ordinal context inventory,
 and uses the same consistency producer as the reader. PROMPT.md and mode come
 only from the compiled preparations. Display diff combines the raw patches beneath
@@ -358,8 +605,9 @@ valid history can exceed a provider's complete-input capacity without being
 malformed; such a failure supplies no review approval or truncation authority.
 SCOPE.md derives from the identity fields and states the preceding/candidate
 governance boundary. No arbitrary displayed scope, prompt, mode, report or
-inventory is accepted. The final bundle passes the existing complete byte reader
-before return.
+inventory is accepted. Before return, the bundle reader checks the assembled
+bytes and verifies that the preparations compiled in this call match the
+origin's governing reader, kinds, buffer digests, unit runtime and template.
 
 Success returns DescriptorBytes, DescriptorSha256, Buffers and Metadata, with
 ReadyForReview=false. This is deterministic data assembly, not Git acquisition,
@@ -476,10 +724,12 @@ retained `ReadFile -Path -Maximum` callback. The caller supplies the descriptor
 and two raw-tree digest pins, expected retained runtime identity/template and
 explicit per-buffer/blob byte bounds. Require one present
 byte-array result within each bound. Parse the digest-bound descriptor fields
-before interpreting object formats, recompile both preparations, validate the
-complete paired tree namespace before resolving REVIEW_SRC leaves, and rerun
-the full bundle reader before returning metadata. Ordinary source bytes remain
-exact; this reader supports the same regular-file modes as the materializer.
+before interpreting object formats, canonically validate private copies of both
+preparations, and validate the complete paired tree namespace before resolving
+REVIEW_SRC leaves. Before returning metadata, the bundle reader verifies that
+the preparations read in this call match the origin's governing reader, kinds,
+exact buffer digests, unit runtime and template. Ordinary source bytes remain
+exact. This reader supports the same regular-file modes as the materializer.
 
 The callback owns no-follow directory/file leases through child completion;
 the live host/coordinator still checks the exact materialized namespace. This
@@ -585,17 +835,19 @@ verified absence from the selected domain's name-status yields
 Preserve existing supported input decoding and fail-closed diagnostics.
 
 Generate one envelope and validate with `Test-PlanConsistencyEvidenceEnvelope`
-before either host launches. A produced report's documentary findings retain
+before any host launches. A produced report's documentary findings retain
 the prompt's treatment (QUALITY only for drift the change adds or causes);
 missing/malformed or required indeterminate evidence
 retains the existing refusal/BLOCKER boundary. Only validated PreparedPair inputs can
-use this shared producer. Both hosts present the same report and instructions.
+use this shared producer. Every host presents the same report and the same
+consistency instructions; the tool rules of the prompt are each provider's
+own.
 
 ## Explicit paired artifact identity
 
 Paired output extends producer-owned metadata, not the reviewer verdict body
-protocol. The paired header has exactly these ten lines, then one blank line,
-then the existing semantic verdict body:
+protocol. A Codex, Claude or Gemini host writes exactly these ten header
+lines, then one blank line, then the existing semantic verdict body:
 
 ```text
 REVIEW-INPUT: paired-v1
@@ -604,13 +856,18 @@ REVIEW-UNIT-SHA256: <sha256>
 REVIEW-PUBLIC-TREE-OID: <public-oid>
 REVIEW-PRIVATE-TREE-OID: <private-oid>
 DIFF-SHA256: <display-diff-sha256>
-REVIEW-BACKEND: <codex-or-claude>
+REVIEW-BACKEND: <codex, claude or gemini>
 REVIEW-EFFORT: <existing provider effort value>
 REVIEW-SEVERITY-CONTRACT: blocker-only
 REVIEW-DURATION-SECS: <existing canonical duration value>
 
 <existing verdict body>
 ```
+
+The reader also accepts an artifact with `REVIEW-BACKEND: grok`, which no
+host named above writes. Its header carries the lines
+`REVIEW-REQUESTED-MODEL:` and `REVIEW-PROVIDER-METADATA:` after these
+(`docs/v2.2-grok-reviewer-design.md`).
 
 The wrapper emits metadata from validated captured inputs, never model prose.
 `New-CrgPairArtifactBytes` and `Read-CrgPairArtifactBytes` in paired-governance
@@ -627,10 +884,17 @@ perform no file I/O or provider calls and cannot enable paired review alone.
 `Read-CrgSuccessfulPairArtifactBytes` takes the same reader parameters plus
 the live caller's ScheduledPassCount. Classify with the shared pure
 Get-VerdictExitCode in scripts/review-common.ps1, the same classifier the review
-wrappers use, without changing category, severity or VERDICT precedence. Claude requires one unframed successful body. Codex requires
+wrappers use, without changing category, severity or VERDICT precedence.
+Claude requires one unframed successful body: no line may begin, after
+spaces or tabs, with `=`. Gemini requires one successful body, which is
+not searched for pass framing: the Gemini host writes none, the body is
+classified whole, and a line that begins with `=` is verdict text. Codex
+requires
 the exact producer pass separators, ordered contiguous pass numbers, matching
-denominators/count and complete successful bodies. Unknown/malformed separators,
-leading content, failed-closed envelopes or any unsuccessful body refuse.
+denominators/count and complete successful bodies; in a Codex body an
+unknown or malformed separator, or content before the first separator,
+refuses. A failed-closed envelope or any unsuccessful body refuses for
+every provider.
 Generated group boundaries retain the producer's LF framing; model prose within
 a body retains the existing classifier semantics. The general metadata reader
 continues to admit unsuccessful forensic bodies and does not gain success authority.
@@ -693,9 +957,12 @@ pending compiler, Git or filesystem bindings listed by the returned object.
 
 `scripts/paired-review-session.psm1` exports `Invoke-CrgPairedReviewSession` and
 `Invoke-CrgFirstAttachmentReviewSession`, each requiring the retained runtime,
-captured input and canonical authoring agent. The distinct first-attachment origin
-uses runtime bootstrap authority, never a fabricated preceding pair. Both hosts
-accept `-PreparedOrigin paired-v1|first-attachment-v1` with exact descriptor and
+captured input and canonical authoring agent (`codex`, `claude`, or `gemini`).
+For ordinary changes, `codex` routes to `claude`, and `claude` or `gemini`
+route to `codex`; changes to `scripts/paired-review-session.psm1` require
+separate `codex` and `claude` legs. The distinct first-attachment origin
+uses runtime bootstrap authority, never a fabricated preceding pair. Every host
+accepts `-PreparedOrigin paired-v1|first-attachment-v1` with exact descriptor and
 public/private tree-transfer digest pins. Origin-specific readers and artifact
 writers reject cross-origin records.
 
@@ -713,7 +980,7 @@ publication authority. The caller receives current review identity, legs, attemp
 and private evidence location; final publication guards remain the caller's duty.
 
 Snapshot-construction exceptions retain partial ownership and exact cleanup state.
-Both hosts retain the original failure and refuse generic scratch cleanup after
+Every host retains the original failure and refuses generic scratch cleanup after
 such a failure. No pathname-based retry may reinterpret disposed custody as an
 owned snapshot. Successful construction retains the existing exact cleanup path.
 

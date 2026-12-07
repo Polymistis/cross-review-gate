@@ -24,7 +24,7 @@ function Get-CrgPairedSessionDigest {
 function Get-CrgPairedSessionPolicy {
   param([object]$CapturedInput, [string]$AuthoringAgent)
   # Ordinal: -ceq/-cne/-cin and string overloads compare by culture and ignore characters such as U+00AD.
-  if (-not ([string]::Equals($AuthoringAgent, 'codex', [StringComparison]::Ordinal) -or [string]::Equals($AuthoringAgent, 'claude', [StringComparison]::Ordinal))) { throw 'paired dispatch requires the canonical authoring agent, not a reviewer override' }
+  if (-not [System.Linq.Enumerable]::Contains([string[]]@('codex', 'claude', 'gemini'), [string]$AuthoringAgent, [StringComparer]::Ordinal)) { throw 'paired dispatch requires the canonical authoring agent, not a reviewer override' }
   $protectedChange = $false
   foreach ($domain in @('public', 'private')) {
     $bytes = $CapturedInput.Bundle.Buffers[$domain + '.name-status']
@@ -194,14 +194,16 @@ function Invoke-CrgPairedReviewSessionCore {
   [CmdletBinding()]
   param([Parameter(Mandatory = $true)][object]$Runtime,
     [Parameter(Mandatory = $true)][object]$CapturedInput,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude)\z', Options = 'None')][string]$AuthoringAgent,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:paired-v1|first-attachment-v1)\z', Options = 'None')][string]$Origin)
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|gemini)\z', Options = 'None')][string]$AuthoringAgent,
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:paired-v1|first-attachment-v1)\z', Options = 'None')][string]$Origin,
+    [Diagnostics.Stopwatch]$PhaseTimer)
   if ($null -eq $Runtime -or $Runtime.Id -cnotmatch '\A[0-9a-f]{64}\z' -or
       $Runtime.Payloads -isnot [System.Collections.IDictionary] -or
       $null -eq $CapturedInput -or $CapturedInput.HasChanges -isnot [bool] -or
       ([string]::Equals($Origin, 'paired-v1', [StringComparison]::Ordinal) -and -not $CapturedInput.HasChanges)) {
     throw 'paired dispatch requires one retained runtime and captured input for the explicit origin'
   }
+  $writePhaseTiming = if ($null -ne $PhaseTimer) { Get-CrgPairedSessionCommand -Runtime $Runtime -Module central-context -Name Write-CrgPhaseTiming }
   $firstNames = @{
     'Read-CrgReviewUnitBytes' = 'Read-CrgFirstAttachmentUnitBytes'
     'Read-CrgSuccessfulPairArtifactBytes' = 'Read-CrgSuccessfulFirstAttachmentArtifactBytes'
@@ -252,9 +254,11 @@ function Invoke-CrgPairedReviewSessionCore {
     $output = Open-CrgPairedSessionOutput -Runtime $Runtime -PrivateGitDir $unit.Fields['private-git-dir'] -OperationId $unit.Fields['operation-id']
     $engine = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -ceq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' })
     Write-Host '[paired-review] reviewing captured software and private governance...'
+    if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase 'commit.review-preparation' }
     foreach ($leg in $policy.Legs) {
       $backend = $leg.PreferredProvider
       for ($attemptNumber = 1; $attemptNumber -le $policy.MaximumAttempts; $attemptNumber++) {
+        $attemptTiming = if ($null -ne $writePhaseTiming) { "leg=$($leg.Leg) attempt=$attemptNumber provider=$backend" }
         & $commands['Assert-CrgPairedInputSnapshot'] -Snapshot $snapshot
         $attempt = New-CrgPairedSessionAttempt -Runtime $Runtime -Output $output -Leg $leg.Leg -Attempt $attemptNumber
         $errorCode = 0
@@ -281,6 +285,7 @@ function Invoke-CrgPairedReviewSessionCore {
           else { $allQuiescent = $true }
           throw
         }
+        if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase "commit.reviewer-startup $attemptTiming" }
         $rootExitedWithDescendants = $false
         do {
           $observations = @(& $commands['Wait-CrgPairedReviewProcess'] -Session $process -TimeoutMilliseconds 10000)
@@ -300,6 +305,7 @@ function Invoke-CrgPairedReviewSessionCore {
         if (-not $observation.ProcessCreated -or -not $observation.ExitObserved -or $observation.ActiveProcesses -ne 0 -or
             -not $observation.Quiescent -or -not $observation.Closed -or $null -ne $observation.Error) { throw 'paired review completion did not establish actual root exit and complete descendant drain' }
         $allQuiescent = $true; $process = $null
+        if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase "commit.reviewer-execution $attemptTiming" }
         & $commands['Assert-CrgPairedInputSnapshot'] -Snapshot $snapshot
         $transcript.Flush($true)
         if ($transcript.Length -gt 67108864) { throw 'paired wrapper transcript exceeds the acquisition bound' }
@@ -352,6 +358,7 @@ function Invoke-CrgPairedReviewSessionCore {
           VerdictFileName = if ($verdicts.Count -eq 1) { $verdicts[0] } else { $null }
           TranscriptBytes = $transcriptBytes; VerdictBytes = $verdictBytes; ExhaustionBytes = $exhaustionBytes
         })
+        if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase "commit.reviewer-evidence $attemptTiming" }
         if ($observation.ExitCode -eq 0) { break }
         $backend = if ($backend -ceq 'claude') { 'codex' } else { 'claude' }
       }
@@ -440,7 +447,8 @@ function Invoke-CrgPairedReviewSession {
   [CmdletBinding()]
   param([Parameter(Mandatory = $true)][object]$Runtime,
     [Parameter(Mandatory = $true)][object]$CapturedInput,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude)\z', Options = 'None')][string]$AuthoringAgent)
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|gemini)\z', Options = 'None')][string]$AuthoringAgent,
+    [Diagnostics.Stopwatch]$PhaseTimer)
   return Invoke-CrgPairedReviewSessionCore @PSBoundParameters -Origin 'paired-v1'
 }
 
@@ -448,7 +456,7 @@ function Invoke-CrgFirstAttachmentReviewSession {
   [CmdletBinding()]
   param([Parameter(Mandatory = $true)][object]$Runtime,
     [Parameter(Mandatory = $true)][object]$CapturedInput,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude)\z', Options = 'None')][string]$AuthoringAgent)
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|gemini)\z', Options = 'None')][string]$AuthoringAgent)
   return Invoke-CrgPairedReviewSessionCore @PSBoundParameters -Origin 'first-attachment-v1'
 }
 

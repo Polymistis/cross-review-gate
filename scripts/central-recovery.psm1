@@ -76,7 +76,7 @@ function Invoke-CrgCentralResume {
     $identity = & $recordReader.Module {
       param([byte[]]$Bytes)
       $lines = Read-CrgPairRecords -Bytes $Bytes -Maximum 16384
-      $origin = if ([string]::Equals($lines[0], 'crg-handoff v1', [StringComparison]::Ordinal)) { 'paired-v1' }
+      $origin = if ([Linq.Enumerable]::Contains([string[]]@('crg-handoff v1', 'crg-handoff v2'), $lines[0], [StringComparer]::Ordinal)) { 'paired-v1' }
         elseif ([string]::Equals($lines[0], 'crg-first-attachment-handoff v1', [StringComparison]::Ordinal)) { 'first-attachment-v1' }
         else { throw 'resume requires a supported exact handoff header' }
       $names = @(Get-CrgHandoffNames -Origin $origin)
@@ -103,6 +103,8 @@ function Invoke-CrgCentralResume {
     $state = & $classify -HandoffBytes $handoffBytes -ReceiptBytes $record.ReceiptBytes -PointerBytes $pointerBytes -ActualPublicOid $project.Domains.public.Parent -ActualPrivateOid $project.Domains.private.Parent -PublicObjectFormat $project.Domains.public.ObjectFormat -PrivateObjectFormat $project.Domains.private.ObjectFormat
     if (-not [string]::Equals($state.RuntimeManifestSha256, $runtime.Id, [StringComparison]::Ordinal) -or
         -not [string]::Equals($state.HandoffSha256, $Context.ResumeHandoffSha256, [StringComparison]::Ordinal)) { throw 'resume transaction differs from the selected retained release or handoff' }
+    if ($state.WorktreeCandidate -isnot [bool]) { throw 'resume handoff lacks a validated landing mode' }
+    $worktreeLanding = $state.WorktreeCandidate
     $buffers = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
     foreach ($name in $record.Files.Keys) {
       if (-not [System.Linq.Enumerable]::Contains([string[]]@('receipt.txt', 'prepared-pair.txt', 'public.tree', 'private.tree'), [string]$name, [System.StringComparer]::Ordinal) -and -not $name.StartsWith('leg-', [StringComparison]::Ordinal)) { $buffers.Add($name, $record.Files[$name]) }
@@ -110,6 +112,11 @@ function Invoke-CrgCentralResume {
     $indexes = [ordered]@{}
     $getIndex = & $getCommand -Runtime $runtime -Module central-context -Name Get-CrgCentralIndexTree
     foreach ($domain in @('public', 'private')) {
+      if ($worktreeLanding) {
+        $indexes.Add($domain, [pscustomobject]@{ Domain = $domain; TreeOid = $fields[$domain + '-tree']
+          TreeBytes = $record.Files[$domain + '.tree']; ValidationState = 'worktree-index-tree' })
+        continue
+      }
       $index = & $getIndex -ProjectContext $project -Domain $domain
       if (-not [string]::Equals($index.TreeOid, $fields[$domain + '-tree'], [StringComparison]::Ordinal) -or
           -not [string]::Equals((& $helpers['Get-CrgPublicationDigest'] -Bytes $index.TreeBytes), (& $helpers['Get-CrgPublicationDigest'] -Bytes $record.Files[$domain + '.tree']), [StringComparison]::Ordinal)) { throw "resume $domain index no longer matches the recorded candidate" }
@@ -131,7 +138,7 @@ function Invoke-CrgCentralResume {
       $attachmentRegistered = $true
     }
     & $assertGuard -ProjectContext $project -OperationLock $operation.OperationLock -CapturedInput $input -Origin $origin -GuardCustody $guard
-    & $helpers['Assert-CrgCentralCapturedState'] -Operation $operation -CapturedInput $input -Origin $origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $handoffBytes
+    & $helpers['Assert-CrgCentralCapturedState'] -Operation $operation -CapturedInput $input -Origin $origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $handoffBytes -WorktreeLanding:$worktreeLanding
     $assertInstructions = & $getCommand -Runtime $runtime -Module central-instructions -Name Assert-CrgCentralInstructionDiscovery
     $null = & $assertInstructions -Operation $operation -CapturedInput $input
     & $helpers['Invoke-CrgCentralAuthorLint'] -Operation $operation -CapturedInput $input -Origin $origin
@@ -150,7 +157,7 @@ function Invoke-CrgCentralResume {
     if (-not [string]::Equals($review.ReviewUnitSha256, $state.ReviewUnitSha256, [StringComparison]::Ordinal) -or
         -not [string]::Equals($review.DescriptorSha256, $input.Bundle.DescriptorSha256, [StringComparison]::Ordinal)) { throw 'fresh recovery review does not bind the immutable input' }
     & $assertGuard -ProjectContext $project -OperationLock $operation.OperationLock -CapturedInput $input -Origin $origin -GuardCustody $guard
-    & $helpers['Assert-CrgCentralCapturedState'] -Operation $operation -CapturedInput $input -Origin $origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $handoffBytes
+    & $helpers['Assert-CrgCentralCapturedState'] -Operation $operation -CapturedInput $input -Origin $origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $handoffBytes -WorktreeLanding:$worktreeLanding
     $native = (& $getCommand -Runtime $runtime -Module paired-diff -Name Assert-CrgPairedOperationLock).Module
     $recoveryEvidence = Write-CrgCentralRecoveryEvidence -Operation $operation -State $state -Review $review -NativeModule $native
     if ($attachmentRegistered) {
@@ -166,11 +173,11 @@ function Invoke-CrgCentralResume {
         $expected[$domain] = $resultOid
       }
     }
-    & $helpers['Assert-CrgCentralCapturedState'] -Operation $operation -CapturedInput $input -Origin $origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $handoffBytes
+    & $helpers['Assert-CrgCentralCapturedState'] -Operation $operation -CapturedInput $input -Origin $origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $handoffBytes -WorktreeLanding:$worktreeLanding
     if (-not [string]::Equals($fields['public-parent'], $fields['public-result'], [StringComparison]::Ordinal)) {
       $postCommit = & $getCommand -Runtime $runtime -Module central-guards -Name Invoke-CrgCentralLfsPostCommit
-      $null = & $postCommit -ProjectContext $project -OperationLock $operation.OperationLock -GuardCustody $guard -ExpectedPublicOid $fields['public-result']
-      & $helpers['Assert-CrgCentralCapturedState'] -Operation $operation -CapturedInput $input -Origin $origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $handoffBytes
+      $postCommitResult = & $postCommit -ProjectContext $project -OperationLock $operation.OperationLock -GuardCustody $guard -ExpectedPublicOid $fields['public-result']
+      & $helpers['Assert-CrgCentralCapturedState'] -Operation $operation -CapturedInput $input -Origin $origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $handoffBytes -PostCommitResult $postCommitResult -WorktreeLanding:$worktreeLanding
     }
     if ($attachmentRegistered) {
       $install = & $getCommand -Runtime $runtime -Module central-guards -Name Install-CrgCentralGuards
@@ -192,11 +199,11 @@ function Invoke-CrgCentralResume {
         & $writeState -ProjectContext $project -OperationLock $operation.OperationLock -Leaf crg-attachment -Bytes $operation.AttachmentBytes
       }
     }
-    & $helpers['Assert-CrgCentralCapturedState'] -Operation $operation -CapturedInput $input -Origin paired-v1 -ExpectedRefs $expected -ExpectedPointerBytes $completed -ExpectedHandoffBytes $handoffBytes
+    & $helpers['Assert-CrgCentralCapturedState'] -Operation $operation -CapturedInput $input -Origin paired-v1 -ExpectedRefs $expected -ExpectedPointerBytes $completed -ExpectedHandoffBytes $handoffBytes -WorktreeLanding:$worktreeLanding
     $remove = & $getCommand -Runtime $runtime -Module paired-state -Name Remove-CrgPairHandoff
     & $releaseReads -Owner $operation.ReadOwner -Paths @((Join-Path $project.Domains.public.GitDir 'crg-handoff'))
     & $remove -ProjectContext $project -OperationLock $operation.OperationLock -ExpectedBytes $handoffBytes
-    & $helpers['Assert-CrgCentralCapturedState'] -Operation $operation -CapturedInput $input -Origin paired-v1 -ExpectedRefs $expected -ExpectedPointerBytes $completed
+    & $helpers['Assert-CrgCentralCapturedState'] -Operation $operation -CapturedInput $input -Origin paired-v1 -ExpectedRefs $expected -ExpectedPointerBytes $completed -WorktreeLanding:$worktreeLanding
     if ($attachmentRegistered) {
       $cleanup = & $getCommand -Runtime $runtime -Module central-attachment -Name Remove-CrgCentralAttachmentProposal
       $null = & $cleanup -Operation $operation

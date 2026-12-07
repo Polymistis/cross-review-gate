@@ -396,24 +396,29 @@ function Read-CrgHostRequest {
   $request.TargetRepo = [CrgTransport.NativeV2]::LocalPath($request.TargetRepo)
   $operation = $request.Operation
   Assert-CrgTransportProperties -Value $operation -Names @('Name', 'All', 'Paths', 'MessageFile', 'AuthoringAgent', 'PrivateGitDir', 'PushInput', 'PushRemoteName', 'PushRemoteLocation')
-  if ($operation.Name -isnot [string] -or -not [Linq.Enumerable]::Contains([string[]]@('Status', 'Open', 'Stage', 'Commit', 'Resume', 'Attach', 'PushCheck'), $operation.Name, [StringComparer]::Ordinal)) { throw 'invalid local gate operation' }
+  if ($operation.Name -isnot [string] -or -not [Linq.Enumerable]::Contains([string[]]@('Status', 'Open', 'Stage', 'Review', 'ReviewAndCommit', 'Commit', 'Resume', 'Attach', 'PushCheck'), $operation.Name, [StringComparer]::Ordinal)) { throw 'invalid local gate operation' }
   if ($operation.All -isnot [bool] -or $operation.Paths -isnot [array] -or $operation.Paths.Count -gt 4096) { throw 'invalid local gate path selection' }
   foreach ($path in $operation.Paths) { if ($path -isnot [string] -or [string]::IsNullOrWhiteSpace($path) -or $path.Length -gt 32767 -or $path -match '[\x00-\x1f\x7f]') { throw 'invalid local gate selected path' } }
   foreach ($name in @('MessageFile', 'AuthoringAgent', 'PrivateGitDir', 'PushRemoteName', 'PushRemoteLocation')) {
     $value = $operation.$name
     if ($null -ne $value -and ($value -isnot [string] -or $value.Length -gt 32767 -or $value -match '[\x00-\x1f\x7f]')) { throw 'invalid local gate string field' }
   }
-  if ([string]::Equals($operation.Name, 'Stage', [StringComparison]::Ordinal)) {
-    if ($operation.All -eq ($operation.Paths.Count -gt 0)) { throw 'Stage requires All or explicit paths' }
-  } elseif ($operation.All -or $operation.Paths.Count -ne 0) { throw 'path selection requires Stage' }
-  $hasMessage = [Linq.Enumerable]::Contains([string[]]@('Commit', 'Attach'), $operation.Name, [StringComparer]::Ordinal)
-  if ($hasMessage) {
-    if ([string]::IsNullOrWhiteSpace($operation.MessageFile) -or -not [Linq.Enumerable]::Contains([string[]]@('codex', 'claude'), [string]$operation.AuthoringAgent, [StringComparer]::Ordinal)) { throw 'Commit and Attach require a message file and author' }
-    if ($operation.MessageFile -match '\A(?:[A-Za-z]:[^\\/]|[\\/])' -or $operation.MessageFile -match '\A[A-Za-z]:\z') { throw 'message paths require a project-relative path or an explicit absolute local path' }
+  $isReview = $operation.Name -cin @('Review', 'ReviewAndCommit')
+  if ($isReview -or $operation.Name -ceq 'Stage') {
+    if ($operation.All -eq ($operation.Paths.Count -gt 0)) { throw "$($operation.Name) requires All or explicit paths" }
+  } elseif ($operation.All -or $operation.Paths.Count -ne 0) { throw 'path selection requires Stage or Review' }
+  $acceptsMessage = $isReview -or [Linq.Enumerable]::Contains([string[]]@('Commit', 'Attach'), $operation.Name, [StringComparer]::Ordinal)
+  if ($acceptsMessage) {
+    if (-not [Linq.Enumerable]::Contains([string[]]@('codex', 'claude', 'gemini'), [string]$operation.AuthoringAgent, [StringComparer]::Ordinal)) { throw "$($operation.Name) requires an author" }
+    $operation.MessageFile = [string]$operation.MessageFile
+    if ($operation.Name -cne 'Review' -and $operation.MessageFile.Length -eq 0) { throw "$($operation.Name) requires a message file" }
+  } elseif (-not [string]::IsNullOrEmpty($operation.MessageFile) -or -not [string]::IsNullOrEmpty($operation.AuthoringAgent)) { throw 'message fields require Review, Commit or Attach' }
+  if (-not [string]::IsNullOrEmpty($operation.MessageFile)) {
+    if ([string]::IsNullOrWhiteSpace($operation.MessageFile) -or $operation.MessageFile -match '\A(?:[A-Za-z]:[^\\/]|[\\/])' -or $operation.MessageFile -match '\A[A-Za-z]:\z') { throw 'message paths require a project-relative path or an explicit absolute local path' }
     $messagePath = [CrgTransport.NativeV2]::LocalPath([IO.Path]::Combine($request.TargetRepo, $operation.MessageFile))
     if (-not $messagePath.StartsWith(($request.TargetRepo.TrimEnd('\') + '\'), [StringComparison]::OrdinalIgnoreCase)) { throw 'gate message files must remain inside the admitted project' }
     $operation.MessageFile = $messagePath
-  } elseif (-not [string]::IsNullOrEmpty($operation.MessageFile) -or -not [string]::IsNullOrEmpty($operation.AuthoringAgent)) { throw 'message fields require Commit or Attach' }
+  }
   if (-not [string]::Equals($operation.Name, 'Attach', [StringComparison]::Ordinal) -and -not [string]::IsNullOrEmpty($operation.PrivateGitDir)) { throw 'private database selection requires Attach' }
   if (-not [string]::IsNullOrEmpty($operation.PrivateGitDir)) { $operation.PrivateGitDir = [CrgTransport.NativeV2]::LocalPath($operation.PrivateGitDir) }
   if ([string]::Equals($operation.Name, 'PushCheck', [StringComparison]::Ordinal)) {
@@ -642,6 +647,7 @@ function Assert-CrgHostAssociation {
   $capture = @(Get-Command Read-CrgCentralBlobBytes -Module central-context -CommandType Function -ListImported)[0].Module
   $retention = @(Get-Command Read-CrgCompletedPairRetention -Module paired-retention -CommandType Function -ListImported)[0].Module
   $readLine = & $capture { Get-Command Get-CrgStatusGitLine -CommandType Function }
+  $readLines = & $capture { Get-Command Get-CrgStatusGitLines -CommandType Function }
   $gitExe = & $capture { Get-CrgCentralGitExecutable }
   $executableModule = (Get-Command Open-CrgPairedExecutableRead -Module paired-operation -CommandType Function).Module
   $gitOwner = $null; $retainExecutable = $false
@@ -656,13 +662,16 @@ function Assert-CrgHostAssociation {
       $database = if ([string]::Equals($domain, 'public', [StringComparison]::Ordinal)) { $common } else { $privateDir }
       $indirection = $Lease.Read((Join-Path $directory 'commondir'), 16384, $true)
       $prefix = @("--git-dir=$directory", "--work-tree=$root")
-      $actualCommon = (& $readLine -Arguments ($prefix + @('rev-parse', '--path-format=absolute', '--git-common-dir')) -GitExe $gitExe).Replace('/', '\')
-      $objects = (& $readLine -Arguments ($prefix + @('rev-parse', '--path-format=absolute', '--git-path', 'objects')) -GitExe $gitExe).Replace('/', '\')
+      $namespaceArguments = $prefix + @('rev-parse', '--path-format=absolute', '--git-common-dir', '--git-path', 'objects')
+      $actualCommon, $objects = & $readLines -Arguments $namespaceArguments -Count 2 -GitExe $gitExe
+      $actualCommon = $actualCommon.Replace('/', '\')
+      $objects = $objects.Replace('/', '\')
       if (-not [string]::Equals($actualCommon, $database, [StringComparison]::OrdinalIgnoreCase) -or -not [string]::Equals($objects, (Join-Path $database 'objects'), [StringComparison]::OrdinalIgnoreCase)) { throw 'host admission Git namespace differs from the retained association' }
       [CrgTransport.NativeV2]::AuthorizeDatabase($Pipe, $Lease, $objects, $false)
       foreach ($leaf in @('alternates', 'http-alternates')) {
         if ($null -ne $Lease.Read((Join-Path $objects ('info\' + $leaf)), 65536, $true)) { throw 'host admission refuses object alternates' }
       }
+      # Query the format only after retaining the object directory and checking alternates.
       $format = & $readLine -Arguments ($prefix + @('rev-parse', '--show-object-format')) -GitExe $gitExe
       if (-not [Linq.Enumerable]::Contains([string[]]@('sha1', 'sha256'), $format, [StringComparer]::Ordinal)) { throw 'host admission object format is unsupported' }
       $domains[$domain] = [pscustomobject]@{ GitDir = $directory; CommonDir = $database; ObjectDir = $objects; ObjectFormat = $format }
@@ -672,7 +681,9 @@ function Assert-CrgHostAssociation {
       $handoff = & (Get-Command Read-CrgPairHandoffBytes -Module paired-governance).Module {
         param($Bytes)
         $lines = Read-CrgPairRecords -Bytes $Bytes -Maximum 16384
-        $origin = if ([string]::Equals($lines[0], 'crg-first-attachment-handoff v1', [StringComparison]::Ordinal)) { 'first-attachment-v1' } elseif ([string]::Equals($lines[0], 'crg-handoff v1', [StringComparison]::Ordinal)) { 'paired-v1' } else { throw 'invalid host admission handoff origin' }
+        $origin = if ([string]::Equals($lines[0], 'crg-first-attachment-handoff v1', [StringComparison]::Ordinal)) { 'first-attachment-v1' }
+          elseif ([Linq.Enumerable]::Contains([string[]]@('crg-handoff v1', 'crg-handoff v2'), $lines[0], [StringComparer]::Ordinal)) { 'paired-v1' }
+          else { throw 'invalid host admission handoff origin' }
         $names = @(Get-CrgHandoffNames -Origin $origin)
         if ($lines.Count -ne $names.Count + 1) { throw 'invalid host admission handoff fields' }
         $fields = @{}
@@ -723,7 +734,13 @@ function Invoke-CrgHostConnection {
   $lease = $null; $retained = $false; $executionAttempted = $false
   try {
     $frame = [CrgTransport.NativeV2]::ReadFrame($Pipe, 10000)
-    if ($frame.Kind -eq 6 -and $frame.Bytes.Length -eq 0) { [CrgTransport.NativeV2]::WriteFrame($Pipe, 6, [byte[]]@()); return }
+    if ($frame.Kind -eq 6) {
+      if ($frame.Bytes.Length -eq 0) { [CrgTransport.NativeV2]::WriteFrame($Pipe, 6, [byte[]]@()); return }
+      if ($frame.Bytes.Length -ne 64 -or $Origin.Id -cnotmatch '\A[0-9a-f]{64}\z' -or
+          -not [string]::Equals([CrgTransport.NativeV2]::Decode($frame.Bytes), $Origin.Id, [StringComparison]::Ordinal)) { throw 'local gate host origin differs from the installation probe' }
+      [CrgTransport.NativeV2]::WriteFrame($Pipe, 6, [CrgTransport.NativeV2]::Encode($Origin.Id))
+      return
+    }
     if ($frame.Kind -ne 1) { throw 'invalid local gate request frame' }
     $text = [CrgTransport.NativeV2]::Decode($frame.Bytes)
     $request = Read-CrgHostRequest -Text $text
@@ -751,12 +768,19 @@ function Invoke-CrgHostConnection {
 }
 
 function Test-CrgHostAvailable {
-  param([string]$Store)
+  param([string]$Store, [ValidatePattern('\A[0-9a-f]{64}\z', Options = 'None')][string]$ExpectedOrigin)
+  $originRequired = $PSBoundParameters.ContainsKey('ExpectedOrigin')
+  [byte[]]$probe = @()
+  if ($originRequired) { $probe = [CrgTransport.NativeV2]::Encode($ExpectedOrigin) }
   $pipe = $null
   try {
     $pipe = [CrgTransport.NativeV2]::Connect([CrgTransport.NativeV2]::PipeName($Store), 500)
-    [CrgTransport.NativeV2]::WriteFrame($pipe, 6, [byte[]]@())
+    [CrgTransport.NativeV2]::WriteFrame($pipe, 6, $probe)
     $frame = [CrgTransport.NativeV2]::ReadFrame($pipe, 2000)
+    if ($originRequired) {
+      return ($frame.Kind -eq 6 -and $frame.Bytes.Length -eq 64 -and
+        [string]::Equals([CrgTransport.NativeV2]::Decode($frame.Bytes), $ExpectedOrigin, [StringComparison]::Ordinal))
+    }
     if ($frame.Kind -eq 6 -and $frame.Bytes.Length -eq 0) { return $true }
     return ($frame.Kind -eq 5 -and [string]::Equals([CrgTransport.NativeV2]::Decode($frame.Bytes), 'Local gate worker capacity exhausted; operation not started', [StringComparison]::Ordinal))
   } catch { return $false }

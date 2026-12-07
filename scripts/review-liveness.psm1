@@ -46,7 +46,7 @@ function Get-AdversarialReviewHeartbeat {
   # evidence dir runs the plain timer beat. The type
   # name is VERSIONED: a loaded type can never be redefined in-process, so
   # an older definition must never shadow this method set.
-  if (-not ('AdversarialReviewHeartbeatV6' -as [type])) {
+  if (-not ('AdversarialReviewHeartbeatV7' -as [type])) {
     Add-Type -ErrorAction Stop -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -59,7 +59,7 @@ using System.Threading;
 // of the liveness log's ts field is a contract, and a non-Gregorian
 // active culture would otherwise write its own calendar's year inside an
 // ISO-looking string, corrupting audit chronology.
-public class AdversarialReviewHeartbeatV6 {
+public class AdversarialReviewHeartbeatV7 {
     private Thread thread;
     private ManualResetEvent stopEvent;
     private string heartbeatLabel;
@@ -67,7 +67,7 @@ public class AdversarialReviewHeartbeatV6 {
     private string evidenceDir;
     private string evidencePattern;
     private int stallWarnMs;
-    private string logPath;
+    private Stream logStream;
     private Dictionary<string, int> pidByName;
     private bool logWarned;
     private bool samplingWarned;
@@ -81,13 +81,13 @@ public class AdversarialReviewHeartbeatV6 {
     private Dictionary<string, bool> escalated;
     private Dictionary<string, bool> probeWarned;
 
-    public void Start(string label, int intervalMs, string dir, string pattern, int stallMs, string liveLog, string pidSpec) {
+    public void Start(string label, int intervalMs, string dir, string pattern, int stallMs, Stream liveLog, string pidSpec) {
         heartbeatLabel = label;
         heartbeatIntervalMs = intervalMs;
         evidenceDir = dir;
         evidencePattern = pattern;
         stallWarnMs = stallMs;
-        logPath = liveLog;
+        logStream = liveLog;
         pidByName = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         if (!string.IsNullOrEmpty(pidSpec)) {
             string[] pairs = pidSpec.Split(';');
@@ -133,29 +133,21 @@ public class AdversarialReviewHeartbeatV6 {
     }
 
     private void AppendLog(string line) {
-        if (string.IsNullOrEmpty(logPath)) { return; }
-        // A concurrent reader that opened the log without write sharing
-        // briefly denies the append. Transition records are emitted exactly
-        // once, so a bounded retry keeps them from being lost to a
-        // transient reader; only a persistent failure falls through to
-        // the warn-once drop. Forensics only either way -- a log failure
-        // must never break the review, but a SILENT loss would re-open
-        // the audit gap.
-        for (int attempt = 0; ; attempt++) {
-            try {
-                using (FileStream fs = new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.Read)) {
-                    byte[] bytes = new UTF8Encoding(false).GetBytes(line + "\n");
-                    fs.Write(bytes, 0, bytes.Length);
-                }
-                return;
-            } catch (IOException ex) {
-                if (attempt < 24) { Thread.Sleep(20); continue; }
-                WarnLogOnce(ex);
-                return;
-            } catch (Exception ex) {
-                WarnLogOnce(ex);
-                return;
-            }
+        if (logStream == null) { return; }
+        // The log is written through a stream the host opened on the file
+        // it created, never by the file's path: an append by path goes to
+        // whatever the path leads to at that moment. Forensics only -- a
+        // log failure must never break the review, but a SILENT loss would
+        // re-open the audit gap, so a failed append warns once. One thread
+        // writes at a time: Start before the beat thread exists, and the
+        // beat thread after that. Stop writes nothing, so a beat blocked in
+        // a write cannot hold Stop up.
+        try {
+            byte[] bytes = new UTF8Encoding(false).GetBytes(line + "\n");
+            logStream.Write(bytes, 0, bytes.Length);
+            logStream.Flush();
+        } catch (Exception ex) {
+            WarnLogOnce(ex);
         }
     }
 
@@ -339,10 +331,11 @@ public class AdversarialReviewHeartbeatV6 {
         stopEvent.Set();
         bool joined = true;
         if (thread != null && thread.IsAlive) {
-            // A beat's work is bounded (a handful of file samples, each
-            // append's retry window brief and bounded), so an
-            // extended-but-bounded join is decisive in practice while a
-            // single short window could expire inside one slow beat.
+            // A beat is normally short (a handful of file samples and
+            // appends), so an extended join usually sees it end, where a
+            // single short window could expire inside one slow beat. A
+            // beat blocked in a write does not end; the join stays bounded
+            // and the false result says so.
             joined = thread.Join(2000);
             for (int extra = 0; !joined && extra < 26; extra++) { joined = thread.Join(500); }
         }
@@ -355,16 +348,16 @@ public class AdversarialReviewHeartbeatV6 {
             // late beat could race the caller's artifact preservation.
             // The handle is RETAINED (released at process exit) and the
             // caller receives the false verdict so preservation can say
-            // the log may not be final.
+            // the log may not be final. Nothing is appended to the log
+            // here: the beat thread may be writing to it.
             Console.Error.WriteLine("[" + heartbeatLabel + "-heartbeat] WARN: the beat thread did not stop within its join window; final liveness records may still be arriving while artifacts are preserved");
-            AppendLog("{\"ts\":\"" + DateTime.Now.ToString("yyyy-MM-dd'T'HH:mm:ss.fffK", CultureInfo.InvariantCulture) + "\",\"event\":\"stop-incomplete\"}");
         }
         return joined;
     }
 }
 '@
   }
-  return New-Object AdversarialReviewHeartbeatV6
+  return New-Object AdversarialReviewHeartbeatV7
 }
 
 # The stall-warning threshold knob (docs/reviewer-liveness-design.md):

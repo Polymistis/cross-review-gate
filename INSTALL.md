@@ -22,9 +22,11 @@ Each step names the section of `docs/central-deployment-v1.md` that holds the
 procedure.
 
 1. **Prepare the operator session** ("Prepare the operator session"): clear the
-   Git selector variables `bootstrap.ps1` refuses, and copy the approved
-   `bootstrap.ps1`, or the portable archive, that the chosen procedure names
-   into a private working folder before checking its hash.
+   Git selector variables `bootstrap.ps1` refuses. For source publication,
+   extract the bootstrap from the reviewed Git object into a private working
+   folder and verify the copy against that object. For portable import, copy the
+   archive into a private working folder before checking the copy's approved
+   hash.
 2. **Publish or import one approved release** ("Publish a normally reviewed
    source revision", or "Import a portable package without source Git
    metadata"). `bootstrap.ps1 -PublishRuntime` stores the release under
@@ -32,7 +34,8 @@ procedure.
    activate the release or change any project.
 3. **Install the stable launcher once, then activate** ("Install the stable
    launcher once, then activate"): `-InstallRuntimeLauncher`, then
-   `-ActivateRuntime`.
+   `-ActivateRuntime -ExpectedActiveReleaseId absent` for first activation.
+   Later rollouts supply the ID of the release selected for replacement.
 4. **Attach each project** ("Prepare the first project attachment"): prepare
    `.crg-project/project.conf`, `CROSS-REVIEW-VALUES.md`, the discovery section
    in `AGENTS.md` and `CLAUDE.md`, the private plan that section names, and

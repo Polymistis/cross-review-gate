@@ -311,11 +311,13 @@ holds are not discovered.
 
 `Get-CrgPathOwnership -GoverningConfigBytes <byte[]>
 -CandidateConfigBytes <byte[]> -Paths <string[]>` in `private-governance.psm1`
-reparses both complete configurations and validates every literal path before
-returning any result. An explicit empty path array returns an empty result array;
-null, duplicates, invalid relative paths and Windows path/prefix case aliases
-refuse. Component spelling must agree across both configurations, document
-references and supplied paths, including prefixes such as `Docs/a` versus `docs/b`.
+validates both complete configurations and every literal path before returning
+any result. Byte-identical configurations share one parsed inventory and one
+membership calculation per path. An explicit empty path array returns an empty
+result array. Null, duplicates, invalid relative paths and Windows path/prefix
+case aliases refuse. Component spelling must agree across both configurations,
+document references and supplied paths, including prefixes such as `Docs/a`
+versus `docs/b`.
 Reject contradictory file/directory-prefix declarations within one configuration;
 directory coverage plus an explicit descendant file is normal overlap. A file to
 directory transition between versions is permitted; actual tree shape is a later
@@ -341,10 +343,13 @@ private history or prove that an input path actually belongs in the public tree.
 ### Ordinary staged publication
 
 The gate updates the public and associated private indexes, then reports both
-staged diffs. Staging is not review or publication. A partial staging failure
-reports both actual index states and preserves working files; no claimed atomic
-two-index rollback. No command stages private bytes into the public object
-database as an intermediate step. Raw `git add` cannot establish paired staging;
+staged diffs. Private staging holds raw input files under the private Git
+directory, verifies each object ID returned by a bounded blob write, and then
+applies the corresponding verified identities in a cacheinfo batch. Removals
+retain input order. Earlier completed batches and verified blob objects can
+remain after a failure. The launcher reports both actual index states and
+preserves working files. Private blob writes target the private object database.
+Stage precedes review and publication. Raw `git add` cannot establish paired staging;
 the public commit check rejects any private path regardless of ignore rules.
 
 `-Commit` consumes both staged trees, not all loose working changes. The exact
@@ -500,6 +505,9 @@ Every duplicated field equals the revalidated receipt; old/new equal its
 parent/result fields. The handoff's raw SHA-256 identifies the exact pending
 record, not review credit. `crg-pair` may name the previous pair, or this receipt
 only when both refs already equal their new values. Any other pointer refuses.
+Worktree landing uses the `crg-handoff v2` header with the same ordered fields.
+The header selects affected-path index verification in Resume. Ref checks,
+full retained candidate verification and fresh review remain required.
 Positive pointer absence after both refs advanced also permits fresh-review
 recovery when exact no-replace pointer publication moved the predecessor aside.
 The immutable preceding receipt and durable handoff remain required.
@@ -519,9 +527,10 @@ The immutable preceding receipt and durable handoff remain required.
   are `leg`, `attempt`, `actual-provider`, `scheduled-pass-count`, `observed-exit`,
   `transcript-sha256`, `verdict-sha256`, `exhaustion-sha256`.
 - `Read-CrgPairHandoffBytes -Bytes <byte[]> -ReceiptBytes <byte[]>` revalidates
-  the receipt and returns `Schema`, `HandoffSha256`, and ordered wire-name `Fields`.
+  the receipt and returns `Schema`, `HandoffSha256`, ordered wire-name `Fields`,
+  and the verified `WorktreeCandidate` mode.
 - `New-CrgPairHandoffBytes -ReceiptBytes <byte[]>` derives exact handoff bytes
-  solely from a revalidated receipt, with no caller identity overrides.
+  from a revalidated receipt. `-WorktreeCandidate` selects the worktree header.
 
 Before review, `New-CrgReviewUnitBytes -Fields <IDictionary>` constructs only the
 identity prefix through `message-sha256`; `Read-CrgReviewUnitBytes -Bytes <byte[]>`

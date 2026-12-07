@@ -277,12 +277,14 @@ function Read-CrgPairHandoffCore {
   $expected = Get-CrgHandoffFields -Receipt $receipt -Origin $Origin
   $lines = Read-CrgPairRecords -Bytes $Bytes -Maximum 16384
   $names = @(Get-CrgHandoffNames -Origin $Origin)
-  if ($lines.Count -ne $names.Count + 1 -or -not [string]::Equals($lines[0], (Get-CrgPairOriginHeader -Origin $Origin -Handoff), [StringComparison]::Ordinal)) { throw 'paired handoff must contain the exact origin-specific v1 records' }
+  $worktreeCandidate = [string]::Equals($Origin, 'paired-v1', [StringComparison]::Ordinal) -and [string]::Equals($lines[0], 'crg-handoff v2', [StringComparison]::Ordinal)
+  if ($lines.Count -ne $names.Count + 1 -or (-not $worktreeCandidate -and -not [string]::Equals($lines[0], (Get-CrgPairOriginHeader -Origin $Origin -Handoff), [StringComparison]::Ordinal))) { throw 'paired handoff must contain the exact origin-specific records' }
   for ($i = 0; $i -lt $names.Count; $i++) {
     $value = Read-CrgPairField -Line $lines[$i + 1] -Name $names[$i]
     if (-not [string]::Equals($value, $expected[$names[$i]], [StringComparison]::Ordinal)) { throw "paired handoff field '$($names[$i])' differs from the immutable receipt" }
   }
-  return [pscustomobject]@{ Schema = 1; HandoffSha256 = (Get-CrgPairDigest -Bytes $Bytes); Fields = $expected }
+  $schema = if ($worktreeCandidate) { 2 } else { 1 }
+  return [pscustomobject]@{ Schema = $schema; WorktreeCandidate = $worktreeCandidate; HandoffSha256 = (Get-CrgPairDigest -Bytes $Bytes); Fields = $expected }
 }
 
 function New-CrgPairHandoffCore {
@@ -290,10 +292,12 @@ function New-CrgPairHandoffCore {
   param([Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][byte[]]$ReceiptBytes,
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PublicObjectFormat,
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:paired-v1|first-attachment-v1)\z', Options = 'None')][string]$Origin)
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:paired-v1|first-attachment-v1)\z', Options = 'None')][string]$Origin,
+    [switch]$WorktreeCandidate)
   $receipt = Read-CrgPairReceiptCore -Bytes $ReceiptBytes -PublicObjectFormat $PublicObjectFormat -PrivateObjectFormat $PrivateObjectFormat -Origin $Origin
   $fields = Get-CrgHandoffFields -Receipt $receipt -Origin $Origin
-  $lines = @((Get-CrgPairOriginHeader -Origin $Origin -Handoff)) + @($fields.Keys | ForEach-Object { $_ + ' ' + $fields[$_] })
+  $header = if ($WorktreeCandidate) { 'crg-handoff v2' } else { Get-CrgPairOriginHeader -Origin $Origin -Handoff }
+  $lines = @($header) + @($fields.Keys | ForEach-Object { $_ + ' ' + $fields[$_] })
   $utf8 = New-Object Text.UTF8Encoding($false, $true)
   $bytes = $utf8.GetBytes(($lines -join "`n") + "`n")
   $null = Read-CrgPairHandoffCore -Bytes $bytes -ReceiptBytes $ReceiptBytes -PublicObjectFormat $PublicObjectFormat -PrivateObjectFormat $PrivateObjectFormat -Origin $Origin
@@ -353,7 +357,8 @@ function New-CrgPairHandoffBytes {
   param(
     [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][byte[]]$ReceiptBytes,
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PublicObjectFormat,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat)
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat,
+    [switch]$WorktreeCandidate)
   return ,(New-CrgPairHandoffCore @PSBoundParameters -Origin 'paired-v1')
 }
 
@@ -455,7 +460,7 @@ function Get-CrgPairArtifactHeader {
     [string]$DescriptorSha256, [string]$DisplayDiffSha256, [string]$Backend, [string]$Effort, [string]$DurationSecs,
     [ValidatePattern('\A(?:paired-v1|first-attachment-v1)\z', Options = 'None')][string]$Origin = 'paired-v1', [string]$RequestedModel = '-')
   if ($DescriptorSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or $DisplayDiffSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
-      -not [System.Linq.Enumerable]::Contains([string[]]@('codex', 'claude', 'grok'), [string]$Backend, [StringComparer]::Ordinal) -or $DurationSecs -cnotmatch '\A(?:0|[1-9][0-9]*)\z') { throw 'paired artifact has invalid caller identity or provider metadata' }
+      -not [System.Linq.Enumerable]::Contains([string[]]@('codex', 'claude', 'gemini', 'grok'), [string]$Backend, [StringComparer]::Ordinal) -or $DurationSecs -cnotmatch '\A(?:0|[1-9][0-9]*)\z') { throw 'paired artifact has invalid caller identity or provider metadata' }
   # Byte grammar only. The Grok model and effort come from the central profile
   # table of the release that ran the review, which may differ from the
   # current one; callers bind them exactly (live acceptance) or to the known
@@ -485,7 +490,7 @@ function Read-CrgPairArtifactCore {
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat,
     [Parameter(Mandatory = $true)][string]$DescriptorSha256,
     [Parameter(Mandatory = $true)][string]$DisplayDiffSha256,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|grok)\z', Options = 'None')][string]$ExpectedBackend,
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|gemini|grok)\z', Options = 'None')][string]$ExpectedBackend,
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:paired-v1|first-attachment-v1)\z', Options = 'None')][string]$Origin)
   if ($null -eq $Bytes -or $Bytes.Length -eq 0 -or $Bytes.Length -gt 16777216) { throw 'paired artifact has an invalid complete byte length' }
   $utf8 = New-Object Text.UTF8Encoding($false, $true)
@@ -551,7 +556,7 @@ function Read-CrgSuccessfulPairArtifactCore {
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat,
     [Parameter(Mandatory = $true)][string]$DescriptorSha256,
     [Parameter(Mandatory = $true)][string]$DisplayDiffSha256,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|grok)\z', Options = 'None')][string]$ExpectedBackend,
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|gemini|grok)\z', Options = 'None')][string]$ExpectedBackend,
     [Parameter(Mandatory = $true)][ValidateRange(1, 10)][int]$ScheduledPassCount,
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:paired-v1|first-attachment-v1)\z', Options = 'None')][string]$Origin)
   $metadata = Read-CrgPairArtifactCore -Bytes $Bytes -ReviewUnitBytes $ReviewUnitBytes -PublicObjectFormat $PublicObjectFormat -PrivateObjectFormat $PrivateObjectFormat -DescriptorSha256 $DescriptorSha256 -DisplayDiffSha256 $DisplayDiffSha256 -ExpectedBackend $ExpectedBackend -Origin $Origin
@@ -560,10 +565,22 @@ function Read-CrgSuccessfulPairArtifactCore {
   # The broad separator candidate detects malformed, unknown and indented
   # spellings before exact producer framing can exempt any part of the body.
   $separators = [regex]::Matches($body, '(?m)^[ \t]*=+[^\r\n]*(?:\r\n|\n|\r|\z)')
-  if ([string]::Equals($ExpectedBackend, 'claude', [StringComparison]::Ordinal)) {
-    if ($ScheduledPassCount -ne 1 -or $separators.Count -ne 0) { throw 'successful Claude paired evidence requires one unframed verdict' }
+  $isGemini = [string]::Equals($ExpectedBackend, 'gemini', [StringComparison]::Ordinal)
+  if ($isGemini -or [string]::Equals($ExpectedBackend, 'claude', [StringComparison]::Ordinal)) {
+    # One verdict, given whole to the classifier; this branch splits
+    # nothing. A Claude body is refused for any separator candidate, as
+    # landed. A Gemini body is not searched for pass framing: the Gemini
+    # host writes none, and the classifier refuses a body with more than
+    # one VERDICT line or more than one row of a category. Searching a
+    # Gemini body was tried and refused in review on 2026-12-03, each time
+    # for refusing here a body the host had classified as successful: with
+    # the broad candidate (a finding cited in a file whose name begins with
+    # `=`), and with a pattern for pass separator lines alone (pass numbers
+    # no producer writes). Do not add another search.
+    if ($ScheduledPassCount -ne 1) { throw "successful $ExpectedBackend paired evidence is one verdict from one scheduled pass" }
+    if (-not $isGemini -and $separators.Count -ne 0) { throw 'successful claude paired evidence requires one unframed verdict' }
     $classification = Get-VerdictExitCode -Verdict $body
-    if ($classification.ExitCode -ne 0) { throw "paired Claude verdict is not successful: $($classification.Diagnostic)" }
+    if ($classification.ExitCode -ne 0) { throw "paired $ExpectedBackend verdict is not successful: $($classification.Diagnostic)" }
     $results.Add([pscustomobject]@{ Pass = 1; Verdict = $body; Cls = $classification })
   } else {
     if ($separators.Count -ne $ScheduledPassCount -or $separators[0].Index -ne 0) { throw 'paired multi-pass framing differs from the scheduled complete review' }
@@ -665,7 +682,7 @@ function New-CrgPairArtifactCore {
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat,
     [Parameter(Mandatory = $true)][string]$DescriptorSha256,
     [Parameter(Mandatory = $true)][string]$DisplayDiffSha256,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude)\z', Options = 'None')][string]$Backend,
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|gemini)\z', Options = 'None')][string]$Backend,
     [Parameter(Mandatory = $true)][string]$Effort,
     [Parameter(Mandatory = $true)][string]$DurationSecs,
     [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyString()][string]$VerdictText,
@@ -688,7 +705,7 @@ function Read-CrgPairArtifactBytes {
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat,
     [Parameter(Mandatory = $true)][string]$DescriptorSha256,
     [Parameter(Mandatory = $true)][string]$DisplayDiffSha256,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|grok)\z', Options = 'None')][string]$ExpectedBackend)
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|gemini|grok)\z', Options = 'None')][string]$ExpectedBackend)
   return Read-CrgPairArtifactCore @PSBoundParameters -Origin 'paired-v1'
 }
 
@@ -700,7 +717,7 @@ function Read-CrgFirstAttachmentArtifactBytes {
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat,
     [Parameter(Mandatory = $true)][string]$DescriptorSha256,
     [Parameter(Mandatory = $true)][string]$DisplayDiffSha256,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|grok)\z', Options = 'None')][string]$ExpectedBackend)
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|gemini|grok)\z', Options = 'None')][string]$ExpectedBackend)
   return Read-CrgPairArtifactCore @PSBoundParameters -Origin 'first-attachment-v1'
 }
 
@@ -711,7 +728,7 @@ function New-CrgPairArtifactBytes {
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat,
     [Parameter(Mandatory = $true)][string]$DescriptorSha256,
     [Parameter(Mandatory = $true)][string]$DisplayDiffSha256,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude)\z', Options = 'None')][string]$Backend,
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|gemini)\z', Options = 'None')][string]$Backend,
     [Parameter(Mandatory = $true)][string]$Effort,
     [Parameter(Mandatory = $true)][string]$DurationSecs,
     [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyString()][string]$VerdictText)
@@ -725,7 +742,7 @@ function New-CrgFirstAttachmentArtifactBytes {
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat,
     [Parameter(Mandatory = $true)][string]$DescriptorSha256,
     [Parameter(Mandatory = $true)][string]$DisplayDiffSha256,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude)\z', Options = 'None')][string]$Backend,
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|gemini)\z', Options = 'None')][string]$Backend,
     [Parameter(Mandatory = $true)][string]$Effort,
     [Parameter(Mandatory = $true)][string]$DurationSecs,
     [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyString()][string]$VerdictText)
@@ -740,7 +757,7 @@ function Read-CrgSuccessfulPairArtifactBytes {
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat,
     [Parameter(Mandatory = $true)][string]$DescriptorSha256,
     [Parameter(Mandatory = $true)][string]$DisplayDiffSha256,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|grok)\z', Options = 'None')][string]$ExpectedBackend,
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|gemini|grok)\z', Options = 'None')][string]$ExpectedBackend,
     [Parameter(Mandatory = $true)][ValidateRange(1, 10)][int]$ScheduledPassCount)
   return Read-CrgSuccessfulPairArtifactCore @PSBoundParameters -Origin 'paired-v1'
 }
@@ -753,7 +770,7 @@ function Read-CrgSuccessfulFirstAttachmentArtifactBytes {
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat,
     [Parameter(Mandatory = $true)][string]$DescriptorSha256,
     [Parameter(Mandatory = $true)][string]$DisplayDiffSha256,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|grok)\z', Options = 'None')][string]$ExpectedBackend,
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|gemini|grok)\z', Options = 'None')][string]$ExpectedBackend,
     [Parameter(Mandatory = $true)][ValidateRange(1, 10)][int]$ScheduledPassCount)
   return Read-CrgSuccessfulPairArtifactCore @PSBoundParameters -Origin 'first-attachment-v1'
 }

@@ -11,15 +11,20 @@ function Get-CrgProjectOperationCommand {
 function Open-CrgPairedProjectOperation {
   [CmdletBinding()]
   param([Parameter(Mandatory = $true)][string]$TargetRepo,
-    [Parameter(Mandatory = $true)][object]$Runtime, [switch]$Recovery)
+    [Parameter(Mandatory = $true)][object]$Runtime, [switch]$Recovery, [switch]$MeasureAdmission)
   if ($null -eq $Runtime -or $Runtime.ReadFile -isnot [scriptblock] -or
       $Runtime.Id -cnotmatch '\A[0-9a-f]{64}\z' -or $Runtime.Payloads -isnot [System.Collections.IDictionary]) { throw 'project operation requires the retained launcher runtime' }
+  $admissionTimer = if ($MeasureAdmission -and -not $Recovery) { [Diagnostics.Stopwatch]::StartNew() }
+  $writePhaseTiming = if ($null -ne $admissionTimer) {
+    $command = Get-CrgProjectOperationCommand -Module central-context -Name Write-CrgPhaseTiming
+    if (-not [string]::Equals($command.Module.Path, $Runtime.Payloads['scripts/central-context.psm1'].Path, [StringComparison]::Ordinal)) { throw 'project admission timing requires the selected runtime central-context module' }
+    $command
+  }
   $capture = Get-CrgProjectOperationCommand -Module central-context -Name Get-CrgCentralProjectContext
-  $readLine = & $capture.Module { Get-Command Get-CrgStatusGitLine -CommandType Function }
+  $readPaths = & $capture.Module { Get-Command Get-CrgStatusGitWorktreePaths -CommandType Function }
   $assertPath = & $capture.Module { Get-Command Assert-CrgContextAbsolutePath -CommandType Function }
   & $assertPath -Path $TargetRepo
   $gitExe = & $capture.Module { Get-CrgCentralGitExecutable }
-  $publicArguments = @('-C', $TargetRepo)
   $commands = @{}
   foreach ($item in @(
     @{ Module = 'paired-diff'; Names = @('Open-CrgPairedOperationLock', 'Close-CrgPairedOperationLock') },
@@ -35,15 +40,25 @@ function Open-CrgPairedProjectOperation {
     # a dedicated read-only owner before any Git probe; project/payload files
     # keep the stronger single-link ownership required for mutation and cleanup.
     $gitOwner = & $commands['Open-CrgPairedExecutableRead'] -Path $gitExe
-    $root = (& $readLine -Arguments ($publicArguments + @('rev-parse', '--show-toplevel')) -GitExe $gitExe).Replace('/', '\')
-    $gitDir = (& $readLine -Arguments ($publicArguments + @('rev-parse', '--absolute-git-dir')) -GitExe $gitExe).Replace('/', '\')
-    $commonDir = (& $readLine -Arguments ($publicArguments + @('rev-parse', '--path-format=absolute', '--git-common-dir')) -GitExe $gitExe).Replace('/', '\')
+    $root, $gitDir, $commonDir = & $readPaths -Root $TargetRepo -GitExe $gitExe -IncludeCommonDir
     if (-not [string]::Equals($TargetRepo, $root, [StringComparison]::OrdinalIgnoreCase)) { throw 'project operation target is not the actual public worktree root' }
     foreach ($path in @($root, $gitDir, $commonDir)) {
       & $assertPath -Path $path
       if (-not $roots.Contains($path)) { $roots.Add($path) }
     }
     $lock = & $commands['Open-CrgPairedOperationLock'] -PublicGitDirectory $gitDir
+    # Only the guard installed on the selected opener can authorize private
+    # directory custody before the operation itself has read the attachment.
+    $admittedAttachment = $null
+    if (-not $Recovery -and $null -ne $Runtime.PSObject.Properties['HostAdmission'] -and $null -ne $Runtime.HostAdmission) {
+      $opener = $commands['Open-CrgPairedOperationReads']
+      $guard = & $opener.Module { Get-Variable -Scope Script -Name CrgHostReadAdmission -ValueOnly -ErrorAction SilentlyContinue }
+      if ([object]::ReferenceEquals($guard, $Runtime.HostAdmission) -and
+          [string]::Equals($opener.Module.Path, $Runtime.Payloads['scripts/paired-operation.psm1'].Path, [StringComparison]::Ordinal)) {
+        $admittedAttachment = $guard.Binding.Selectors | Where-Object { $_.Name -ceq 'attachment' -and $_.Present }
+        if ($null -ne $admittedAttachment -and -not $roots.Contains($guard.Binding.PrivateGitDir)) { $roots.Add($guard.Binding.PrivateGitDir) }
+      }
+    }
     $initialReads = & $commands['Open-CrgPairedOperationReads'] -Runtime $Runtime -OperationLock $lock -ProjectRoots $roots.ToArray() -ExecutableReads @($gitOwner)
     $attachmentFile = & $initialReads.Runtime.ReadFile -Path (Join-Path $gitDir 'crg-attachment') -Maximum 16384 -AllowAbsent:$Recovery
     $attachmentLeaf = 'crg-attachment'
@@ -53,13 +68,22 @@ function Open-CrgPairedProjectOperation {
     }
     $attachment = & $commands['Read-CrgAttachmentBytes'] -Bytes $attachmentFile.Bytes
     if (-not [string]::Equals($attachment.RuntimeStore, $Runtime.Store, [StringComparison]::OrdinalIgnoreCase)) { throw 'project attachment selects another runtime store' }
-    if (-not $roots.Contains($attachment.PrivateGitDir)) { $roots.Add($attachment.PrivateGitDir) }
-    # Acquire the expanded, explicitly named roots before releasing discovery
-    # leases. The original launcher never owns mutable project leaf streams.
-    $reads = & $commands['Open-CrgPairedOperationReads'] -Runtime $Runtime -OperationLock $lock -ProjectRoots $roots.ToArray() -ExecutableReads @($gitOwner)
-    $currentAttachment = & $reads.Runtime.ReadFile -Path (Join-Path $gitDir $attachmentLeaf) -Maximum 16384
-    if (-not [Linq.Enumerable]::SequenceEqual([byte[]]$attachmentFile.Bytes, [byte[]]$currentAttachment.Bytes)) { throw 'project attachment changed during operation custody acquisition' }
-    & $commands['Close-CrgPairedOperationReads'] -Owner $initialReads; $initialReads = $null
+    if ($null -ne $admittedAttachment) {
+      $sha = [Security.Cryptography.SHA256]::Create()
+      try { $digest = ([BitConverter]::ToString($sha.ComputeHash($attachmentFile.Bytes))).Replace('-', '').ToLowerInvariant() }
+      finally { $sha.Dispose() }
+      if (-not [string]::Equals($digest, $admittedAttachment.Sha256, [StringComparison]::Ordinal) -or
+          -not [string]::Equals($attachment.PrivateGitDir, $guard.Binding.PrivateGitDir, [StringComparison]::Ordinal)) { throw 'project attachment differs from the admitted private namespace' }
+      $reads = $initialReads; $initialReads = $null
+    } else {
+      if (-not $roots.Contains($attachment.PrivateGitDir)) { $roots.Add($attachment.PrivateGitDir) }
+      # Without a host-proven attachment, overlap both owners across discovery.
+      $reads = & $commands['Open-CrgPairedOperationReads'] -Runtime $Runtime -OperationLock $lock -ProjectRoots $roots.ToArray() -ExecutableReads @($gitOwner)
+      $currentAttachment = & $reads.Runtime.ReadFile -Path (Join-Path $gitDir $attachmentLeaf) -Maximum 16384
+      if (-not [Linq.Enumerable]::SequenceEqual([byte[]]$attachmentFile.Bytes, [byte[]]$currentAttachment.Bytes)) { throw 'project attachment changed during operation custody acquisition' }
+      & $commands['Close-CrgPairedOperationReads'] -Owner $initialReads; $initialReads = $null
+    }
+    if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $admissionTimer -Phase 'admission.custody' }
     if ($Recovery) {
       $pendingCapture = Get-CrgProjectOperationCommand -Module first-attachment-context -Name Get-CrgCentralFirstAttachmentProjectContext
       $project = & $pendingCapture -TargetRepo $TargetRepo -Context $reads.Runtime -AttachmentBytes $attachmentFile.Bytes -PendingRecovery
@@ -68,6 +92,7 @@ function Open-CrgPairedProjectOperation {
     if (-not [string]::Equals($project.Domains.public.GitDir, $gitDir, [StringComparison]::Ordinal) -or
         -not [string]::Equals($project.Domains.public.CommonDir, $commonDir, [StringComparison]::Ordinal) -or
         -not [string]::Equals($project.Domains.private.GitDir, $attachment.PrivateGitDir, [StringComparison]::Ordinal)) { throw 'captured project namespace differs from the held operation roots' }
+    if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $admissionTimer -Phase 'admission.context' }
     $pending = & $reads.Runtime.ReadFile -Path (Join-Path $gitDir 'crg-handoff') -Maximum 16384 -AllowAbsent
     if ($Recovery) {
       if ($null -eq $pending -or -not $pending.Present -or $Runtime.ResumeHandoffSha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'recovery admission requires the selected exact handoff' }
@@ -117,13 +142,18 @@ function Open-CrgPairedProjectOperation {
       # writes the private database, so its tip must still be the preceding
       # pair's private result.
       $public = $ProjectContext.Domains.public
-      if (-not [string]::Equals((Get-CrgRetentionRef -ProjectContext $ProjectContext -Domain public -Ref $public.Ref), $public.Parent, [StringComparison]::Ordinal)) { throw 'public branch changed during operation admission' }
+      $resultRef = 'refs/crg-results/' + $Fields['public-result']
+      $publicRefs = Get-CrgAdmissionPublicLooseRefs -ProjectContext $ProjectContext -BranchRef $public.Ref -ResultRef $resultRef
+      $branchOid = if ($null -ne $publicRefs) { $publicRefs.Branch } else { Get-CrgRetentionRef -ProjectContext $ProjectContext -Domain public -Ref $public.Ref }
+      if (-not [string]::Equals($branchOid, $public.Parent, [StringComparison]::Ordinal)) { throw 'public branch changed during operation admission' }
       $private = $ProjectContext.Domains.private
       if (-not [string]::Equals($Fields['private-result'], $private.Parent, [StringComparison]::Ordinal) -or -not [string]::Equals($Fields['private-tree'], $private.ParentTree, [StringComparison]::Ordinal) -or
           -not [string]::Equals((Get-CrgRetentionRef -ProjectContext $ProjectContext -Domain private -Ref $private.Ref), $private.Parent, [StringComparison]::Ordinal)) { throw 'private branch does not match the preceding completed pair' }
-      if (-not [string]::Equals((Get-CrgRetentionRef -ProjectContext $ProjectContext -Domain public -Ref ('refs/crg-results/' + $Fields['public-result'])), $Fields['public-result'], [StringComparison]::Ordinal)) { throw 'preceding public result retention is absent or conflicting' }
+      $resultOid = if ($null -ne $publicRefs) { $publicRefs.Result } else { Get-CrgRetentionRef -ProjectContext $ProjectContext -Domain public -Ref $resultRef }
+      if (-not [string]::Equals($resultOid, $Fields['public-result'], [StringComparison]::Ordinal)) { throw 'preceding public result retention is absent or conflicting' }
     } $project $record.Receipt.Fields $pointer.Origin
     & $commands['Assert-CrgPairedOperationReads'] -Owner $reads
+    if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $admissionTimer -Phase 'admission.previous-record' }
     $complete = $true
     return [pscustomobject]@{ Runtime = $reads.Runtime; ProjectContext = $project; OperationLock = $lock; ReadOwner = $reads; GitExecutableOwner = $gitOwner
       AttachmentBytes = [byte[]]$attachmentFile.Bytes.Clone(); PointerBytes = [byte[]]$pointerFile.Bytes.Clone()

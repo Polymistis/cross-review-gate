@@ -23,13 +23,17 @@ bootstrap.ps1 -InstallRuntimeLauncher -RuntimeStore <absolute-directory>
   -ReleaseId <published-release-manifest-sha256>
 <store>/launcher.ps1 -TargetRepo <absolute-public-worktree-root> -Status
 <store>/launcher.ps1 -TargetRepo <root> -Open
+<store>/launcher.ps1 -TargetRepo <root> -Review (-All | -Paths <literal-relative-paths>)
+  -AuthoringAgent codex|claude|gemini [-MessageFile <in-project-path>]
+<store>/launcher.ps1 -TargetRepo <root> -Review -Land (-All | -Paths <literal-relative-paths>)
+  -AuthoringAgent codex|claude|gemini -MessageFile <in-project-path>
 <store>/launcher.ps1 -TargetRepo <root> -Stage -All
 <store>/launcher.ps1 -TargetRepo <root> -Stage -Paths <relative-paths>
 <store>/launcher.ps1 -TargetRepo <root> -Commit -MessageFile <path>
-  -AuthoringAgent codex|claude
+  -AuthoringAgent codex|claude|gemini
 <store>/launcher.ps1 -TargetRepo <root> -Resume
 <store>/launcher.ps1 -TargetRepo <root> -Attach -MessageFile <path>
-  -AuthoringAgent codex|claude [-PrivateGitDir <existing-or-new-private-database>]
+  -AuthoringAgent codex|claude|gemini [-PrivateGitDir <existing-or-new-private-database>]
 ```
 
 The bootstrap form is a parameter description, not a multiline shell example.
@@ -39,19 +43,35 @@ launcher-install substitute. The stable parameter sets expose the complete ABI
 now; validated operation data goes to release-local `Invoke-CrgCentralOperation`.
 The context imports the complete manifest-owned operation dependencies before
 dispatch. AuthoringAgent declares the implementer, not a reviewer or provider;
-runtime policy selects the opposite reviewer and automatic exhaustion fallback.
+runtime policy selects a provider other than the author (`claude` for `codex`,
+and `codex` for `claude` or `gemini`) and automatic exhaustion fallback.
 Owned requests carry a separate admitted namespace binding. The operation-read
 boundary verifies that binding under the original project lock and preserves the
 selected implementation and full signature. Read facades retain the admission
 guard. Resume uses captured leg requirements and accepts no new author override.
-Operation data has Name (Open/Status/Stage/Commit/Resume/Attach/PushCheck), All (boolean), Paths
-(string array, empty outside explicit Stage paths), MessageFile, and canonical
-lowercase AuthoringAgent, optional initial PrivateGitDir and native push input.
+Operation data has `Name` (`Open`, `Status`, `Review`, `ReviewAndCommit`, `Stage`,
+`Commit`, `Resume`, `Attach` or `PushCheck`), `All` (boolean), `Paths` (string
+array populated for explicit worktree review or stage paths), `MessageFile`, and
+canonical lowercase `AuthoringAgent`, optional initial `PrivateGitDir` and native
+push input.
 PushCheck is the installed pre-push entry, with exact bounded stdin bytes and
 original PushRemoteName/PushRemoteLocation arguments. No provider override follows.
 The stable entry validates parameter combinations and
 bounded nonempty input strings; release-local implementations validate path meaning
 and governing policy before any mutation or review.
+
+`-Review` sends `Review` for feedback on selected worktree changes while
+preserving working files, indexes and refs. The `-Land` switch sends
+`ReviewAndCommit` for fresh review and guarded publication of the exact approved
+candidate. Both require `-AuthoringAgent` and one scope, either `-All` or literal
+repository-relative `-Paths`. An in-project `-MessageFile` is optional for
+feedback and required for landing. The supplied message stays outside the
+candidate. Landing preserves unrelated working files and staged changes.
+
+Normalizing selected ordinary public files requires `git var GIT_ATTR_GLOBAL`
+and `git var GIT_ATTR_SYSTEM`, available in upstream Git 2.42 and later. Git 2.41
+remains supported for existing operations and selections that avoid public-file
+normalization. [Git 2.42 `git var` reference](https://git-scm.com/docs/git-var/2.42.0)
 
 Normal calls are read-only clients of the installed host. The host authenticates
 the caller and checks project access before invoking a fixed launcher child.
@@ -126,6 +146,9 @@ selected manifest.
 
 Routine central activation changes only `active-release`. No project
 configuration or thin shim changes during a core release activation.
+Worktree review requires support in the installed launcher, the transport from
+the installed-origin manifest, and the active runtime. Install from an approved
+origin with that capability for a fresh store.
 
 ## Selection and execution
 

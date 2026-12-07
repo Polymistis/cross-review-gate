@@ -150,15 +150,17 @@ private candidate bytes match. New, modified, binary or unprovable private
 content keeps the normal lint handling. Neither attribution rule removes either
 domain diff from the mandatory initial review.
 
-The existing message helper writes and verifies the message blob only in the
-private object namespace, anchored by `ParentTree` rather than requiring a private
-commit. Assemble the strict first bundle with no previous receipt. Return the
-ordinary captured indexes, preparation sources, context and bundle shape, plus
-`RequiresReview=true`. `HasChanges` compares candidate trees with actual ancestry
-trees; unchanged adoption still returns a complete mandatory-review input.
+Bundle assembly derives the message digest and private blob ID directly from the
+captured message bytes. Assemble the strict first bundle with no previous receipt.
+Return the ordinary captured indexes, preparation sources, context and bundle
+shape, plus `RequiresReview=true`. `HasChanges` compares candidate trees with
+actual ancestry trees. Unchanged adoption still returns a complete review input.
+After passing review and live publication checks, the publication owner writes
+and verifies the message blob in the private object namespace selected by
+`ParentTree`, which also works for absent private ancestry.
 
-This dependency writes candidate tree/message objects, not result commits, refs,
-indexes, configuration or working files. Successful byte checks and captured
+Git writes during this capture are limited to candidate tree objects. Successful
+byte checks and captured
 objects do not establish an approved retained
 release, installed end-to-end dispatch, reviewer execution, custody for later
 publication or attachment activation. Every result retains `ReadyForReview=false`;
@@ -182,7 +184,7 @@ Matching artifact bytes never prove current child execution, exhaustion or appro
 
 ## Origin-bound host transport
 
-Both review wrappers accept `-PreparedOrigin first-attachment-v1` in their
+Every review wrapper accepts `-PreparedOrigin first-attachment-v1` in its
 `PreparedPair` parameter set. Omission retains `paired-v1`;
 the selector never infers origin from model prose or falls back between readers.
 The shared host pins the first descriptor/file reader and artifact constructor,

@@ -1,7 +1,6 @@
 # cross-review-gate
 
-**Version 2.14.1** (Windows / PowerShell) — the authoritative value is the
-`VERSION` file at the package root; this line restates it for readers.
+**Windows / PowerShell.** See [VERSION](VERSION) for the current package version.
 
 Version 2.7 supplies a read-only central launcher and an installation-managed
 local gate host. Project operations use independent project locks and retain
@@ -164,7 +163,7 @@ task list once the change has landed, since task lists hold unfinished
 work only (`docs/review-feedback-v1.md`).
 
 This package contains the central launcher and its release-local
-modules, the Codex and Claude backend wrappers, the shared review
+modules, the Codex, Claude and Gemini backend wrappers, the shared review
 prompt template, an author-side mechanical pre-pass linter that the
 launcher runs before review, an audit protocol for the review surface itself, and a bootstrap
 script that publishes releases into a central runtime store, installs
@@ -187,10 +186,10 @@ can be slotted in as a backend.
   (Claude Code CLI / the `opus` alias). Either can act as IMPLEMENTER
   (the committer) or REVIEWER (the gate).
 - **`-AuthoringAgent` names the IMPLEMENTER** (not the reviewer). The
-  launcher's `-Commit` and `-Attach` take `-AuthoringAgent codex|claude`,
-  and the runtime policy selects the opposite provider as reviewer:
-  Codex-authored changes are reviewed by Claude, Claude-authored changes
-  by Codex. A change to `scripts/paired-review-session.psm1`, which
+  launcher's `-Commit` and `-Attach` take `-AuthoringAgent codex|claude|gemini`,
+  and the runtime policy selects a provider other than the author as reviewer:
+  Codex-authored changes are reviewed by Claude, and Claude- or Gemini-authored
+  changes by Codex. A change to `scripts/paired-review-session.psm1`, which
   schedules the review legs, runs two review legs, one preferring each
   provider, and each leg requires a separate complete passing review of
   the same candidate. No caller option selects or skips a provider.
@@ -276,7 +275,9 @@ can be slotted in as a backend.
   requires the restricted-mode boundary introduced in 2.1.248 and refuses
   missing, malformed, or older version output before launching a review
 - Either or both backend can run review; the audit protocol references
-  both backends' wrappers and the shared prompt template
+  both backends' wrappers and the shared prompt template. The package also
+  carries a Gemini wrapper for the Antigravity `agy` CLI 1.5.21 or later;
+  the paired review session does not schedule it
 
 ## Install
 
@@ -328,6 +329,10 @@ cross-review-gate/
 │   │   └── review-prompt-template.md  (shared prompt with rendered project values)
 │   ├── claude/
 │   │   └── auto-review.ps1            (Claude backend review wrapper)
+│   ├── gemini/
+│   │   ├── auto-review.ps1            (Gemini backend review wrapper)
+│   │   ├── search-mcp.ps1             (read-only file server for the Gemini reviewer)
+│   │   └── path-jail-hook.ps1         (tool guard for the Gemini reviewer)
 │   └── shared/
 │       └── author-lint.ps1            (author-side mechanical pre-pass linter)
 ├── docs/
@@ -336,16 +341,12 @@ cross-review-gate/
 │                                       documents, not exhaustively
 │                                       listed here)
 └── examples/
-    └── project-hazards-example.md     (sample hazards section from a real project)
+    └── project-hazards-example.md     (illustrative hazards for a fictional file importer)
 ```
 
 ## Status / scope
 
-This package was extracted from a working install in a Rust/Bevy game
-project. The wrappers are battle-tested in that environment; the
-project-agnostic scrubbing has been done but consumer projects may
-hit edge cases. File issues against the canonical source if anything
-is wrong or unclear. Re-packaging this gate for another project? See
+For redistribution, see
 the **Before redistributing this package** checklist in
 `docs/audit-protocol.md` — search for your identifiers in all
 case/separator variants before shipping.
