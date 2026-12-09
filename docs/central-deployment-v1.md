@@ -392,19 +392,17 @@ agent editing workflow. Existing project content must be preserved and reviewed:
 - `.crg-project/project.conf`: strict UTF-8 without BOM, LF-only, final LF.
 - `CROSS-REVIEW-VALUES.md`: actual project context, hazards and SCOPED authority
   using the existing three-block [values contract](install-values-v1.md).
-- `AGENTS.md` and `CLAUDE.md`: existing project instructions and the same
-  canonical central discovery section below. What else these files contain is
-  the operator's decision.
-- Private `PLAN.md` and, optionally, `History.md`: actual project
-  requirements/work history, with roles in configuration. A project without a
-  history document omits its role and discovery record instead of adding a
-  placeholder. Different private paths require matching roles and discovery
-  records, not duplicate placeholder documents.
+- `AGENTS.md` and `CLAUDE.md`: existing project instructions and, in both
+  files, the same central discovery section, shown below. What else these
+  files contain is the operator's decision.
+- Private `PLAN.md`: actual project requirements, with its role in
+  configuration. A different private plan path requires a matching role and
+  a matching `Private plan:` record, not a duplicate placeholder document.
 - `PROJECT-MODE.md`: preserve the valid prototype declaration and actual campaign.
   For a missing declaration, author `project-mode: v1`, `mode: prototype`, and an
   actual nonempty `campaign:` using the [mode grammar](project-mode-doctrine-v1.md).
 
-A project using the root plan/history paths starts with this configuration;
+A project using the root plan path starts with this configuration;
 additional private directories/files must reflect actual project ownership:
 
 ```text
@@ -415,15 +413,10 @@ private-directory .crg-project
 private-file AGENTS.md
 private-file CLAUDE.md
 private-file CROSS-REVIEW-VALUES.md
-private-file History.md
 private-file PLAN.md
 private-file PROJECT-MODE.md
-role History.md | Private work history and document discovery
 role PLAN.md | Project requirements and acceptance
 ```
-
-A project without a private history document leaves out the
-`private-file History.md` and `role History.md` records.
 
 The consistency document is privately tracked, not required in public software
 history. `consistency-document -` disables only plan preprocessing when explicitly
@@ -431,9 +424,9 @@ selected; mandatory combined review still runs. Project mode controls review
 treatment, never permission to work. Candidate prototype mode receives initial
 review under release-owned bootstrap governance and governs subsequent pairs.
 
-Insert this exact discovery section into both root instruction files. Replace
-`<runtime-store>` with the actual `CrgStore` path and replace both private
-document paths only when configuration and existing files use those paths.
+Insert this discovery section into both root instruction files. Replace
+`<runtime-store>` with the actual `CrgStore` path and replace the private
+plan path only when configuration and existing files use another path.
 Use LF line endings and preserve a final LF after the closing marker:
 
 ```text
@@ -442,7 +435,6 @@ Use LF line endings and preserve a final LF after the closing marker:
 Runtime launcher: <runtime-store>\launcher.ps1
 Project configuration: .crg-project/project.conf
 Private plan: PLAN.md
-Private history: History.md
 
 Use the central launcher for Open, Stage, Commit and Resume with the explicit
 TargetRepo. Commit also requires MessageFile and AuthoringAgent. Public software
@@ -458,31 +450,25 @@ The installed local gate host executes project operations with independent
 project locks and project-owned review and recovery state. Normal sandboxed
 sessions require no permission exception or additional writable root.
 Commit and Resume send the staged public and private changes to the review
-providers selected by project configuration: Codex/OpenAI and Claude/Anthropic,
-plus Grok/xAI under reviewer-policy grok-fallback. Reviewed configuration
-authorizes that transfer. Review, provider routing and publication guards
-remain mandatory through the installed host.
+providers selected by project configuration: Codex/OpenAI, Claude/Anthropic
+and Google/Antigravity (Gemini), plus Grok/xAI under reviewer-policy
+grok-fallback. Reviewed configuration authorizes that transfer. Review,
+provider routing and publication guards remain mandatory through the
+installed host.
 <!-- crg-central-discovery v1 END -->
 ```
 
 The `<runtime launcher>`, `<worktree>`, `<Operation>` and `[options]` text is
-part of the section; copy it unchanged.
+placeholder text for the reader of the section, not a value to fill in.
 
-A project without a private history document removes only the
-`Private history: History.md` line and keeps every other line, so its section
-begins:
+The gate checks the two marker lines, the `Runtime launcher:` record, the
+`Private plan:` record, and that both files hold the same section. It does
+not compare the other lines, so a project whose section has the wording of an
+earlier release needs no edit.
 
-```text
-<!-- crg-central-discovery v1 BEGIN -->
-## Central cross-review gate
-Runtime launcher: <runtime-store>\launcher.ps1
-Project configuration: .crg-project/project.conf
-Private plan: PLAN.md
-
-Use the central launcher for Open, Stage, Commit and Resume with the explicit
-```
-
-That form is accepted only with the current section text shown above.
+The section carries no history line (operator decision 2026-12-08). A project
+whose section still holds a `Private history:` line after `Private plan:`
+stays valid while the file that line names is a private file with a role.
 
 Prepare a real nonempty UTF-8 commit message at `.crg-project/message.txt` inside
 the project. The private directory keeps that work material out of public staging.

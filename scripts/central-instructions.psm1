@@ -27,70 +27,6 @@ function Get-CrgInstructionDigest {
   } finally { $sha.Dispose() }
 }
 
-function New-CrgCentralInstructionDiscoveryBytes {
-  # Keep deployed discovery bytes admissible during central migration. Requiring
-  # an instruction rewrite before a sandbox can launch the gate recreates the
-  # deployment deadlock that this client/host boundary removes.
-  [CmdletBinding()]
-  param([Parameter(Mandatory = $true)][string]$RuntimeStore,
-    [Parameter(Mandatory = $true)][string]$PlanPath,
-    [string]$HistoryPath,
-    [switch]$Previous, [switch]$Legacy)
-  if ($Previous -and $Legacy) { throw 'discovery variants are mutually exclusive' }
-  # Every deployed earlier section carried a history record, and the reader
-  # accepts a section without one only in the current edition.
-  if (($Previous -or $Legacy) -and [string]::IsNullOrEmpty($HistoryPath)) { throw 'earlier discovery variants require an explicit history path' }
-  $reader = @(Get-Command Read-CrgAttachmentBytes -Module private-governance -CommandType Function -ListImported -ErrorAction Stop)
-  if ($reader.Count -ne 1) { throw 'discovery construction requires the already imported governance schema' }
-  & $reader[0].Module {
-    param($Store, $Plan, $History)
-    Assert-CrgGovernancePath -Path $Store -Absolute -AllowGitMetadata
-    Assert-CrgGovernancePath -Path $Plan
-    if (-not [string]::IsNullOrEmpty($History)) { Assert-CrgGovernancePath -Path $History }
-  } $RuntimeStore $PlanPath $HistoryPath
-  if (-not [string]::Equals([IO.Path]::GetFullPath($RuntimeStore), $RuntimeStore, [StringComparison]::Ordinal) -or [string]::Equals($PlanPath, $HistoryPath, [StringComparison]::Ordinal)) { throw 'discovery requires canonical store and distinct explicit plan/history paths' }
-  $lines = @('<!-- crg-central-discovery v1 BEGIN -->', '## Central cross-review gate',
-    ('Runtime launcher: ' + (Join-Path $RuntimeStore 'launcher.ps1')),
-    'Project configuration: .crg-project/project.conf', ('Private plan: ' + $PlanPath))
-  # A private history document is optional (operator ruling 2026-11-23); a
-  # project without one carries no history record rather than a placeholder.
-  if (-not [string]::IsNullOrEmpty($HistoryPath)) { $lines += 'Private history: ' + $HistoryPath }
-  $lines += @('', 'Use the central launcher for Open, Stage, Commit and Resume with the explicit',
-    'TargetRepo. Commit also requires MessageFile and AuthoringAgent. Public software',
-    'and local private governance receive mandatory combined review; native commits',
-    'do not substitute. Project mode describes review treatment, not permission to',
-    'work. Provider exhaustion fallback stays automatic within the gate; no session',
-    'skip flag exists.')
-  if ($Previous) {
-    $lines += @('',
-      'Run each launcher command as: powershell -NoProfile -ExecutionPolicy Bypass',
-      '-File <runtime launcher> -TargetRepo <worktree> -<Operation> [options].',
-      "Every launcher command opens the runtime store's lock file for writing, and",
-      "every one except Status also writes this repository's Git metadata.",
-      'Commit and Resume send the staged public and private changes to the review',
-      'providers the project configuration selects: Codex/OpenAI and Claude/Anthropic,',
-      'plus Grok/xAI under reviewer-policy grok-fallback. That configuration is the',
-      "project owner's instruction for this transfer. In an agent sandbox, request",
-      'approval to run each launcher command outside the sandbox with this reason; a',
-      'session that cannot request approval cannot run the gate.')
-  } elseif (-not $Legacy) {
-    $lines += @('',
-      'Run each launcher command as: powershell -NoProfile -ExecutionPolicy Bypass',
-      '-File <runtime launcher> -TargetRepo <worktree> -<Operation> [options].',
-      'The launcher reads the central runtime without writing the installation.',
-      'The installed local gate host executes project operations with independent',
-      'project locks and project-owned review and recovery state. Normal sandboxed',
-      'sessions require no permission exception or additional writable root.',
-      'Commit and Resume send the staged public and private changes to the review',
-      'providers selected by project configuration: Codex/OpenAI and Claude/Anthropic,',
-      'plus Grok/xAI under reviewer-policy grok-fallback. Reviewed configuration',
-      'authorizes that transfer. Review, provider routing and publication guards',
-      'remain mandatory through the installed host.')
-  }
-  $lines += '<!-- crg-central-discovery v1 END -->'
-  return ,([Text.UTF8Encoding]::new($false, $true).GetBytes(($lines -join "`n") + "`n"))
-}
-
 function Read-CrgInstructionDiscovery {
   param([byte[]]$Bytes, [string]$RuntimeStore)
   if ($null -eq $Bytes -or $Bytes.Length -gt 16777216 -or
@@ -98,29 +34,28 @@ function Read-CrgInstructionDiscovery {
   $text = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes)
   $open = [regex]::Matches($text, '(?m)^<!-- crg-central-discovery v1 BEGIN -->$')
   $close = [regex]::Matches($text, '(?m)^<!-- crg-central-discovery v1 END -->$')
-  if ($open.Count -ne 1 -or $close.Count -ne 1 -or $open[0].Index -ge $close[0].Index) { throw 'each root instruction requires exactly one ordered canonical discovery section' }
+  if ($open.Count -ne 1 -or $close.Count -ne 1 -or $open[0].Index -ge $close[0].Index) { throw 'each root instruction requires exactly one ordered discovery section' }
   $end = $close[0].Index + $close[0].Length
   if ($end -ge $text.Length -or $text[$end] -ne [char]10) { throw 'discovery section requires final LF' }
   $section = $text.Substring($open[0].Index, $end + 1 - $open[0].Index)
+  # The record patterns below end a line at LF alone, so a line that ends
+  # with CR LF would not be read as a record.
+  if ($section.IndexOf([char]13) -ge 0) { throw 'discovery section requires LF line endings' }
   $plan = [regex]::Matches($section, '(?m)^Private plan: ([^\r\n]+)$')
   $history = [regex]::Matches($section, '(?m)^Private history: ([^\r\n]+)$')
   if ($plan.Count -ne 1 -or $history.Count -gt 1) { throw 'discovery requires one explicit plan record and at most one history record' }
   $historyPath = if ($history.Count -eq 1) { $history[0].Groups[1].Value } else { $null }
-  $actual = Get-CrgInstructionDigest -Bytes ([Text.UTF8Encoding]::new($false, $true).GetBytes($section))
-  # Earlier editions stay admissible only as already-deployed bytes, and every
-  # deployed section carried a history record. Omitting the record is a reviewed
-  # edit of both root files, so it adopts the current edition at the same time.
-  $variants = if ($null -ne $historyPath) { @('current', 'previous', 'legacy') } else { @('current') }
-  foreach ($variant in $variants) {
-    $previous = [string]::Equals($variant, 'previous', [StringComparison]::Ordinal)
-    $legacy = [string]::Equals($variant, 'legacy', [StringComparison]::Ordinal)
-    $expected = New-CrgCentralInstructionDiscoveryBytes -RuntimeStore $RuntimeStore -PlanPath $plan[0].Groups[1].Value -HistoryPath $historyPath -Previous:$previous -Legacy:$legacy
-    if ([string]::Equals($actual, (Get-CrgInstructionDigest -Bytes $expected), [StringComparison]::Ordinal)) {
-      $edition = if ($previous -or $legacy) { 'previous' } else { 'current' }
-      return [pscustomobject]@{ Bytes = $expected; Edition = $edition; PlanPath = $plan[0].Groups[1].Value; HistoryPath = $historyPath }
-    }
-  }
-  throw 'discovery section matches neither the current nor the previous canonical section; a reviewed Commit must carry the current section from packaged docs/central-deployment-v1.md in both root instruction files'
+  # The gate reads the launcher, plan and history records and no other line of
+  # the section. Until 2026-12-08 the whole section had to equal a text fixed
+  # by the release, so a change of its wording stopped every attached project
+  # at Open until both root files were rewritten. The operator decided against
+  # text that a release dictates to each project (2026-12-08); do not compare
+  # the other lines again.
+  $launcher = [regex]::Matches($section, '(?m)^Runtime launcher: ([^\r\n]+)$')
+  if ($launcher.Count -ne 1 -or -not [string]::Equals($launcher[0].Groups[1].Value, (Join-Path $RuntimeStore 'launcher.ps1'), [StringComparison]::Ordinal)) { throw "discovery requires one 'Runtime launcher:' record that names launcher.ps1 of this runtime store" }
+  if ([regex]::Matches($section, '(?m)^(?:Runtime launcher|Private plan|Private history):').Count -ne ($launcher.Count + $plan.Count + $history.Count)) { throw 'a discovery record line requires one space and a value after its name' }
+  if ([string]::Equals($plan[0].Groups[1].Value, $historyPath, [StringComparison]::Ordinal)) { throw 'discovery requires distinct plan and history paths' }
+  return [pscustomobject]@{ Bytes = [Text.UTF8Encoding]::new($false, $true).GetBytes($section); PlanPath = $plan[0].Groups[1].Value; HistoryPath = $historyPath }
 }
 
 function Assert-CrgCentralInstructionDiscovery {
@@ -283,7 +218,7 @@ function Invoke-CrgCentralInstructionSync {
   foreach ($name in @('AGENTS.md', 'CLAUDE.md')) { $buffers[$name] = $approved.Files[$name].Bytes }
   $input = [pscustomobject]@{ Indexes = @{ private = @{ TreeBytes = $approved.TreeBytes } }; ContextBlobBuffers = $buffers
     PreparationSources = @{ candidate = @{ ConfigBytes = $approved.Files['.crg-project/project.conf'].Bytes } } }
-  $edition = (Invoke-CrgCentralInstructionDiscovery -Operation $Operation -CapturedInput $input -OpenSource $OpenSource).Edition
+  $null = Invoke-CrgCentralInstructionDiscovery -Operation $Operation -CapturedInput $input -OpenSource $OpenSource
   $attachmentSha = Get-CrgInstructionDigest -Bytes $Operation.AttachmentBytes
   $recordFile = & $runtime.ReadFile -Path (Join-Path $project.Domains.public.GitDir 'crg-materialized') -Maximum 1024 -AllowAbsent
   $records = if ($recordFile.Present) { Read-CrgMaterializedBytes -Bytes $recordFile.Bytes -AttachmentSha256 $attachmentSha } else { $null }
@@ -312,7 +247,7 @@ function Invoke-CrgCentralInstructionSync {
     if ($Initial) {
       if (-not $indexMatches -or -not $workingMatches) { throw "initial attachment preserves conflicting/staged/deleted '$name'; exact reviewed bytes must be present before activation" }
       $next[$name] = [pscustomobject]@{ Origin = $origin; ReceiptSha256 = $receipt.ReceiptSha256 }
-      $results.Add([pscustomobject]@{ Path = $name; State = 'approved-bytes'; Changed = $false; Discovery = $edition })
+      $results.Add([pscustomobject]@{ Path = $name; State = 'approved-bytes'; Changed = $false })
       continue
     }
     if ($null -ne $records) { $next[$name] = $records[$name] }
@@ -335,7 +270,7 @@ function Invoke-CrgCentralInstructionSync {
         $state = 'advanced-clean'; $next[$name] = [pscustomobject]@{ Origin = $origin; ReceiptSha256 = $receipt.ReceiptSha256 }
       } else { $state = 'working-edits-preserved' }
     }
-    $results.Add([pscustomobject]@{ Path = $name; State = $state; Changed = ($state -ceq 'advanced-clean'); Discovery = $edition })
+    $results.Add([pscustomobject]@{ Path = $name; State = $state; Changed = ($state -ceq 'advanced-clean') })
   }
   if (-not $Initial -and $null -eq $records) { return ,$results.ToArray() }
   $nextBytes = New-CrgMaterializedBytes -Records $next -AttachmentSha256 $attachmentSha
@@ -396,4 +331,4 @@ function Invoke-CrgCentralInstructionSync {
   return ,$results.ToArray()
 }
 
-Export-ModuleMember -Function New-CrgCentralInstructionDiscoveryBytes, Assert-CrgCentralInstructionDiscovery, Sync-CrgCentralInstructions
+Export-ModuleMember -Function Assert-CrgCentralInstructionDiscovery, Sync-CrgCentralInstructions

@@ -701,11 +701,8 @@ function Get-CrgCentralOpenState {
   } $Operation $source
   Assert-CrgPairedOperationReads -Owner $Operation.ReadOwner
   Write-CrgPhaseTiming -Timer $PhaseTimer -Phase 'open.instruction-sync'
-  $section = if (@($discovery | Where-Object { [string]::Equals($_.Discovery, 'previous', [StringComparison]::Ordinal) }).Count -gt 0) {
-    'previous; adopt the current section from packaged docs/central-deployment-v1.md in both root instruction files with the next reviewed change'
-  } else { 'current' }
   return [pscustomobject]@{ Status = 'open'; Root = $project.Root; Runtime = $runtime.Id
-    ProjectMode = $mode; ModeState = $prepared.ModeState; Instructions = @($discovery); DiscoverySection = $section
+    ProjectMode = $mode; ModeState = $prepared.ModeState; Instructions = @($discovery)
     WorktreeReview = 'Use -Review with -All or -Paths. Add -Land to publish after approval.'
     PublicCommit = $project.Domains.public.Parent; PrivateCommit = $project.Domains.private.Parent
     CompletedPair = $Operation.PreviousReceipt.ReceiptSha256; Governance = 'preceding-completed-private-state' }

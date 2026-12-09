@@ -313,8 +313,10 @@ trailing whitespace of the response and gives that one text to the shared
 classifier and to the artifact.
 The host adds no verdict rule of its own. It does not check that the
 stream shows the capture being read, and it checks no layout of a verdict
-beyond that classifier. The reader of successful artifacts gives a
-Gemini body to the same classifier and looks for no pass framing in it.
+beyond that classifier and the refusal named below. The reader of successful
+artifacts gives a Gemini body to the same classifier and refuses a body with
+a line that begins, after spaces or tabs, with `=`, as for Claude; the host
+ends such a run with exit 3.
 The host takes `agy` from its
 installer's folder (`agy\bin` below the user's local application data
 folder, asked of the system and not read from a variable) and from
@@ -324,8 +326,9 @@ fails closed as exit 3, because no `agy` exhaustion error text is known, and
 the exhaustion readers refuse `gemini`.
 `Open-CrgPairedHostInput` supplies the
 Gemini tool rules, and `bootstrap.ps1` packages the Gemini scripts into a
-release. Paired dispatch does not schedule Gemini: `Get-CrgPairedSessionPolicy`
-selects Codex and Claude only.
+release. Paired dispatch schedules Gemini: `Get-CrgPairedSessionPolicy`
+gives an ordinary change one review leg, whose provider is one of the two
+other than the author, picked by the last digit of the operation id.
 The delivered prompt combines fixed paired framing, governing mode and compiled
 governing `PROMPT.md`. Reviewers receive the scope's policy-authority
 statements inline. The prepared-file reader compares `SCOPE.md` against the
@@ -885,10 +888,8 @@ perform no file I/O or provider calls and cannot enable paired review alone.
 the live caller's ScheduledPassCount. Classify with the shared pure
 Get-VerdictExitCode in scripts/review-common.ps1, the same classifier the review
 wrappers use, without changing category, severity or VERDICT precedence.
-Claude requires one unframed successful body: no line may begin, after
-spaces or tabs, with `=`. Gemini requires one successful body, which is
-not searched for pass framing: the Gemini host writes none, the body is
-classified whole, and a line that begins with `=` is verdict text. Codex
+Claude and Gemini each require one unframed successful body: no line may
+begin, after spaces or tabs, with `=`. Codex
 requires
 the exact producer pass separators, ordered contiguous pass numbers, matching
 denominators/count and complete successful bodies; in a Codex body an
@@ -917,8 +918,8 @@ may emit an exhaustion sidecar and exit before constructing a verdict artifact;
 record positive absence rather than fabricating a successful/empty verdict.
 A protected change touches code that decides which providers review:
 `scripts/paired-review-session.psm1`, which schedules the legs of a launcher
-review. Protected changes retain separate complete review legs, one per
-provider. Positively identified
+review. Protected changes retain separate complete review legs, one for
+Codex and one for Claude. Positively identified
 exhaustion permits automatic substitution without distinct effective providers;
 mandatory pass coverage remains coordinator policy. This contract introduces no provider, quota switch or review bypass.
 
@@ -958,8 +959,9 @@ pending compiler, Git or filesystem bindings listed by the returned object.
 `scripts/paired-review-session.psm1` exports `Invoke-CrgPairedReviewSession` and
 `Invoke-CrgFirstAttachmentReviewSession`, each requiring the retained runtime,
 captured input and canonical authoring agent (`codex`, `claude`, or `gemini`).
-For ordinary changes, `codex` routes to `claude`, and `claude` or `gemini`
-route to `codex`; changes to `scripts/paired-review-session.psm1` require
+For ordinary changes, the review goes to one of the two providers other than
+the author, picked by the last digit of the operation id; changes to
+`scripts/paired-review-session.psm1` require
 separate `codex` and `claude` legs. The distinct first-attachment origin
 uses runtime bootstrap authority, never a fabricated preceding pair. Every host
 accepts `-PreparedOrigin paired-v1|first-attachment-v1` with exact descriptor and

@@ -43,8 +43,11 @@ launcher-install substitute. The stable parameter sets expose the complete ABI
 now; validated operation data goes to release-local `Invoke-CrgCentralOperation`.
 The context imports the complete manifest-owned operation dependencies before
 dispatch. AuthoringAgent declares the implementer, not a reviewer or provider;
-runtime policy selects a provider other than the author (`claude` for `codex`,
-and `codex` for `claude` or `gemini`) and automatic exhaustion fallback.
+runtime policy selects the reviewer. An ordinary change goes to one of the two
+providers other than the author, picked by the operation id, which is drawn
+for each new operation and kept by a resume; a change to `scripts/paired-review-session.psm1` goes to Codex and Claude
+in separate legs. Positively identified exhaustion of Codex or Claude moves
+the leg to the other of those two; a Gemini leg has no fallback.
 Owned requests carry a separate admitted namespace binding. The operation-read
 boundary verifies that binding under the original project lock and preserves the
 selected implementation and full signature. Read facades retain the admission

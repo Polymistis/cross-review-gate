@@ -11,8 +11,14 @@ this guide summarises it and adds the reviewer configuration a machine needs.
 - Git for Windows 2.41 or later. Source publication probes Git's global
   `--attr-source=<tree>` option, with `check-attr` and with
   `hash-object --path --stdin`, and refuses when either probe fails.
-- The reviewer CLIs the attached projects use: Codex CLI, Claude Code 2.1.248
-  or later, or both (configuration below).
+- The reviewer CLIs: Codex CLI, Claude Code 2.1.248 or later, and the
+  Antigravity `agy` CLI 1.5.21 or later, each installed and authenticated.
+  The reviewer of an ordinary change is picked among the providers other
+  than the author, and a review whose reviewer's CLI is absent fails closed
+  (configuration of Codex and Claude below). The Gemini wrapper opens `agy`
+  only as `agy\bin\agy.exe` below the Windows local application data
+  folder, and refuses a run when a folder above the temporary review folder
+  holds an `AGENTS.md` or `GEMINI.md`.
 - An absolute machine-local runtime store outside source repositories, project
   Git metadata and extracted release input, whose parent folder exists.
 

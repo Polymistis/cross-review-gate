@@ -24,9 +24,8 @@ assertions, and safety checks.
 ## Why this exists
 
 The review system is implemented as a small set of trusted artifacts.
-The system supports two backends (Codex and Claude) that cross-review
-each other's work. The package also carries a Gemini backend that the paired
-review session does not schedule. The audit covers every packaged backend.
+The system's backends, Codex, Claude and Gemini, cross-review each other's
+work. The audit covers every packaged backend.
 
 Codex backend:
 - `scripts/codex/review-prompt-template.md` (the stock prompt for every
@@ -157,7 +156,8 @@ Each audit run consumes:
    artifact, as the Codex and Claude wrappers do, and adds no verdict rule
    of its own;
    it does not check that the stream shows the capture being read, and
-   it checks no layout of a verdict beyond that classifier, takes `agy` from
+   it checks no layout of a verdict beyond that classifier and the shared
+   refusal of a passing body with a line that begins with `=`, takes `agy` from
    its installer's folder and from nowhere else,
    requires `agy` 1.5.21 or newer, holds the paths of the checked program
    file, of the session settings file and of the snapshot's harness (the
@@ -550,13 +550,15 @@ across many iterations (sandbox/auth trade-offs, missing deny-list
 entries, env-leak patterns, clustered-short-option bypasses, ancestor-
 chain assumptions, etc.) that the wrapper's author kept missing from
 inside. The wrappers run only inside a launcher review
-(`docs/central-launcher-v1.md`). For an ordinary change the first reviewer
-is a provider other than the declared `-AuthoringAgent` (`claude` for
-`codex`, and `codex` for `claude` or `gemini`); a change to
+(`docs/central-launcher-v1.md`). For an ordinary change the reviewer is
+one of the two providers other than the declared author, picked by the
+operation id that the gate draws at random for each new operation and that a
+resume keeps; a change to
 `scripts/paired-review-session.psm1`, which holds these rules, runs two
 review legs, the first preferring Codex and the second Claude, and each leg
 needs its own passing review; positively identified exhaustion moves a leg's
-review to the other backend.
+review to the other of Codex and Claude, and the Gemini wrapper reports
+none.
 
 **Cadence: ON-DEMAND, not routine.** The Claude backend consumes
 subscription tokens noticeably, and the audit is supposed to be

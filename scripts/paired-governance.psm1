@@ -190,8 +190,12 @@ function Read-CrgPairReceiptCore {
   if ($legCount -cnotmatch '\A[12]\z') { throw 'paired receipt requires one or two review legs' }
   $legs = New-Object 'System.Collections.Generic.List[object]'
   for ($leg = 1; $leg -le [int]$legCount; $leg++) {
-    if ($position -ge $lines.Count -or $lines[$position++] -cnotmatch '\Areview-leg ([12]) (codex|claude) ([1-9]|10)\z' -or [int]$Matches[1] -ne $leg) { throw 'paired receipt review legs are invalid or out of order' }
+    if ($position -ge $lines.Count -or $lines[$position++] -cnotmatch '\Areview-leg ([12]) (codex|claude|gemini) ([1-9]|10)\z' -or [int]$Matches[1] -ne $leg) { throw 'paired receipt review legs are invalid or out of order' }
     $legs.Add([pscustomobject]@{ Leg = $leg; PreferredProvider = [string]$Matches[2]; RequiredPassCount = [int]$Matches[3] })
+    # Two legs are the schedule of a protected change, which names Codex and
+    # Claude under every author. The Gemini host runs one pass, and the
+    # reader of successful artifacts refuses any other count for it.
+    if ([string]::Equals($legs[$leg - 1].PreferredProvider, 'gemini', [StringComparison]::Ordinal) -and ([int]$legCount -eq 2 -or $legs[$leg - 1].RequiredPassCount -ne 1)) { throw 'a paired receipt schedules Gemini for one leg of one pass' }
   }
   if ($position -ge $lines.Count) { throw 'paired receipt has no review-attempt count' }
   $attemptCount = Read-CrgPairField -Line $lines[$position++] -Name 'review-attempt-count'
@@ -199,7 +203,7 @@ function Read-CrgPairReceiptCore {
   $attempts = New-Object 'System.Collections.Generic.List[object]'
   $nextLeg = 1; $nextAttempt = 1
   while ($position -lt $lines.Count) {
-    if ($lines[$position++] -cnotmatch '\Areview-attempt ([12]) ([123]) (codex|claude|grok) ([1-9]|10) (0|4) ([0-9a-f]{64}) (-|[0-9a-f]{64}) (-|[0-9a-f]{64})\z') { throw 'paired receipt review attempt has invalid grammar' }
+    if ($lines[$position++] -cnotmatch '\Areview-attempt ([12]) ([123]) (codex|claude|gemini|grok) ([1-9]|10) (0|4) ([0-9a-f]{64}) (-|[0-9a-f]{64}) (-|[0-9a-f]{64})\z') { throw 'paired receipt review attempt has invalid grammar' }
     $attempt = [pscustomobject]@{ Leg = [int]$Matches[1]; Attempt = [int]$Matches[2]; ActualProvider = [string]$Matches[3]; ScheduledPassCount = [int]$Matches[4]
       ObservedExit = [int]$Matches[5]; TranscriptSha256 = [string]$Matches[6]; VerdictSha256 = [string]$Matches[7]; ExhaustionSha256 = [string]$Matches[8] }
     if ($attempt.Leg -ne $nextLeg -or $attempt.Attempt -ne $nextAttempt -or $nextLeg -gt $legs.Count) { throw 'paired receipt attempts are duplicated, missing, or out of order' }
@@ -209,6 +213,7 @@ function Read-CrgPairReceiptCore {
     if ($nextAttempt -eq 3) { $provider = 'grok' }
     if ($attempt.ActualProvider -cne $provider -or $attempt.ScheduledPassCount -ne $required.RequiredPassCount) { throw 'paired attempt must run the preferred/full leg or its complete alternate-provider leg' }
     if ($attempt.ObservedExit -eq 4) {
+      if ([string]::Equals($attempt.ActualProvider, 'gemini', [StringComparison]::Ordinal)) { throw 'a Gemini attempt records no exhaustion' }
       if ($nextAttempt -ge 3 -or $attempt.ExhaustionSha256 -ceq '-') { throw 'only positive exhaustion before the final route can precede another full attempt' }
       $nextAttempt++
     } else {
@@ -568,17 +573,18 @@ function Read-CrgSuccessfulPairArtifactCore {
   $isGemini = [string]::Equals($ExpectedBackend, 'gemini', [StringComparison]::Ordinal)
   if ($isGemini -or [string]::Equals($ExpectedBackend, 'claude', [StringComparison]::Ordinal)) {
     # One verdict, given whole to the classifier; this branch splits
-    # nothing. A Claude body is refused for any separator candidate, as
-    # landed. A Gemini body is not searched for pass framing: the Gemini
-    # host writes none, and the classifier refuses a body with more than
-    # one VERDICT line or more than one row of a category. Searching a
-    # Gemini body was tried and refused in review on 2026-12-03, each time
-    # for refusing here a body the host had classified as successful: with
-    # the broad candidate (a finding cited in a file whose name begins with
-    # `=`), and with a pattern for pass separator lines alone (pass numbers
-    # no producer writes). Do not add another search.
+    # nothing. A body with any separator candidate is refused, for Gemini
+    # as for Claude: the prompt template reserves a line that begins with
+    # `=` for every provider, and the shared host flow asks this reader
+    # before a pass counts, so the host ends such a run with exit 3. A
+    # search of Gemini bodies alone was dropped on 2026-12-03 because it
+    # refused a finding cited in a file whose name begins with `=`. Claude
+    # bodies carry that same limit, and the one rule for both was taken
+    # when Gemini was scheduled (2026-12-07). A pattern for pass separator
+    # lines alone was refused as well (pass numbers no producer writes);
+    # do not retry it.
     if ($ScheduledPassCount -ne 1) { throw "successful $ExpectedBackend paired evidence is one verdict from one scheduled pass" }
-    if (-not $isGemini -and $separators.Count -ne 0) { throw 'successful claude paired evidence requires one unframed verdict' }
+    if ($separators.Count -ne 0) { throw "successful $ExpectedBackend paired evidence requires one unframed verdict" }
     $classification = Get-VerdictExitCode -Verdict $body
     if ($classification.ExitCode -ne 0) { throw "paired $ExpectedBackend verdict is not successful: $($classification.Diagnostic)" }
     $results.Add([pscustomobject]@{ Pass = 1; Verdict = $body; Cls = $classification })

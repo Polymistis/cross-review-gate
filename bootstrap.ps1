@@ -3346,7 +3346,9 @@ function Invoke-CrgCentralRuntimeOperation {
       $rtRelease = Publish-CrgRuntimeSnapshot -Store $rtStore -Manifest $rtImported.Manifest -Owners $rtImported.Owners.ToArray()
     } else {
       $rtRelease = Open-CrgRuntimeRelease -Root (Join-Path $rtStore "releases/$ReleaseId") -ExpectedId $ReleaseId
-      $rtCapabilities = @('scripts/central-launcher.ps1', 'scripts/central-context.psm1', 'scripts/private-governance.psm1', 'scripts/central-transport.psm1', 'scripts/paired-diff.psm1')
+      # The Gemini entries are here because the paired review session refuses
+      # every dispatch from a release without them.
+      $rtCapabilities = @('scripts/central-launcher.ps1', 'scripts/central-context.psm1', 'scripts/private-governance.psm1', 'scripts/central-transport.psm1', 'scripts/paired-diff.psm1', 'scripts/gemini/auto-review.ps1', 'scripts/gemini/search-mcp.ps1', 'scripts/gemini/path-jail-hook.ps1')
       $rtMissingCapabilities = $rtCapabilities | Where-Object {
         $rtRequired = $_
         @($rtRelease.Manifest.Entries | Where-Object { $_.Path -ceq $rtRequired }).Count -ne 1

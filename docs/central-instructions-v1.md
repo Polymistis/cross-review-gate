@@ -7,33 +7,30 @@ instruction merge, review bypass or private-index reset belongs to this module.
 
 ## Reviewed discovery
 
-`New-CrgCentralInstructionDiscoveryBytes -RuntimeStore -PlanPath [-HistoryPath]`
-returns a canonical LF section bounded by
+The discovery section is the LF text bounded by
 `<!-- crg-central-discovery v1 BEGIN -->` and
-`<!-- crg-central-discovery v1 END -->`. The section identifies the stable
-`<runtime-store>/launcher.ps1`, `.crg-project/project.conf`, an explicit private
-plan path and, when the project keeps one, an explicit private history path.
-A private history document is optional: without `-HistoryPath` the section omits
-the `Private history:` record and every other byte stays the same. Normal
-consumers select `PLAN.md` and, when present, `History.md`; custom
-paths are explicit document pointers, not roles inferred from description prose.
-The section names the central Open/Stage/Commit/Resume workflow and automatic
-provider fallback. The current edition also gives the exact launcher command
-form, describes the read-only central client and installed local host, and states
-that Commit and Resume send staged changes to configured review providers. Normal
-sandboxed sessions require no permission exception or additional writable root.
-The host owns protected execution while retaining project-specific locks and state.
+`<!-- crg-central-discovery v1 END -->`. The gate reads three records in it:
+`Runtime launcher:`, which names `<runtime-store>/launcher.ps1`,
+`Private plan:`, an explicit private plan path, and, when the project keeps
+one, `Private history:`, an explicit private history path. Normal consumers
+select `PLAN.md` and, when present, `History.md`; custom paths are explicit
+document pointers, not roles inferred from description prose. The other lines
+of the section tell an agent session how to run the gate. The gate does not
+compare them, so their wording is not fixed by a release and a project
+attached with the wording of an earlier release stays valid (operator
+decision 2026-12-08). `docs/central-deployment-v1.md` holds the wording to
+copy into a new project.
 
 Consumer preparation places this same section in both root instruction files
-before review. The generator does not edit files. `Assert-CrgCentralInstructionDiscovery
--Operation -CapturedInput` requires exactly one canonical matching section in
+before review. No gate code writes the section. `Assert-CrgCentralInstructionDiscovery
+-Operation -CapturedInput` requires exactly one section in
 each actual captured private blob, with both root files carrying
 the same one. The plan document, and the history document when the section
 names one, must be regular private tree leaves with explicit configured roles.
 A section without a history record requires no history document or role; a
 section that names one still refuses when that document or its role is missing.
-Runtime store, blob identities, section grammar and exact section equality are
-checked; a duplicate or modified section refuses. Candidate instructions remain
+The launcher record, blob identities, the markers and the equality of the two
+files' sections are checked; a duplicate section refuses. Candidate instructions remain
 review data and never supply the rules used to approve that candidate.
 
 Removing an existing history document is one reviewed change that drops the
@@ -57,7 +54,7 @@ under instruction custody. For the staged Commit workflow, ordinary paired
 commits can review staged instruction bytes even when working copies differ.
 
 Opening a project never
-injects a missing section. Unrecognized or edited sections refuse.
+injects a missing section.
 
 ## Worktree review
 
@@ -128,8 +125,7 @@ activation capture the approved bytes independently. For each file:
 | Working bytes exactly equal the recorded old approved baseline | Publish current approved bytes; advance that file's baseline after exact readback. |
 | Any other working bytes | Preserve edits and the preceding baseline; report `working-edits-preserved`. |
 
-The result is a per-file array containing `Path`, `State`, `Changed` and
-`Discovery` (the accepted edition).
+The result is a per-file array containing `Path`, `State` and `Changed`.
 
 ## Write custody and interrupted operations
 

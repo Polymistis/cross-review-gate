@@ -140,8 +140,8 @@ records stay outside public software history. Central deployment is
 documented in [INSTALL.md](INSTALL.md) and
 [central deployment](docs/central-deployment-v1.md).
 
-A review gate that runs **two independent AI agents in cross-review**:
-when one agent authors a change, the OTHER reviews it. The central
+A review gate that runs **independent AI agents in cross-review**:
+when one agent authors a change, ANOTHER reviews it. The central
 launcher publishes a submitted change only after its review passes, and
 the private governance branch moves only through the launcher. Commits
 made on the public branch outside the launcher are not reviewed; the next
@@ -182,23 +182,29 @@ can be slotted in as a backend.
 ## Concepts
 
 - **Backends**: `codex` (Codex CLI / the model set in
-  `~/.codex/config.toml`, e.g. GPT-6 Sol) and `claude`
-  (Claude Code CLI / the `opus` alias). Either can act as IMPLEMENTER
+  `~/.codex/config.toml`, e.g. GPT-6 Sol), `claude`
+  (Claude Code CLI / the `opus` alias) and `gemini` (Antigravity `agy`
+  CLI). Each can act as IMPLEMENTER
   (the committer) or REVIEWER (the gate).
 - **`-AuthoringAgent` names the IMPLEMENTER** (not the reviewer). The
   launcher's `-Commit` and `-Attach` take `-AuthoringAgent codex|claude|gemini`,
-  and the runtime policy selects a provider other than the author as reviewer:
-  Codex-authored changes are reviewed by Claude, and Claude- or Gemini-authored
-  changes by Codex. A change to `scripts/paired-review-session.psm1`, which
-  schedules the review legs, runs two review legs, one preferring each
-  provider, and each leg requires a separate complete passing review of
+  and the runtime policy selects one of the two providers other than the
+  author as reviewer. Which of the two is picked for each review run by the
+  operation id that the gate draws at random, so a change submitted again
+  can meet the other reviewer. A resumed operation keeps its id and its
+  schedule. A change to
+  `scripts/paired-review-session.psm1`, which
+  schedules the review legs, runs two review legs, one preferring Codex
+  and one preferring Claude, and each leg requires a separate complete
+  passing review of
   the same candidate. No caller option selects or skips a provider.
 - **Token-exhaustion fallback**: a wrapper exit 4 means
   POSITIVELY-IDENTIFIED token exhaustion (the wrapper recognized a
   CLI-owned limit signature and wrote a durable `.exhaustion.json`
   sidecar; anything ambiguous stays exit 3, fail-closed, never
   fallback-eligible). The review leg's next attempt then runs on the
-  other provider.
+  other of Codex and Claude. The Gemini wrapper reports no exhaustion,
+  so a Gemini leg has one attempt.
   Cross-review is preferred; a fallback landing on the author's own
   provider is an internally recorded self-review accepted over a stalled
   gate. Routing is automatic and per operation. Provider identity and
@@ -269,15 +275,17 @@ can be slotted in as a backend.
   The launcher's evidence diffs also pin `--no-relative`
   (available since Git 2.28)
 - [Codex CLI](https://github.com/openai/codex) installed and
-  authenticated, OR
+  authenticated, AND
 - [Claude Code CLI](https://claude.com/claude-code) 2.1.248 or later
-  with an active subscription, OR (recommended) both. The Claude wrapper
+  with an active subscription, AND the Antigravity `agy` CLI 1.5.21 or
+  later, installed and authenticated: the reviewer of an ordinary change
+  is picked among the providers other than the author. INSTALL.md states
+  where the Gemini wrapper looks for `agy`. The Claude wrapper
   requires the restricted-mode boundary introduced in 2.1.248 and refuses
   missing, malformed, or older version output before launching a review
-- Either or both backend can run review; the audit protocol references
-  both backends' wrappers and the shared prompt template. The package also
-  carries a Gemini wrapper for the Antigravity `agy` CLI 1.5.21 or later;
-  the paired review session does not schedule it
+- Each backend can run review; the audit protocol references
+  the backends' wrappers and the shared prompt template. Without `agy` a
+  review that draws Gemini fails closed
 
 ## Install
 
@@ -307,8 +315,9 @@ The formats and the procedure are in "Prepare the first project attachment" of
    section describes.
 
 The machine also needs its reviewer CLIs configured: `~/.codex/config.toml`
-for the Codex reviewer and an interactive `claude` login for the Claude
-reviewer (INSTALL.md).
+for the Codex reviewer, an interactive `claude` login for the Claude
+reviewer (INSTALL.md for both), and an authenticated `agy` for the Gemini
+reviewer.
 
 ## Layout
 

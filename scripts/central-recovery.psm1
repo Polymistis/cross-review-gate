@@ -16,8 +16,9 @@ function Write-CrgCentralRecoveryEvidence {
     $leaf = [IO.Path]::GetFileName($attempt.Directory)
     if (-not [string]::Equals([IO.Path]::GetDirectoryName($attempt.Directory), $expectedRoot, [StringComparison]::Ordinal) -or
         $leaf -cnotmatch '\Aleg-[12]-attempt-[12]-[0-9a-f]{32}\z' -or
-        -not ([string]::Equals($attempt.ActualProvider, 'codex', [StringComparison]::Ordinal) -or [string]::Equals($attempt.ActualProvider, 'claude', [StringComparison]::Ordinal)) -or
-        $attempt.ObservedExit -notin @(0, 4)) { throw 'recovery attempt is not current owned evidence' }
+        -not [Linq.Enumerable]::Contains([string[]]@('codex', 'claude', 'gemini'), [string]$attempt.ActualProvider, [StringComparer]::Ordinal) -or
+        $attempt.ObservedExit -notin @(0, 4) -or
+        ([string]::Equals([string]$attempt.ActualProvider, 'gemini', [StringComparison]::Ordinal) -and $attempt.ObservedExit -ne 0)) { throw 'recovery attempt is not current owned evidence' }
     foreach ($digest in @($attempt.TranscriptSha256, $attempt.VerdictSha256, $attempt.ExhaustionSha256)) {
       if ($digest -cnotmatch '\A(?:[0-9a-f]{64}|-)\z') { throw 'recovery attempt has an invalid evidence digest' }
     }
@@ -144,15 +145,23 @@ function Invoke-CrgCentralResume {
     & $helpers['Invoke-CrgCentralAuthorLint'] -Operation $operation -CapturedInput $input -Origin $origin
     $reviewName = if ($origin -ceq 'paired-v1') { 'Invoke-CrgPairedReviewSession' } else { 'Invoke-CrgFirstAttachmentReviewSession' }
     $reviewer = & $getCommand -Runtime $runtime -Module paired-review-session -Name $reviewName
-    # Infer the original route, then independently require the recorded release
-    # to derive exactly that complete schedule. No resume pass-count override.
-    $author = if ([string]::Equals($record.Receipt.ReviewLegs[0].PreferredProvider, 'codex', [StringComparison]::Ordinal)) { 'claude' } else { 'codex' }
-    $policy = & $reviewer.Module { param($InputValue, $Author) Get-CrgPairedSessionPolicy -CapturedInput $InputValue -AuthoringAgent $Author } $input $author
-    if ($policy.Legs.Count -ne $record.Receipt.ReviewLegs.Count) { throw 'resume review schedule differs from recorded policy' }
-    for ($index = 0; $index -lt $policy.Legs.Count; $index++) {
-      $actual = $policy.Legs[$index]; $recorded = $record.Receipt.ReviewLegs[$index]
-      if ($actual.Leg -ne $recorded.Leg -or -not [string]::Equals($actual.PreferredProvider, $recorded.PreferredProvider, [StringComparison]::Ordinal) -or $actual.RequiredPassCount -ne $recorded.RequiredPassCount) { throw 'resume review leg differs from recorded policy' }
+    # A receipt records the schedule and not the author. Take the author
+    # under whom the recorded release derives exactly that complete schedule
+    # for the recorded operation id; the fresh review below runs under that
+    # author. A protected change has one schedule under every author. The
+    # policy is asked once per candidate, so this function holds no copy
+    # of the pick rule. No resume pass-count override.
+    $author = $null
+    foreach ($candidate in @('codex', 'claude', 'gemini')) {
+      $policy = & $reviewer.Module { param($InputValue, $Author, $OperationId) Get-CrgPairedSessionPolicy -CapturedInput $InputValue -AuthoringAgent $Author -OperationId $OperationId } $input $candidate $state.OperationId
+      $same = $policy.Legs.Count -eq $record.Receipt.ReviewLegs.Count
+      for ($index = 0; $same -and $index -lt $policy.Legs.Count; $index++) {
+        $actual = $policy.Legs[$index]; $recorded = $record.Receipt.ReviewLegs[$index]
+        $same = $actual.Leg -eq $recorded.Leg -and [string]::Equals($actual.PreferredProvider, $recorded.PreferredProvider, [StringComparison]::Ordinal) -and $actual.RequiredPassCount -eq $recorded.RequiredPassCount
+      }
+      if ($same) { $author = $candidate; break }
     }
+    if ($null -eq $author) { throw 'resume review schedule differs from recorded policy' }
     $review = & $reviewer -Runtime $runtime -CapturedInput $input -AuthoringAgent $author
     if (-not [string]::Equals($review.ReviewUnitSha256, $state.ReviewUnitSha256, [StringComparison]::Ordinal) -or
         -not [string]::Equals($review.DescriptorSha256, $input.Bundle.DescriptorSha256, [StringComparison]::Ordinal)) { throw 'fresh recovery review does not bind the immutable input' }

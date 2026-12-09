@@ -22,9 +22,10 @@ function Get-CrgPairedSessionDigest {
 }
 
 function Get-CrgPairedSessionPolicy {
-  param([object]$CapturedInput, [string]$AuthoringAgent)
+  param([object]$CapturedInput, [string]$AuthoringAgent, [string]$OperationId)
   # Ordinal: -ceq/-cne/-cin and string overloads compare by culture and ignore characters such as U+00AD.
   if (-not [System.Linq.Enumerable]::Contains([string[]]@('codex', 'claude', 'gemini'), [string]$AuthoringAgent, [StringComparer]::Ordinal)) { throw 'paired dispatch requires the canonical authoring agent, not a reviewer override' }
+  if ([string]$OperationId -cnotmatch '\A[0-9a-f]{32}\z') { throw 'paired dispatch requires the captured operation id' }
   $protectedChange = $false
   foreach ($domain in @('public', 'private')) {
     $bytes = $CapturedInput.Bundle.Buffers[$domain + '.name-status']
@@ -46,7 +47,15 @@ function Get-CrgPairedSessionPolicy {
       }
     }
   }
-  [string[]]$providers = if ($protectedChange) { @('codex', 'claude') } elseif ([string]::Equals($AuthoringAgent, 'codex', [StringComparison]::Ordinal)) { @('claude') } else { @('codex') }
+  # The gate draws the operation id at random for each new operation, so a
+  # session does not set its reviewer, and a resumed operation
+  # keeps its id, so Invoke-CrgCentralResume derives the recorded schedule
+  # again. A stored turn that flips on every run was not built (2026-12-07):
+  # the authoring session can rewrite a file in the project's private Git
+  # directory, and resume would need the turn recorded with the receipt.
+  $order = [string[]]@('codex', 'claude', 'gemini')
+  $turn = [Convert]::ToInt32($OperationId.Substring(31, 1), 16) % 2
+  [string[]]$providers = if ($protectedChange) { @('codex', 'claude') } else { @($order[([Array]::IndexOf($order, $AuthoringAgent) + 1 + $turn) % 3]) }
   $legs = for ($i = 0; $i -lt $providers.Count; $i++) {
     [pscustomobject]@{ Leg = ($i + 1); PreferredProvider = $providers[$i]; RequiredPassCount = 1 }
   }
@@ -224,7 +233,7 @@ function Invoke-CrgPairedReviewSessionCore {
       $commands[$name] = Get-CrgPairedSessionCommand -Runtime $Runtime -Module $item.Module -Name $selectedName
     }
   }
-  foreach ($relative in @('scripts/codex/auto-review.ps1', 'scripts/claude/auto-review.ps1', 'scripts/codex/review-prompt-template.md', 'scripts/review-liveness.psm1', 'scripts/review-common.ps1')) {
+  foreach ($relative in @('scripts/codex/auto-review.ps1', 'scripts/claude/auto-review.ps1', 'scripts/gemini/auto-review.ps1', 'scripts/gemini/search-mcp.ps1', 'scripts/gemini/path-jail-hook.ps1', 'scripts/codex/review-prompt-template.md', 'scripts/review-liveness.psm1', 'scripts/review-common.ps1')) {
     if ($relative -cnotin @($Runtime.Payloads.Keys) -or $Runtime.Payloads[$relative].Bytes -isnot [byte[]] -or
         -not [string]::Equals($Runtime.Payloads[$relative].Path, (Join-Path $Runtime.Root $relative.Replace('/', '\')), [StringComparison]::Ordinal)) {
       throw 'paired dispatch lacks an exact retained provider or template payload'
@@ -249,7 +258,7 @@ function Invoke-CrgPairedReviewSessionCore {
       ReviewUnitBytes = $unitBytes; PublicObjectFormat = $formats.PublicObjectFormat; PrivateObjectFormat = $formats.PrivateObjectFormat
       DescriptorSha256 = $snapshot.PreparedPairSha256; DisplayDiffSha256 = $descriptor.Fields['display-diff-sha256']
     }
-    $policy = Get-CrgPairedSessionPolicy -CapturedInput $CapturedInput -AuthoringAgent $AuthoringAgent
+    $policy = Get-CrgPairedSessionPolicy -CapturedInput $CapturedInput -AuthoringAgent $AuthoringAgent -OperationId $unit.Fields['operation-id']
     $environmentEntries = Get-CrgPairedSessionEnvironment
     $output = Open-CrgPairedSessionOutput -Runtime $Runtime -PrivateGitDir $unit.Fields['private-git-dir'] -OperationId $unit.Fields['operation-id']
     $engine = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -ceq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' })
@@ -360,6 +369,8 @@ function Invoke-CrgPairedReviewSessionCore {
         })
         if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase "commit.reviewer-evidence $attemptTiming" }
         if ($observation.ExitCode -eq 0) { break }
+        # Reached for Codex and Claude alone: the Gemini host reports no
+        # exhaustion, and the exhaustion reader above refuses that backend.
         $backend = if ($backend -ceq 'claude') { 'codex' } else { 'claude' }
       }
     }

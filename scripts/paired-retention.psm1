@@ -787,7 +787,7 @@ function Get-CrgRetentionPayload {
   if (-not [string]::Equals($runtime.Id, $fields['runtime-manifest-sha256'], [StringComparison]::Ordinal) -or $runtime.Payloads[$templateName].Bytes -isnot [byte[]]) { throw 'retention requires the exact recorded retained runtime and template' }
   # The receipt reader also accepts the Grok third attempt of earlier runtimes
   # for push guards. Retention runs only under the recording runtime, which
-  # schedules Codex and Claude alone and at most two attempts per leg.
+  # schedules Codex, Claude and Gemini and at most two attempts per leg.
   if (@($receipt.ReviewAttempts | Where-Object { [string]::Equals($_.ActualProvider, 'grok', [StringComparison]::Ordinal) -or $_.Attempt -gt 2 }).Count -gt 0) { throw 'retained pair names a Grok or third attempt, which the recording runtime cannot schedule' }
   $expected = @{ 'public-git-dir' = $ProjectContext.Domains.public.GitDir
     'public-common-dir' = $ProjectContext.Domains.public.CommonDir; 'private-git-dir' = $ProjectContext.Domains.private.GitDir

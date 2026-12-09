@@ -142,7 +142,8 @@ The example is an editable shape, not a declaration of an actual project.
 A private history document is optional; a project without one omits the
 `private-file History.md` and `role History.md` records.
 `reviewer-policy default` is the reviewer policy. Reviewers follow from the
-authoring agent and the protected-change rule, not from configuration.
+authoring agent, the operation id of the run and the protected-change rule,
+not from configuration.
 Retained configuration may instead carry `reviewer-policy grok-fallback`,
 optionally followed directly after `consistency-document` by one
 `grok-profile <recommended|strong|fast>` record or one legacy
@@ -446,7 +447,10 @@ pending-attachment Stage, which run before activation.
 Emit exactly the counted legs followed by the attempt count and exactly the
 counted attempts. Leg numbers start at 1, contiguous; each leg has contiguous
 attempts, ordered by leg then attempt, and a new review emits one or two per
-leg. Preferred providers are exactly `claude` or `codex`. Pass counts are
+leg. Preferred providers are exactly `claude`, `codex` or `gemini`; the
+reader refuses `gemini` in a receipt of two legs and a `gemini` leg whose
+pass count is not 1. Pass
+counts are
 canonical decimal 1 through 10. Every attempt's
 scheduled count equals that leg's required count: exhaustion substitution reruns
 the complete leg, never partial coverage. Initial ordinary commit policy remains
@@ -454,7 +458,8 @@ one pass. Captured runtime policy determines required coverage, provider capabil
 and protected-change independence; records cannot choose different requirements.
 
 The first attempt uses the preferred provider. A second attempt uses the other
-provider and requires first-attempt exit 4 plus an exhaustion digest. The final
+of `claude` and `codex` and requires first-attempt exit 4 plus an exhaustion
+digest; a `gemini` attempt with exit 4 is refused. The final
 attempt passes completely or the operation fails. Receipts written by earlier
 runtimes can hold a third attempt, `grok`, after a second exit-4 attempt with
 its own exhaustion digest; the receipt reader accepts that shape for push
