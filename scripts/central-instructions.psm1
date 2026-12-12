@@ -52,7 +52,10 @@ function Read-CrgInstructionDiscovery {
   # text that a release dictates to each project (2026-12-08); do not compare
   # the other lines again.
   $launcher = [regex]::Matches($section, '(?m)^Runtime launcher: ([^\r\n]+)$')
-  if ($launcher.Count -ne 1 -or -not [string]::Equals($launcher[0].Groups[1].Value, (Join-Path $RuntimeStore 'launcher.ps1'), [StringComparison]::Ordinal)) { throw "discovery requires one 'Runtime launcher:' record that names launcher.ps1 of this runtime store" }
+  # The portable spelling names the already admitted store. Never expand project text into a path.
+  if ($launcher.Count -ne 1 -or
+      (-not [string]::Equals($launcher[0].Groups[1].Value, (Join-Path $RuntimeStore 'launcher.ps1'), [StringComparison]::Ordinal) -and
+       -not [string]::Equals($launcher[0].Groups[1].Value, '<runtime-store>\launcher.ps1', [StringComparison]::Ordinal))) { throw "discovery requires one 'Runtime launcher:' record that names launcher.ps1 of this runtime store" }
   if ([regex]::Matches($section, '(?m)^(?:Runtime launcher|Private plan|Private history):').Count -ne ($launcher.Count + $plan.Count + $history.Count)) { throw 'a discovery record line requires one space and a value after its name' }
   if ([string]::Equals($plan[0].Groups[1].Value, $historyPath, [StringComparison]::Ordinal)) { throw 'discovery requires distinct plan and history paths' }
   return [pscustomobject]@{ Bytes = [Text.UTF8Encoding]::new($false, $true).GetBytes($section); PlanPath = $plan[0].Groups[1].Value; HistoryPath = $historyPath }

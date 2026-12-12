@@ -10,7 +10,7 @@ instruction merge, review bypass or private-index reset belongs to this module.
 The discovery section is the LF text bounded by
 `<!-- crg-central-discovery v1 BEGIN -->` and
 `<!-- crg-central-discovery v1 END -->`. The gate reads three records in it:
-`Runtime launcher:`, which names `<runtime-store>/launcher.ps1`,
+`Runtime launcher:`, which names the installed launcher,
 `Private plan:`, an explicit private plan path, and, when the project keeps
 one, `Private history:`, an explicit private history path. Normal consumers
 select `PLAN.md` and, when present, `History.md`; custom paths are explicit
@@ -20,6 +20,12 @@ compare them, so their wording is not fixed by a release and a project
 attached with the wording of an earlier release stays valid (operator
 decision 2026-12-08). `docs/central-deployment-v1.md` holds the wording to
 copy into a new project.
+
+The exact literal `<runtime-store>\launcher.ps1` names the launcher in the
+store already admitted for the operation. The exact absolute path of that
+launcher remains valid. Both comparisons are ordinal. Discovery never expands
+variables, searches for another store or selects an executable. Existing
+attachment and receipt checks still bind each installation to local paths.
 
 Consumer preparation places this same section in both root instruction files
 before review. No gate code writes the section. `Assert-CrgCentralInstructionDiscovery

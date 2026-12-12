@@ -424,9 +424,11 @@ selected; mandatory combined review still runs. Project mode controls review
 treatment, never permission to work. Candidate prototype mode receives initial
 review under release-owned bootstrap governance and governs subsequent pairs.
 
-Insert this discovery section into both root instruction files. Replace
-`<runtime-store>` with the actual `CrgStore` path and replace the private
-plan path only when configuration and existing files use another path.
+Insert this discovery section into both root instruction files. Keep
+`<runtime-store>\launcher.ps1` literal for portable discovery. The exact
+absolute launcher path remains valid. Activate a release supporting the
+portable record before submitting that form. Change the private plan path
+only when configuration and existing files use another path.
 Use LF line endings and preserve a final LF after the closing marker:
 
 ```text
@@ -435,6 +437,9 @@ Use LF line endings and preserve a final LF after the closing marker:
 Runtime launcher: <runtime-store>\launcher.ps1
 Project configuration: .crg-project/project.conf
 Private plan: PLAN.md
+
+Resolve the launcher with `Join-Path $CrgStore 'launcher.ps1'` using the
+approved local installation path for `$CrgStore`. Stop if that path is unknown.
 
 Use the central launcher for Open, Stage, Commit and Resume with the explicit
 TargetRepo. Commit also requires MessageFile and AuthoringAgent. Public software
@@ -685,6 +690,19 @@ deleting association records does
 not repair that binding. No automatic relocation or public/private synchronization
 tool is supplied by this deployment procedure. Fresh projects use fresh reviewed
 Attach; existing projects require preserved, validated history and metadata.
+
+For a separate checkout on another machine, retain the original installation
+and complete backup. Resolve any pending publication on the original attachment
+before transfer. Create a new public clone at the verified source commit and
+adopt a separate copy of the verified private branch as described under
+[first attachment](#prepare-the-first-project-attachment). Preserve the paired
+records with the private history. Restore the approved private working files
+and reconcile any saved edits separately. Use the destination's approved
+installation and matching discovery sections for the mandatory first review.
+Verify public and private ancestry separately. Confirm the resulting commit
+IDs and completed pair with `-Open`. The new attachment has a distinct
+identity. Portable discovery leaves existing
+associations, receipts and installed hooks bound to the original paths.
 
 ## Completion evidence
 
