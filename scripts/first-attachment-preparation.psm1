@@ -44,6 +44,7 @@ function Get-CrgCentralFirstAttachmentReviewInput {
     @{ Module = 'project-preparation'; Name = 'Read-CrgBootstrapProjectPreparationBytes' },
     @{ Module = 'project-preparation'; Name = 'New-CrgProjectPreparationBytes' },
     @{ Module = 'paired-diff'; Name = 'Get-CrgPairedGitDiffEvidence' },
+    @{ Module = 'paired-retention'; Name = 'Test-CrgReviewedPrivateCommit' },
     @{ Module = 'paired-review-input'; Name = 'New-CrgPreparedFirstAttachmentBundleBytes' }
   )) { $commands[$item.Name] = Get-CrgFirstAttachmentPreparationCommand -Module $item.Module -Name $item.Name }
   # Proposed association bytes are retained caller data. Reading an installed
@@ -69,10 +70,19 @@ function Get-CrgCentralFirstAttachmentReviewInput {
   finally { $emptyHash.Dispose() }
   if ([string]::Equals($ProjectContext.Domains.private.Parent, 'absent', [StringComparison]::Ordinal) -and
       -not [string]::Equals($ProjectContext.Domains.private.ParentTree, $emptyTree, [StringComparison]::Ordinal)) { throw 'absent private ancestry requires the actual empty-tree baseline' }
-  # The live owner creates the real empty-tree object before acquisition. An
-  # adopted parent remains ancestry but never supplies the initial review baseline.
+  # The live owner creates the real empty-tree object before acquisition.
   $emptyBytes = & $commands['Read-CrgCentralTreeBytes'] -ProjectContext $ProjectContext -Domain private -TreeOid $emptyTree
   if ($emptyBytes -isnot [byte[]] -or $emptyBytes.Length -ne 0) { throw 'first-attachment private review baseline is not the actual empty tree' }
+  # An adopted commit that another attachment's review covers supplies its tree
+  # as the review baseline, so a worktree that adopts reviewed governance has
+  # only its own changes reviewed. Any other adopted commit stays ancestry only
+  # and the complete candidate is reviewed against the empty tree.
+  $privateBaseline = $emptyTree
+  if (-not [string]::Equals($ProjectContext.Domains.private.Parent, 'absent', [StringComparison]::Ordinal) -and
+      (& $commands['Test-CrgReviewedPrivateCommit'] -ProjectContext $ProjectContext -CommitOid $ProjectContext.Domains.private.Parent `
+        -TreeOid $ProjectContext.Domains.private.ParentTree -ProjectId $attachment.ProjectId)) {
+    $privateBaseline = $ProjectContext.Domains.private.ParentTree
+  }
   $sha = [Security.Cryptography.SHA256]::Create()
   try { $attachmentSha = ([BitConverter]::ToString($sha.ComputeHash($AttachmentBytes))).Replace('-', '').ToLowerInvariant() }
   finally { $sha.Dispose() }
@@ -121,7 +131,7 @@ function Get-CrgCentralFirstAttachmentReviewInput {
   $evidence = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
   foreach ($domain in @('public', 'private')) {
     $baseline = $ProjectContext.Domains.public.ParentTree
-    if ($domain -ceq 'private') { $baseline = $emptyTree }
+    if ($domain -ceq 'private') { $baseline = $privateBaseline }
     $diff = & $commands['Get-CrgPairedGitDiffEvidence'] -ProjectContext $ProjectContext -Domain $domain -ParentTree $baseline -CandidateTree $indexes[$domain].TreeOid -TempParent $TempParent
     if ($diff.Ok -isnot [bool] -or -not $diff.Ok -or -not [string]::Equals($diff.Domain, $domain, [StringComparison]::Ordinal) -or
         -not [string]::Equals($diff.ParentTree, $baseline, [StringComparison]::Ordinal) -or
@@ -147,7 +157,7 @@ function Get-CrgCentralFirstAttachmentReviewInput {
     'public-ref' = $ProjectContext.Domains.public.Ref; 'private-ref' = $ProjectContext.Domains.private.Ref
     'public-parent' = $ProjectContext.Domains.public.Parent; 'private-parent' = $ProjectContext.Domains.private.Parent
     'public-tree' = $indexes.public.TreeOid; 'private-tree' = $indexes.private.TreeOid
-    'private-baseline-tree' = $emptyTree; 'runtime-manifest-sha256' = $runtime.Id
+    'private-baseline-tree' = $privateBaseline; 'runtime-manifest-sha256' = $runtime.Id
   }
   $bundle = & $bundleModule {
     param($Trees, $Identity, $Preparations, $Template, $Blobs, $Evidence, $Basis)

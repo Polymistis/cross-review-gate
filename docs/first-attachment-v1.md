@@ -9,7 +9,19 @@ an attachment, establish review authority, or publish a commit.
 The approved retained runtime supplies bootstrap governance for the first review.
 Candidate configuration and adopted private history are review data, not the
 authority for accepting that same candidate. Review the complete candidate
-governance against the real Git empty tree, independently of adopted ancestry.
+governance against the real Git empty tree. One adopted commit replaces that
+baseline: a commit that a retained pair record in the adopted database names
+as its private result was already reviewed by the gate, and the candidate is
+reviewed against that commit's tree, so a worktree that adopts a copy of
+reviewed governance has only its own changes reviewed. A record gives that
+credit only when it belongs to another project identity, names the commit's
+actual tree, holds intact evidence with passing verdicts and no successful
+Grok attempt, and is an ordinary record or a first-attachment record reviewed
+from the empty tree. Any other adopted commit is ancestry only. The credit
+is decided once, when the attachment captures its review input; the earlier
+records behind the deciding record are not walked, and later readers of the
+stored record check only that the record names the empty tree or the adopted
+parent's tree (operator decision 2026-12-10).
 Existing public history is not retrospectively reviewed or rewritten.
 
 Use the real existing public parent. Private ancestry is either the actual
@@ -48,7 +60,12 @@ identity prefix has the ordinary field order, with exactly these differences:
 
 - `private-parent` admits `absent` or an actual private-format nonzero OID.
 - `private-baseline-tree` replaces `previous-pair` at the same position. The value
-  must equal the independently computed empty-tree OID for the private format.
+  is the independently computed empty-tree OID for the private format, or the
+  tree of the adopted private parent when a retained pair record names that
+  parent as its private result. The record grammar checks a tree identity and
+  requires the empty tree for an `absent` parent; `Assert-CrgFirstAttachmentBaseline`
+  in `paired-retention.psm1` admits only the empty tree or the adopted parent's
+  tree, for retention, the push check and the attachment correction anchor.
 - No `previous-pair` record is permitted.
 
 All other identity fields remain mandatory, including the proposed attachment
@@ -127,8 +144,10 @@ and reparse exact runtime-bootstrap governing preparation, then capture candidat
 configuration, values, mode and document bindings from the actual candidate trees.
 Validate ownership and acquire every context blob within the explicit bounds.
 The public diff uses the actual public parent tree. Independently compute and
-read the private-format empty tree, and always use that tree for the complete
-initial private diff, regardless of adopted ancestry. Capture real parent history;
+read the private-format empty tree, and use that tree for the complete
+initial private diff unless `Test-CrgReviewedPrivateCommit` in
+`paired-retention.psm1` finds a retained pair record whose private result is
+the adopted parent; the adopted parent's tree is then the baseline. Capture real parent history;
 only literal private absence produces an empty private history buffer.
 
 The mechanical author-lint prepass still validates that complete review input.
@@ -361,7 +380,9 @@ strict first-origin handoff and retained receipt, and both refs exactly at the
 recorded results. The receipt, retention refs, result commits, parents, trees
 and message identities are validated as a preservation baseline. The old runtime
 identity must agree across handoff and receipt; old prepared input is not
-recompiled with a new compiler, and no historical PASS supplies review credit.
+recompiled with a new compiler, and no historical PASS of the pending
+attachment supplies review credit: a record of the asking project never counts
+toward the review baseline.
 
 Correction staging accepts only explicit literal `AGENTS.md` and `CLAUDE.md`
 paths. Each selected entry must remain a regular file with unchanged mode. The
@@ -372,8 +393,8 @@ deletions, directory expansion and `-All` refuse. Staging does not change refs,
 handoff, receipts or activation state.
 
 Attach revalidates that boundary and captures the complete corrected pair under
-the active approved release. A changed instruction candidate and fresh complete
-first-attachment review are required. The already-published results are real
+the active approved release. A changed instruction candidate and a fresh
+first-attachment review from the baseline that capture selects are required. The already-published results are real
 parents, not rewritten history. Only after PASS and new immutable retention may
 publication replace the exact old handoff using the normal expected-byte writer.
 The original receipt remains retained. Normal expected-old publication and

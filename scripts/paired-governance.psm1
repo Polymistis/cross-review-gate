@@ -60,16 +60,24 @@ function Get-CrgPairOriginHeader {
 
 function Assert-CrgPairOriginField {
   param([string]$Origin, [string]$Name, [string]$Value, [string]$PublicObjectFormat, [string]$PrivateObjectFormat)
-  # Initial governance is reviewed from the real empty tree, not from adopted
-  # private ancestry. Absence is explicit and never masquerades as a commit OID.
+  # private-baseline-tree is a private tree identity here. That a named tree
+  # is the adopted parent's tree needs the private database and is checked by
+  # retention (Assert-CrgFirstAttachmentBaseline). Absence is explicit and
+  # never masquerades as a commit OID.
   if ([string]::Equals($Origin, 'first-attachment-v1', [StringComparison]::Ordinal) -and [string]::Equals($Name, 'private-parent', [StringComparison]::Ordinal) -and [string]::Equals($Value, 'absent', [StringComparison]::Ordinal)) { return }
   Assert-CrgPairField -Name $Name -Value $Value -PublicObjectFormat $PublicObjectFormat -PrivateObjectFormat $PrivateObjectFormat
-  if ([string]::Equals($Origin, 'first-attachment-v1', [StringComparison]::Ordinal) -and [string]::Equals($Name, 'private-baseline-tree', [StringComparison]::Ordinal)) {
-    $hash = if ([string]::Equals($PrivateObjectFormat, 'sha1', [StringComparison]::Ordinal)) { [Security.Cryptography.SHA1]::Create() } else { [Security.Cryptography.SHA256]::Create() }
-    try { $emptyTree = ([BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::ASCII.GetBytes('tree 0' + [char]0)))).Replace('-', '').ToLowerInvariant() }
-    finally { $hash.Dispose() }
-    if ($Value -cne $emptyTree) { throw 'first attachment requires the actual empty governance tree baseline' }
-  }
+}
+
+# New private history adopts nothing, so its review baseline is the empty
+# tree. The record alone shows that; no database is needed.
+function Assert-CrgPairAbsentParentBaseline {
+  param([string]$Origin, [System.Collections.IDictionary]$Fields, [string]$PrivateObjectFormat)
+  if (-not [string]::Equals($Origin, 'first-attachment-v1', [StringComparison]::Ordinal) -or
+      -not [string]::Equals($Fields['private-parent'], 'absent', [StringComparison]::Ordinal)) { return }
+  $hash = if ([string]::Equals($PrivateObjectFormat, 'sha1', [StringComparison]::Ordinal)) { [Security.Cryptography.SHA1]::Create() } else { [Security.Cryptography.SHA256]::Create() }
+  try { $emptyTree = ([BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::ASCII.GetBytes('tree 0' + [char]0)))).Replace('-', '').ToLowerInvariant() }
+  finally { $hash.Dispose() }
+  if (-not [string]::Equals($Fields['private-baseline-tree'], $emptyTree, [StringComparison]::Ordinal)) { throw 'first attachment of new private history requires the actual empty governance tree baseline' }
 }
 
 function Assert-CrgPairPath {
@@ -145,6 +153,7 @@ function Read-CrgReviewUnitCore {
     Assert-CrgPairOriginField -Origin $Origin -Name $names[$i] -Value $value -PublicObjectFormat $PublicObjectFormat -PrivateObjectFormat $PrivateObjectFormat
     $fields.Add($names[$i], $value)
   }
+  Assert-CrgPairAbsentParentBaseline -Origin $Origin -Fields $fields -PrivateObjectFormat $PrivateObjectFormat
   return [pscustomobject]@{ Schema = 1; ReviewUnitSha256 = (Get-CrgPairDigest -Bytes $Bytes); Fields = $fields }
 }
 
@@ -181,6 +190,7 @@ function Read-CrgPairReceiptCore {
     Assert-CrgPairOriginField -Origin $Origin -Name $names[$i] -Value $value -PublicObjectFormat $PublicObjectFormat -PrivateObjectFormat $PrivateObjectFormat
     $fields.Add($names[$i], $value)
   }
+  Assert-CrgPairAbsentParentBaseline -Origin $Origin -Fields $fields -PrivateObjectFormat $PrivateObjectFormat
   $utf8 = New-Object Text.UTF8Encoding($false, $true)
   $unit = Get-CrgPairDigest -Bytes $utf8.GetBytes(($lines[0..$prefixNames.Count] -join "`n") + "`n")
   if ($fields['review-unit-sha256'] -cne $unit) { throw 'paired receipt review-unit digest does not match the exact prefix' }

@@ -485,12 +485,28 @@ $CrgPrivateDb = Read-Host 'Absolute existing private Git database to adopt witho
 powershell -NoProfile -ExecutionPolicy Bypass -File $CrgLauncher -TargetRepo $CrgRepo -Attach -PrivateGitDir $CrgPrivateDb -MessageFile '.crg-project/message.txt' -AuthoringAgent codex
 ```
 
+A further worktree of an attached project adopts its own copy of that
+project's private database. When the copy also holds the project's review
+records, the gate finds the record of the adopted commit and the first review
+covers only what the worktree changes:
+
+```powershell
+git clone --bare --no-hardlinks --single-branch --branch <private branch> <project private database> <new private database>
+git --git-dir=<new private database> fetch origin "refs/crg-pairs/*:refs/crg-pairs/*"
+```
+
+`--no-hardlinks` keeps the object files of the two databases separate; the gate
+refuses an object file that has a second hard link. A copy without the records
+still attaches, with the complete private candidate reviewed.
+
 Use `-AuthoringAgent claude` or `-AuthoringAgent gemini` when Claude or Gemini
 authored the candidate. The author value
 does not choose the reviewer. Initial migration captures classified private
 files, moves only approved private paths out of the public candidate, preserves
-working files/staged adoption state, and performs a complete first review before
-activating the association. Existing public history is not rewritten. Any
+working files/staged adoption state, and performs the first review before
+activating the association. The first review covers the complete private
+candidate, or only what differs from an adopted private commit that the gate
+already reviewed. Existing public history is not rewritten. Any
 previously published governance requires a separate explicit history decision.
 
 Recognized stock Git LFS wrappers are supported: post-checkout,

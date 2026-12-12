@@ -585,79 +585,12 @@ function Read-CrgCentralHistoricalPair {
     foreach ($name in $expected.Keys) { if (-not [string]::Equals($fields[$name], $expected[$name], [StringComparison]::Ordinal)) { throw "historical pair association differs at '$name' (recorded '$($fields[$name])', current '$($expected[$name])')" } }
     $results = @{}
     foreach ($domain in @('public', 'private')) { $results[$domain] = Read-CrgRetentionDomainResult -ProjectContext $Project -Domain $domain -Fields $fields -Origin $record.Origin }
+    if ([string]::Equals($record.Origin, 'first-attachment-v1', [StringComparison]::Ordinal)) { Assert-CrgFirstAttachmentBaseline -ProjectContext $Project -Fields $fields -PrivateParent $results.private.Parent }
     if (-not [string]::Equals((Get-CrgRetentionRef -ProjectContext $Project -Domain public -Ref ('refs/crg-results/' + $fields['public-result'])), $fields['public-result'], [StringComparison]::Ordinal)) { throw 'historical public result lacks exact retained completion evidence' }
     # Validate retained evidence by canonical identity, not by rerunning an old
     # release's compiler or crediting historical PASS toward a new publication.
-    $descriptorBytes = Read-CrgRetentionObject -ProjectContext $Project -Domain private -Oid $record.Entries['prepared-pair.txt'] -Type blob -Maximum $record.Bounds['prepared-pair.txt']
-    $prepared = Get-CrgRetentionCommand -Module paired-review-input -Name Read-CrgPreparedPairDescriptorBytes
-    $descriptor = & $prepared.Module {
-      param($Bytes, $Digest, $Origin)
-      Read-CrgPreparedDescriptorFields -Bytes $Bytes -ExpectedSha256 $Digest -Origin $Origin
-    } $descriptorBytes (Get-CrgRetentionDigest -Bytes $descriptorBytes) $record.Origin
-    if (-not [string]::Equals($descriptor.Fields['review-unit-sha256'], $fields['review-unit-sha256'], [StringComparison]::Ordinal) -or
-        -not [string]::Equals($descriptor.Fields['public-object-format'], $Project.Domains.public.ObjectFormat, [StringComparison]::Ordinal) -or
-        -not [string]::Equals($descriptor.Fields['private-object-format'], $Project.Domains.private.ObjectFormat, [StringComparison]::Ordinal)) { throw 'historical descriptor differs from the receipt unit or object formats' }
-    $bindings = & $prepared.Module { Get-CrgPreparedBufferBindings }
-    # Keep requests per leaf: identical Git objects can have separate bounds
-    # and digest bindings. Keep only digests for comparison with the fresh
-    # native tree listings, so the retained listings can be released here.
-    [object[]]$requests = foreach ($name in $bindings.Keys) {
-      $binding = $bindings[$name] -split ':', 2
-      $expectedDigest = if ($binding[0] -ceq 'unit') { $fields[$binding[1]] } else { $descriptor.Fields[$binding[1]] }
-      [pscustomobject]@{ Name = $name; Oid = $record.Entries[$name]; Type = 'blob'; Maximum = $record.Bounds[$name]; ExpectedDigest = $expectedDigest
-        SaveAs = if ($name -ceq 'review-unit.txt') { $name } }
-    }
-    foreach ($name in @('public.tree', 'private.tree')) {
-      $requests += [pscustomobject]@{ Name = $name; Oid = $record.Entries[$name]; Type = 'blob'; Maximum = $record.Bounds[$name] }
-    }
-    $buffers = @{}
-    $verifyLeaf = $ExecutionContext.SessionState.Module.NewBoundScriptBlock({
-      param($Buffers, $Request, $Bytes)
-      $digest = Get-CrgRetentionDigest -Bytes $Bytes
-      if ($Request.Name -cin @('public.tree', 'private.tree')) {
-        $Buffers.Add($Request.Name, $digest)
-        return
-      }
-      if (-not [string]::Equals($digest, $Request.ExpectedDigest, [StringComparison]::Ordinal)) { throw "historical evidence '$($Request.Name)' differs from its recorded digest" }
-      if ($null -ne $Request.SaveAs) { $Buffers[$Request.SaveAs] = $Bytes }
-    })
-    $reader = Get-CrgRetentionCommand -Module central-context -Name Read-CrgCentralObjectBatch
-    $readLeaves = $reader.Module.NewBoundScriptBlock({
-      param($Project, $Requests, $VerifyLeaf, $Buffers)
-      $prefix = Get-CrgContextObjectArguments -ProjectContext $Project -Domain private -Oid $Requests[0].Oid
-      Read-CrgCentralGitObjectBatch -GitExe $Project.GitExe -Prefix $prefix -OidWidth $Requests[0].Oid.Length -Ordered $Requests `
-        -NextRequest $VerifyLeaf -RequestContext $Buffers
-    })
-    $null = & $readLeaves $Project $requests $verifyLeaf $buffers
-    $originCommands = Get-CrgRetentionOriginCommands -Origin $record.Origin
-    $pins = @{ ReviewUnitBytes = $buffers['review-unit.txt']; DescriptorSha256 = $descriptor.DescriptorSha256
-      DisplayDiffSha256 = $descriptor.Fields['display-diff-sha256']; PublicObjectFormat = $Project.Domains.public.ObjectFormat; PrivateObjectFormat = $Project.Domains.private.ObjectFormat }
-    $grokModels = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($attempt in $record.Receipt.ReviewAttempts) {
-      $stem = 'leg-' + $attempt.Leg + '-attempt-' + $attempt.Attempt
-      $artifacts = @{}
-      [object[]]$requests = foreach ($binding in @(@('TranscriptSha256', '.transcript'), @('VerdictSha256', '.verdict'), @('ExhaustionSha256', '.exhaustion'))) {
-        $digest = $attempt.($binding[0])
-        if ([string]::Equals($digest, '-', [StringComparison]::Ordinal)) { continue }
-        $name = $stem + $binding[1]
-        [pscustomobject]@{ Name = $name; Oid = $record.Entries[$name]; Type = 'blob'; Maximum = $record.Bounds[$name]; ExpectedDigest = $digest
-          SaveAs = if ($binding[1] -cne '.transcript') { $binding[1] } }
-      }
-      $null = & $readLeaves $Project $requests $verifyLeaf $artifacts
-      if ($attempt.ObservedExit -eq 0) {
-        $reader = Get-CrgRetentionCommand -Module paired-governance -Name $originCommands.SuccessfulArtifact
-        $successful = & $reader -Bytes $artifacts['.verdict'] @pins -ExpectedBackend $attempt.ActualProvider -ScheduledPassCount $attempt.ScheduledPassCount
-        if ([string]::Equals($attempt.ActualProvider, 'grok', [StringComparison]::Ordinal)) { $grokModels.Add([string]$successful.RequestedModel + '|' + [string]$successful.Effort) }
-      } else {
-        if ([string]::Equals($attempt.ActualProvider, 'codex', [StringComparison]::Ordinal) -and -not $artifacts.ContainsKey('.verdict')) { throw 'historical Codex exhaustion lacks forensic verdict evidence' }
-        if ($artifacts.ContainsKey('.verdict')) {
-          $reader = Get-CrgRetentionCommand -Module paired-governance -Name $originCommands.Artifact
-          $null = & $reader -Bytes $artifacts['.verdict'] @pins -ExpectedBackend $attempt.ActualProvider
-        }
-        $reader = Get-CrgRetentionCommand -Module paired-governance -Name $originCommands.Exhaustion
-        $null = & $reader -Bytes $artifacts['.exhaustion'] @pins -ExpectedBackend $attempt.ActualProvider -ScheduledPassCount $attempt.ScheduledPassCount
-      }
-    }
+    $evidence = Read-CrgRetentionRecordEvidence -Project $Project -Record $record
+    $buffers = $evidence.Buffers; $grokModels = $evidence.GrokModels
     $treeModule = (Get-CrgRetentionCommand -Module central-context -Name Read-CrgCentralTreeBytes).Module
     $readTree = Get-CrgRetentionCommand -Module paired-tree -Name Read-CrgGitTreeBytes
     $configPath = '.crg-project/project.conf'

@@ -517,7 +517,7 @@ Return the existing semantic verdict format as the final output.
       'Use only Read, Grep and Glob to inspect the captured files. Shell execution is forbidden.'
     }
     $scopeAuthority = if ([StringComparer]::Ordinal.Equals($PreparedOrigin, 'first-attachment-v1')) {
-      'Current review policy comes from the retained approved runtime bootstrap, not adopted ancestry. The complete private candidate is reviewed against the Git empty tree; review remains mandatory even when both results retain existing commits.'
+      'Current review policy comes from the retained approved runtime bootstrap, not adopted ancestry. The private candidate is reviewed against the tree that private-baseline-tree names in SCOPE.md: the Git empty tree, or the tree of an adopted commit that carries a retained review record. Review remains mandatory even when both results retain existing commits.'
     } else {
       'Current review policy comes from preceding approved private governance.'
     }

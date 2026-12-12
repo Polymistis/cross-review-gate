@@ -195,9 +195,12 @@ function Get-CrgRetentionGitArguments {
 # are awaited, each within the bound. A wait that runs out, a copy that ended
 # in a read error, or a probe that throws returns $false; the caller then
 # keeps what the child could be using and raises the failure as uncertain.
+# The bound is long on purpose: a loaded machine can take many seconds to end
+# a killed child, and an uncertain failure leaves the project's gate worker
+# holding the project until the worker process is ended by hand.
 # Every copy of this function must stay byte-identical.
 function Test-CrgGitChildQuiescent {
-  param([System.Diagnostics.Process]$Process, [object]$OutputCopy, [object]$ErrorCopy, [object]$PendingRead, [int]$Milliseconds = 2000)
+  param([System.Diagnostics.Process]$Process, [object]$OutputCopy, [object]$ErrorCopy, [object]$PendingRead, [int]$Milliseconds = 60000)
   try {
     if (-not $Process.HasExited) { try { $Process.Kill() } catch { } }
     if ($Process.StartInfo.RedirectStandardInput) { try { $Process.StandardInput.Close() } catch { } }
@@ -216,7 +219,7 @@ function Test-CrgGitChildQuiescent {
 
 function Invoke-CrgRetentionGit {
   param([object]$ProjectContext, [string]$Domain, [string[]]$Arguments,
-    [int]$Maximum = 16384, [byte[]]$InputBytes, [int[]]$AllowedExitCodes = @(0), [int]$CompletionSeconds = 10)
+    [int]$Maximum = 16384, [byte[]]$InputBytes, [int[]]$AllowedExitCodes = @(0), [int]$CompletionSeconds = 120)
   $prefix = Get-CrgRetentionGitArguments -ProjectContext $ProjectContext -Domain $Domain
   $quoted = foreach ($argument in (@('--no-pager') + $prefix + @('-c', 'core.fsmonitor=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false') + $Arguments)) {
     if ($null -eq $argument -or $argument.Contains([char]0)) { throw 'retention Git argument is invalid' }
@@ -529,7 +532,7 @@ function New-CrgRetentionRef {
       if ($null -ne $failure) { $session = $failure.Data['CrgPairedProcessSession'] }
       throw
     }
-    $observations = @(& $commands['Wait-CrgPairedReviewProcess'] -Session $session -TimeoutMilliseconds 10000)
+    $observations = @(& $commands['Wait-CrgPairedReviewProcess'] -Session $session -TimeoutMilliseconds 60000)
     if ($observations.Count -ne 1 -or -not $observations[0].Quiescent -or $null -ne $observations[0].Error) { throw 'retention reference child did not finish within the owned lifetime bound' }
     $observations = @(& $commands['Complete-CrgPairedReviewProcess'] -Session $session -TimeoutMilliseconds 0)
     if ($observations.Count -ne 1) { throw 'retention reference completion returned an invalid observation count' }
@@ -540,7 +543,7 @@ function New-CrgRetentionRef {
   } finally {
     if ($null -ne $session -and -not $closed) {
       try {
-        $stopped = @(& $commands['Stop-CrgPairedReviewProcess'] -Session $session -TimeoutMilliseconds 10000)
+        $stopped = @(& $commands['Stop-CrgPairedReviewProcess'] -Session $session -TimeoutMilliseconds 60000)
         if ($stopped.Count -ne 1 -or -not $stopped[0].Quiescent) { throw 'retention reference child cleanup is unconfirmed' }
         $completion = @(& $commands['Close-CrgPairedReviewProcess'] -Session $session)
         if ($completion.Count -ne 1 -or -not $completion[0].Closed -or -not $completion[0].Quiescent) { throw 'retention reference ownership release is unconfirmed' }
@@ -687,6 +690,166 @@ function Read-CrgRetentionRecord {
   if ($entries.Count -ne $bounds.Count) { throw 'retention tree does not contain the exact receipt evidence leaves' }
   foreach ($name in $entries.Keys) { if ($name -cnotin @($bounds.Keys)) { throw 'retention tree contains undeclared evidence' } }
   return [pscustomobject]@{ Origin = $origin; Ref = $ref; CommitOid = $oid; TreeOid = $commit.TreeOid; Entries = $entries; Bounds = $bounds; Receipt = $receipt; ReceiptBytes = $bytes }
+}
+
+# Validates a retained record's stored evidence by canonical identity: the
+# descriptor, the prepared buffers and each review attempt's artifacts match
+# the digests the receipt records, and every successful attempt holds a
+# passing verdict. Nothing is rerun and no retained release is loaded.
+# Returns the digests of the two retained tree listings and the model and
+# effort of each successful Grok attempt, for the caller's own checks.
+function Read-CrgRetentionRecordEvidence {
+  param([object]$Project, [object]$Record)
+  $fields = $Record.Receipt.Fields
+  $descriptorBytes = Read-CrgRetentionObject -ProjectContext $Project -Domain private -Oid $record.Entries['prepared-pair.txt'] -Type blob -Maximum $record.Bounds['prepared-pair.txt']
+  $prepared = Get-CrgRetentionCommand -Module paired-review-input -Name Read-CrgPreparedPairDescriptorBytes
+  $descriptor = & $prepared.Module {
+    param($Bytes, $Digest, $Origin)
+    Read-CrgPreparedDescriptorFields -Bytes $Bytes -ExpectedSha256 $Digest -Origin $Origin
+  } $descriptorBytes (Get-CrgRetentionDigest -Bytes $descriptorBytes) $record.Origin
+  if (-not [string]::Equals($descriptor.Fields['review-unit-sha256'], $fields['review-unit-sha256'], [StringComparison]::Ordinal) -or
+      -not [string]::Equals($descriptor.Fields['public-object-format'], $Project.Domains.public.ObjectFormat, [StringComparison]::Ordinal) -or
+      -not [string]::Equals($descriptor.Fields['private-object-format'], $Project.Domains.private.ObjectFormat, [StringComparison]::Ordinal)) { throw 'historical descriptor differs from the receipt unit or object formats' }
+  $bindings = & $prepared.Module { Get-CrgPreparedBufferBindings }
+  # Keep requests per leaf: identical Git objects can have separate bounds
+  # and digest bindings. Keep only digests for comparison with the fresh
+  # native tree listings, so the retained listings can be released here.
+  [object[]]$requests = foreach ($name in $bindings.Keys) {
+    $binding = $bindings[$name] -split ':', 2
+    $expectedDigest = if ($binding[0] -ceq 'unit') { $fields[$binding[1]] } else { $descriptor.Fields[$binding[1]] }
+    [pscustomobject]@{ Name = $name; Oid = $record.Entries[$name]; Type = 'blob'; Maximum = $record.Bounds[$name]; ExpectedDigest = $expectedDigest
+      SaveAs = if ($name -ceq 'review-unit.txt') { $name } }
+  }
+  foreach ($name in @('public.tree', 'private.tree')) {
+    $requests += [pscustomobject]@{ Name = $name; Oid = $record.Entries[$name]; Type = 'blob'; Maximum = $record.Bounds[$name] }
+  }
+  $buffers = @{}
+  $verifyLeaf = $ExecutionContext.SessionState.Module.NewBoundScriptBlock({
+    param($Buffers, $Request, $Bytes)
+    $digest = Get-CrgRetentionDigest -Bytes $Bytes
+    if ($Request.Name -cin @('public.tree', 'private.tree')) {
+      $Buffers.Add($Request.Name, $digest)
+      return
+    }
+    if (-not [string]::Equals($digest, $Request.ExpectedDigest, [StringComparison]::Ordinal)) { throw "historical evidence '$($Request.Name)' differs from its recorded digest" }
+    if ($null -ne $Request.SaveAs) { $Buffers[$Request.SaveAs] = $Bytes }
+  })
+  $reader = Get-CrgRetentionCommand -Module central-context -Name Read-CrgCentralObjectBatch
+  $readLeaves = $reader.Module.NewBoundScriptBlock({
+    param($Project, $Requests, $VerifyLeaf, $Buffers)
+    $prefix = Get-CrgContextObjectArguments -ProjectContext $Project -Domain private -Oid $Requests[0].Oid
+    Read-CrgCentralGitObjectBatch -GitExe $Project.GitExe -Prefix $prefix -OidWidth $Requests[0].Oid.Length -Ordered $Requests `
+      -NextRequest $VerifyLeaf -RequestContext $Buffers
+  })
+  $null = & $readLeaves $Project $requests $verifyLeaf $buffers
+  $originCommands = Get-CrgRetentionOriginCommands -Origin $record.Origin
+  $pins = @{ ReviewUnitBytes = $buffers['review-unit.txt']; DescriptorSha256 = $descriptor.DescriptorSha256
+    DisplayDiffSha256 = $descriptor.Fields['display-diff-sha256']; PublicObjectFormat = $Project.Domains.public.ObjectFormat; PrivateObjectFormat = $Project.Domains.private.ObjectFormat }
+  $grokModels = New-Object 'System.Collections.Generic.List[string]'
+  foreach ($attempt in $record.Receipt.ReviewAttempts) {
+    $stem = 'leg-' + $attempt.Leg + '-attempt-' + $attempt.Attempt
+    $artifacts = @{}
+    [object[]]$requests = foreach ($binding in @(@('TranscriptSha256', '.transcript'), @('VerdictSha256', '.verdict'), @('ExhaustionSha256', '.exhaustion'))) {
+      $digest = $attempt.($binding[0])
+      if ([string]::Equals($digest, '-', [StringComparison]::Ordinal)) { continue }
+      $name = $stem + $binding[1]
+      [pscustomobject]@{ Name = $name; Oid = $record.Entries[$name]; Type = 'blob'; Maximum = $record.Bounds[$name]; ExpectedDigest = $digest
+        SaveAs = if ($binding[1] -cne '.transcript') { $binding[1] } }
+    }
+    $null = & $readLeaves $Project $requests $verifyLeaf $artifacts
+    if ($attempt.ObservedExit -eq 0) {
+      $reader = Get-CrgRetentionCommand -Module paired-governance -Name $originCommands.SuccessfulArtifact
+      $successful = & $reader -Bytes $artifacts['.verdict'] @pins -ExpectedBackend $attempt.ActualProvider -ScheduledPassCount $attempt.ScheduledPassCount
+      if ([string]::Equals($attempt.ActualProvider, 'grok', [StringComparison]::Ordinal)) { $grokModels.Add([string]$successful.RequestedModel + '|' + [string]$successful.Effort) }
+    } else {
+      if ([string]::Equals($attempt.ActualProvider, 'codex', [StringComparison]::Ordinal) -and -not $artifacts.ContainsKey('.verdict')) { throw 'historical Codex exhaustion lacks forensic verdict evidence' }
+      if ($artifacts.ContainsKey('.verdict')) {
+        $reader = Get-CrgRetentionCommand -Module paired-governance -Name $originCommands.Artifact
+        $null = & $reader -Bytes $artifacts['.verdict'] @pins -ExpectedBackend $attempt.ActualProvider
+      }
+      $reader = Get-CrgRetentionCommand -Module paired-governance -Name $originCommands.Exhaustion
+      $null = & $reader -Bytes $artifacts['.exhaustion'] @pins -ExpectedBackend $attempt.ActualProvider -ScheduledPassCount $attempt.ScheduledPassCount
+    }
+  }
+  return [pscustomobject]@{ Buffers = $buffers; GrokModels = $grokModels }
+}
+
+# Whether another attachment's review covers a private commit: a retained pair
+# record in the same private database names the commit as its private result
+# and the commit's tree as its private tree, and the record's stored evidence
+# is intact with passing verdicts. A record with a successful Grok attempt
+# gives no credit, since the governing enablement of that attempt is not
+# checked here. Two more kinds of record give none. A record
+# of the asking project gives none, so the record an interrupted attachment
+# left behind cannot certify a correction of that attachment. A
+# first-attachment record that itself reviewed from an adopted baseline gives
+# none either, so credit rests on a record whose own review did not depend on
+# credit. The earlier records behind the deciding record are not walked
+# (operator decision 2026-12-10, ruled out as too costly for each
+# attachment): the gate verified each record against its predecessor when
+# writing it. The ref listing only selects candidates;
+# Read-CrgRetentionRecord authenticates the record that decides. Callers
+# hold the private namespace: no custody is opened here.
+function Test-CrgReviewedPrivateCommit {
+  [CmdletBinding()]
+  param([Parameter(Mandatory = $true)][object]$ProjectContext, [Parameter(Mandatory = $true)][string]$CommitOid,
+    [Parameter(Mandatory = $true)][string]$TreeOid, [Parameter(Mandatory = $true)][string]$ProjectId)
+  $format = $ProjectContext.Domains.private.ObjectFormat
+  Assert-CrgRetentionOid -Oid $CommitOid -ObjectFormat $format
+  Assert-CrgRetentionOid -Oid $TreeOid -ObjectFormat $format
+  if ($ProjectId -cnotmatch '\A[0-9a-f]{32}\z') { throw 'review credit requires the asking project identity' }
+  $emptyTree = Get-CrgRetentionDigest -Bytes ([byte[]]@()) -ObjectFormat $format -Type tree
+  $git = Invoke-CrgRetentionGit -ProjectContext $ProjectContext -Domain private -Maximum 16777216 -Arguments @(
+    'for-each-ref', '--format=%(refname) %(parent)', '--', 'refs/crg-pairs/')
+  foreach ($row in [Text.Encoding]::ASCII.GetString($git.Bytes).Split([char]10)) {
+    if ($row.TrimEnd([char]13) -cnotmatch '\Arefs/crg-pairs/([0-9a-f]{64}) ([0-9a-f]+)\z') { continue }
+    $receiptSha256 = [string]$Matches[1]
+    if (-not [string]::Equals([string]$Matches[2], $CommitOid, [StringComparison]::Ordinal)) { continue }
+    # A candidate record that cannot be read gives no credit: a record of
+    # another repository can use another public object format, and a damaged
+    # record shows nothing. No credit is the stricter outcome, the complete
+    # candidate is reviewed, so that failure is not raised. A failure that
+    # carries a Git child whose exit is unconfirmed is raised, because the
+    # operation owner must receive that child (the same two markers as
+    # Save-CrgRetentionUncertainPins).
+    try {
+      $record = Read-CrgRetentionRecord -ProjectContext $ProjectContext -ReceiptSha256 $receiptSha256
+      $fields = $record.Receipt.Fields
+      if (-not [string]::Equals($fields['private-result'], $CommitOid, [StringComparison]::Ordinal) -or
+          -not [string]::Equals($fields['private-tree'], $TreeOid, [StringComparison]::Ordinal) -or
+          [string]::Equals($fields['project-id'], $ProjectId, [StringComparison]::Ordinal) -or
+          ([string]::Equals($record.Origin, 'first-attachment-v1', [StringComparison]::Ordinal) -and
+            -not [string]::Equals($fields['private-baseline-tree'], $emptyTree, [StringComparison]::Ordinal))) { continue }
+      $evidence = Read-CrgRetentionRecordEvidence -Project $ProjectContext -Record $record
+      if ($evidence.GrokModels.Count -gt 0) { continue }
+    } catch {
+      $marked = $_.Exception
+      while ($null -ne $marked -and -not $marked.Data.Contains('CrgPairRetentionUncertainReference') -and -not $marked.Data.Contains('CrgUncertainGitChild')) { $marked = $marked.InnerException }
+      if ($null -ne $marked) { throw }
+      continue
+    }
+    return $true
+  }
+  return $false
+}
+
+# The private review baseline a first-attachment record may name: the empty
+# tree or the tree of the adopted parent. Whether the adopted parent earns
+# that baseline is decided once, when the attachment captures its review
+# input (Test-CrgReviewedPrivateCommit). The readers of the stored record do
+# not repeat that lookup (operator decision 2026-12-10: once per attachment,
+# not on each later read or push). Retention, the push check and the
+# attachment correction anchor call this, so no record they accept names any
+# other tree. $PrivateParent is the parsed parent commit, null for new
+# private history.
+function Assert-CrgFirstAttachmentBaseline {
+  param([object]$ProjectContext, [System.Collections.IDictionary]$Fields, [object]$PrivateParent)
+  $emptyTree = Get-CrgRetentionDigest -Bytes ([byte[]]@()) -ObjectFormat $ProjectContext.Domains.private.ObjectFormat -Type tree
+  $baseline = $Fields['private-baseline-tree']
+  if ([string]::Equals($baseline, $emptyTree, [StringComparison]::Ordinal)) { return }
+  if ($null -eq $PrivateParent -or -not [string]::Equals($baseline, $PrivateParent.TreeOid, [StringComparison]::Ordinal)) {
+    throw 'first-attachment record requires the empty tree or the tree of its adopted parent'
+  }
 }
 
 function Get-CrgRetentionFiles {
@@ -886,11 +1049,14 @@ function Get-CrgRetentionPayload {
   }
   if ([string]::Equals($Origin, 'first-attachment-v1', [StringComparison]::Ordinal)) {
     $emptyTree = Get-CrgRetentionDigest -Bytes ([byte[]]@()) -ObjectFormat $formats.PrivateObjectFormat -Type tree
-    if ($fields['private-baseline-tree'] -cne $emptyTree) { throw 'initial private evidence requires the independently computed empty tree' }
-    $null = Read-CrgRetentionObject -ProjectContext $ProjectContext -Domain private -Oid $emptyTree -Type tree -Maximum 0
+    Assert-CrgFirstAttachmentBaseline -ProjectContext $ProjectContext -Fields $fields -PrivateParent $results.private.Parent
+    $privateBaseline = $fields['private-baseline-tree']
+    if ([string]::Equals($privateBaseline, $emptyTree, [StringComparison]::Ordinal)) {
+      $null = Read-CrgRetentionObject -ProjectContext $ProjectContext -Domain private -Oid $emptyTree -Type tree -Maximum 0
+    }
     $readDiff = Get-CrgRetentionCommand -Module paired-diff -Name Get-CrgPairedGitDiffEvidence
     foreach ($domain in @('public', 'private')) {
-      $baseline = if ($domain -ceq 'private') { $emptyTree } else { $results.public.Parent.TreeOid }
+      $baseline = if ($domain -ceq 'private') { $privateBaseline } else { $results.public.Parent.TreeOid }
       $diff = & $readDiff -ProjectContext $ProjectContext -Domain $domain -ParentTree $baseline -CandidateTree $results[$domain].Result.TreeOid -TempParent $ProjectContext.Domains.private.GitDir
       if ($null -eq $diff -or -not $diff.Ok) {
         # The recapture's own failure stays the inner exception, so an
@@ -1079,7 +1245,7 @@ function Write-CrgRetentionBlobBatch {
     # A file above Git's effective threshold can use pack storage. The stdin
     # path always wrote loose objects, so cover every admitted batch input.
     $threshold = 'core.bigFileThreshold=' + $MaximumBytes.ToString([Globalization.CultureInfo]::InvariantCulture)
-    $result = Invoke-CrgRetentionGit -ProjectContext $ProjectContext -Domain private -Maximum ($Names.Count * ($width + 2)) -InputBytes $inputPaths -CompletionSeconds (10 * $Names.Count) -Arguments @(
+    $result = Invoke-CrgRetentionGit -ProjectContext $ProjectContext -Domain private -Maximum ($Names.Count * ($width + 2)) -InputBytes $inputPaths -CompletionSeconds ([Math]::Max(120, 10 * $Names.Count)) -Arguments @(
       '-c', $threshold, 'hash-object', '-w', '-t', 'blob', '--no-filters', '--stdin-paths')
     $text = $utf8.GetString($result.Bytes)
     $lines = [regex]::Matches($text, ('\G([0-9a-f]{' + $width + '})\r?\n'))
@@ -1237,4 +1403,4 @@ function Read-CrgCompletedPairRetention {
   return $result
 }
 
-Export-ModuleMember -Function Write-CrgPairRetention, Read-CrgPairRetention, Write-CrgFirstAttachmentRetention, Read-CrgFirstAttachmentRetention, Read-CrgCompletedPairRetention
+Export-ModuleMember -Function Write-CrgPairRetention, Read-CrgPairRetention, Write-CrgFirstAttachmentRetention, Read-CrgFirstAttachmentRetention, Read-CrgCompletedPairRetention, Test-CrgReviewedPrivateCommit

@@ -5327,8 +5327,9 @@ function Invoke-PairedAuthorLint {
     if ($loaded.Count -ne 1 -or -not [string]::Equals($loaded[0].Path, $runtime.Payloads['scripts/' + $module + '.psm1'].Path, [StringComparison]::OrdinalIgnoreCase)) { throw 'paired author-lint requires the selected runtime dependency modules' }
   }
   # Origin is selected by the explicit caller parameter, never inferred from
-  # candidate bytes. Initial review uses the full private empty-tree diff even
-  # when adopted ancestry and public history require no new result commits.
+  # candidate bytes. Initial review uses the private diff from the recorded
+  # baseline even when adopted ancestry and public history require no new
+  # result commits.
   $readerName = if ($FirstAttachment) { 'Read-CrgPreparedFirstAttachmentBundleBytes' } else { 'Read-CrgPreparedPairBundleBytes' }
   $readers = @(Get-Command -Name $readerName -Module 'paired-review-input' -CommandType Function -ListImported)
   if ($readers.Count -ne 1) { throw 'paired author-lint requires one retained paired input reader' }

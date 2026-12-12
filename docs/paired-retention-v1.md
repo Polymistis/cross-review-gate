@@ -41,6 +41,12 @@ or retained receipt supplies any of that authority.
   storage reread. Ordinary pointers reject proposed attachment bytes. No pointer
   path, arbitrary origin name or caller-supplied reader is executable input.
 
+`Test-CrgReviewedPrivateCommit -ProjectContext -CommitOid -TreeOid -ProjectId`
+answers whether another attachment's review covers a private commit. First
+attachment capture calls the function once to select the baseline. Unlike the
+functions above, the function opens no
+retention custody: the caller holds the private namespace.
+
 First-origin contexts retain the same concrete namespace/runtime shape. Only the
 private Parent may be the literal `absent`; the public Parent must be an actual
 commit. Namespace-only Git commands validate paths and object directories without
@@ -190,11 +196,16 @@ No empty companion commit, invented parent or previous receipt is accepted.
 Initial governing preparation is independently recompiled from the exact
 retained runtime bootstrap defaults, never adopted or candidate policy. Candidate
 preparation comes from the actual result trees. The private baseline is the
-independently hashed empty Git tree, required as an actual object. Initial reads
-and writes recapture raw patch/stat/name-status evidence against that empty tree
+independently hashed empty Git tree, required as an actual object, or the tree
+of the adopted private parent, which capture selects only when another
+attachment's retained pair record covers that parent;
+`Assert-CrgFirstAttachmentBaseline` refuses any other recorded baseline.
+Initial reads
+and writes recapture raw patch/stat/name-status evidence against that baseline
 for private governance and the actual parent tree for public software. Recapture
 uses the existing attribute-neutral helper's owned temporary directory under the
-private Git directory, with exact cleanup. Adopted private ancestry never replaces
+private Git directory, with exact cleanup. Adopted private ancestry without
+such a record never replaces
 the full empty-tree review baseline. First-origin bundle, artifact and exhaustion
 readers remain explicitly selected; ordinary readers are not relaxed.
 

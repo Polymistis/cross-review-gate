@@ -213,6 +213,7 @@ function Read-CrgCentralAttachmentCorrectionAnchor {
       $result = Read-CrgRetentionDomainResult -ProjectContext $ProjectContext -Domain $domain -Fields $item.Receipt.Fields -Origin 'first-attachment-v1'
       $results.Add($domain, $result)
     }
+    Assert-CrgFirstAttachmentBaseline -ProjectContext $ProjectContext -Fields $item.Receipt.Fields -PrivateParent $results.private.Parent
     $publicRef = 'refs/crg-results/' + $item.Receipt.Fields['public-result']
     if (-not [string]::Equals((Get-CrgRetentionRef -ProjectContext $ProjectContext -Domain public -Ref $publicRef), $item.Receipt.Fields['public-result'], [System.StringComparison]::Ordinal)) {
       throw 'attachment correction prior public result retention is absent or conflicting'

@@ -2409,9 +2409,12 @@ function Close-CrgAttributeNeutralContext {
 # are awaited, each within the bound. A wait that runs out, a copy that ended
 # in a read error, or a probe that throws returns $false; the caller then
 # keeps what the child could be using and raises the failure as uncertain.
+# The bound is long on purpose: a loaded machine can take many seconds to end
+# a killed child, and an uncertain failure leaves the project's gate worker
+# holding the project until the worker process is ended by hand.
 # Every copy of this function must stay byte-identical.
 function Test-CrgGitChildQuiescent {
-  param([System.Diagnostics.Process]$Process, [object]$OutputCopy, [object]$ErrorCopy, [object]$PendingRead, [int]$Milliseconds = 2000)
+  param([System.Diagnostics.Process]$Process, [object]$OutputCopy, [object]$ErrorCopy, [object]$PendingRead, [int]$Milliseconds = 60000)
   try {
     if (-not $Process.HasExited) { try { $Process.Kill() } catch { } }
     if ($Process.StartInfo.RedirectStandardInput) { try { $Process.StandardInput.Close() } catch { } }

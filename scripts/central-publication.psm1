@@ -133,7 +133,7 @@ function Invoke-CrgCentralAuthorLint {
   $fields = $CapturedInput.Bundle.Metadata.ReviewUnit.Fields
   $originalPrivateParent = $fields['private-parent']
   if ([string]::Equals($Origin, 'first-attachment-v1', [System.StringComparison]::Ordinal) -and -not [string]::Equals($originalPrivateParent, 'absent', [System.StringComparison]::Ordinal)) {
-    # Mandatory review remains empty-tree-to-candidate. Added-line attribution is
+    # Mandatory review runs from the recorded baseline. Added-line attribution is
     # independently derived from the original adopted parent while the operation
     # owns the exact private namespace, never from the possibly advanced ref.
     $private = $Operation.ProjectContext.Domains.private

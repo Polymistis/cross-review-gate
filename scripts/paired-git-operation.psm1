@@ -233,7 +233,7 @@ function Close-CrgOperationGitState {
   param([object]$State)
   if ($null -ne $State.Session) {
     try {
-      $stopped = @(& $State.Commands['Stop-CrgPairedReviewProcess'] -Session $State.Session -TimeoutMilliseconds 10000)
+      $stopped = @(& $State.Commands['Stop-CrgPairedReviewProcess'] -Session $State.Session -TimeoutMilliseconds 60000)
       if ($stopped.Count -ne 1 -or -not $stopped[0].Quiescent -or $null -ne $stopped[0].Error) { throw 'effective Git child stop is unconfirmed' }
       $closed = @(& $State.Commands['Close-CrgPairedReviewProcess'] -Session $State.Session)
       if ($closed.Count -ne 1 -or -not $closed[0].Closed -or -not $closed[0].Quiescent -or $null -ne $closed[0].Error) { throw 'effective Git child close is unconfirmed' }
@@ -278,7 +278,7 @@ function Get-CrgOperationGitPrefix {
 
 function Invoke-CrgOperationGitChild {
   param([object]$State, [string[]]$Arguments, [int]$Maximum = 65536,
-    [ValidateRange(1000, 600000)][int]$TimeoutMilliseconds = 10000, [switch]$LfsPrePush, [switch]$LfsPostCommit, [object]$InputRecord)
+    [ValidateRange(1000, 600000)][int]$TimeoutMilliseconds = 120000, [switch]$LfsPrePush, [switch]$LfsPostCommit, [object]$InputRecord)
   Assert-CrgOperationGitState -State $State
   if ($LfsPrePush -and $LfsPostCommit) { throw 'effective Git cannot select two Git LFS hook routes' }
   if ($null -ne $State.Session) { throw 'effective Git cannot launch over an outstanding child' }
@@ -824,7 +824,7 @@ function Remove-CrgOperationGitIndexPaths {
       if ($end -gt $start -and $bound -ge 32767) { break }
       $end++
     } while ($end -lt $Paths.Count -and ($end - $start) * 10000 -lt 600000)
-    $result = Invoke-CrgOperationGitChild -State $State -Arguments ($command + $Paths[$start..($end - 1)]) -TimeoutMilliseconds (($end - $start) * 10000)
+    $result = Invoke-CrgOperationGitChild -State $State -Arguments ($command + $Paths[$start..($end - 1)]) -TimeoutMilliseconds ([Math]::Max(120000, ($end - $start) * 10000))
     if ($result.ExitCode -ne 0 -or $result.Bytes.Length -ne 0) { throw 'index removal failed; inspect both actual indexes before continuing' }
     $start = $end
   }
@@ -887,7 +887,7 @@ function Set-CrgPairedGitPrivateIndex {
         # one index transaction. Stdin index-info would enable replacement.
         $cacheInfo.AddRange([string[]]@('--cacheinfo', $blob.Mode, $blob.Oid, $blob.Path))
       }
-      $timeout = $batch.Count * $entryTimeout
+      $timeout = [Math]::Max(120000, $batch.Count * $entryTimeout)
       $result = Invoke-CrgOperationGitChild -State $state -Arguments ($hashCommand + $paths.ToArray()) -Maximum ($expectedOutput.Length + 65536) -TimeoutMilliseconds $timeout
       if ($result.ExitCode -ne 0) { throw "private raw blob batch Git hash-object failed (exit code $($result.ExitCode))" }
       $output = [Text.UTF8Encoding]::new($false, $true).GetString($result.Bytes)
@@ -1894,7 +1894,7 @@ function Close-CrgCandidateStates {
     if ($null -ne $state.Session) {
       # The normal close owns the stop/quiescence decision. Do not inspect
       # output names while a Git child can still create or replace them.
-      $result = @(& $state.Commands['Stop-CrgPairedReviewProcess'] -Session $state.Session -TimeoutMilliseconds 10000)
+      $result = @(& $state.Commands['Stop-CrgPairedReviewProcess'] -Session $state.Session -TimeoutMilliseconds 60000)
       if ($result.Count -ne 1 -or -not $result[0].Quiescent -or $null -ne $result[0].Error) { throw 'candidate child cleanup is unconfirmed' }
       $result = @(& $state.Commands['Close-CrgPairedReviewProcess'] -Session $state.Session)
       if ($result.Count -ne 1 -or -not $result[0].Closed -or -not $result[0].Quiescent -or $null -ne $result[0].Error) { throw 'candidate child close is unconfirmed' }
