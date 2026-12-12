@@ -2,6 +2,12 @@
 
 **Windows / PowerShell.** See [VERSION](VERSION) for the current package version.
 
+Version 3.2.6 accepts the literal `<runtime-store>\launcher.ps1` in the matching
+discovery sections of `AGENTS.md` and `CLAUDE.md`. Existing absolute launcher
+paths remain valid for the corresponding installation. See
+[central deployment](docs/central-deployment-v1.md#prepare-the-first-project-attachment)
+for adoption on another computer.
+
 Version 2.7 supplies a read-only central launcher and an installation-managed
 local gate host. Project operations use independent project locks and retain
 review and recovery state in the project. Normal sandboxed sessions need no

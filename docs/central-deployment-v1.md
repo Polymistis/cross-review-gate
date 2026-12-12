@@ -691,6 +691,13 @@ not repair that binding. No automatic relocation or public/private synchronizati
 tool is supplied by this deployment procedure. Fresh projects use fresh reviewed
 Attach; existing projects require preserved, validated history and metadata.
 
+Before adopting reviewed history, check the launcher origin in `launcher-install`
+as well as the active version. The host loads admission code from the launcher
+origin. A 3.2.3 host requires an empty baseline for first attachment and rejects
+a receipt based on a previously reviewed private tree, even after activation
+of 3.2.5. Use a compatible host on the destination before adoption. Preserve
+existing installation records and receipts.
+
 For a separate checkout on another machine, retain the original installation
 and complete backup. Resolve any pending publication on the original attachment
 before transfer. Create a new public clone at the verified source commit and
