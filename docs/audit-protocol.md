@@ -120,7 +120,9 @@ Each audit run consumes:
 1. **`scripts/codex/review-prompt-template.md`** — the current prompt
    (SHARED between all backends; format drift here affects each).
 2. **`scripts/codex/auto-review.ps1`** — Codex wrapper (header docs,
-   helper docstrings, exit-code contract). No wrapper extracts a patch:
+   helper docstrings, exit-code contract). Check that every pass requests
+   `gpt-6.3-astra` and the effort selected by `Get-CrgPairedSessionPolicy`
+   in `scripts/paired-review-session.psm1` (`high`). No wrapper extracts a patch:
    each reads the evidence the launcher captured. Patch, stat and name-status
    extraction is `Get-CrgPairedGitDiffEvidence` in `scripts/paired-diff.psm1`,
    through `Invoke-CrgAttributeNeutralDiffRuns`; confirm there that every
@@ -142,8 +144,10 @@ Each audit run consumes:
    shape; verdict-format contract must match the Codex wrapper exactly
    since the shared prompt assumes identical exit codes). Specifically check: the wrapper still classifies through the
    shared `Get-VerdictExitCode` in `scripts/review-common.ps1` rather than
-   a local copy, and the Claude
-   Code 2.1.248-or-later restricted-mode boundary remains intact: built-in
+   a local copy. Check that the wrapper requests `claude-opus-5-6` by default
+   and requires Claude Code 2.1.354 or later with `--restricted`. A successful
+   default review must report that model as the only Opus model in the final
+   `modelUsage` object. Check that a mismatch stops review with exit 3. Built-in
    availability and pre-approval are both `Read,Grep,Glob`, MCP is excluded,
    and `dontAsk` rejects every unmatched tool request.
    **`scripts/gemini/auto-review.ps1`** has the Claude wrapper's shape and

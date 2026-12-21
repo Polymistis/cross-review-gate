@@ -5184,7 +5184,7 @@ function Get-PairedLintChangeRecords {
 }
 
 function Test-PairedLintExactDeletedBlob {
-  # First attachment reviews the complete private tree against empty history, so
+  # First attachment can review the complete private tree against empty history, so
   # a same-path public deletion/private addition can be a domain transfer rather
   # than newly authored content. The diff producer does not use --full-index;
   # abbreviated object names cannot prove identity. Reconstruct the complete raw

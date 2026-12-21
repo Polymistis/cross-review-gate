@@ -11,7 +11,7 @@ this guide summarises it and adds the reviewer configuration a machine needs.
 - Git for Windows 2.41 or later. Source publication probes Git's global
   `--attr-source=<tree>` option, with `check-attr` and with
   `hash-object --path --stdin`, and refuses when either probe fails.
-- The reviewer CLIs: Codex CLI, Claude Code 2.1.248 or later, and the
+- The reviewer CLIs: Codex CLI, Claude Code 2.1.354 or later, and the
   Antigravity `agy` CLI 1.5.21 or later, each installed and authenticated.
   The reviewer of an ordinary change is picked among the providers other
   than the author, and a review whose reviewer's CLI is absent fails closed
@@ -57,33 +57,22 @@ Record the completion evidence that the "Completion evidence" section lists.
 
 ## Configure Codex (if a project uses the Codex reviewer)
 
-The wrapper passes `-s read-only -c approval_policy="never"` to Codex
-PER-INVOCATION. That means you do NOT need to lock down sandbox or
-approval in your global `~/.codex/config.toml` — the wrapper handles
-it for the review session only, and your interactive Codex sessions
-keep their normal capabilities.
+Authenticate the Codex CLI with access to
+[GPT-6.3 Astra](https://learn.chatgpt.com/docs/models). Codex CLI 0.179.0
+supports the model and effort below. The minimum version is unverified.
 
-Minimum required `~/.codex/config.toml` contents (configure once on
-the machine):
-
-```toml
-model = "gpt-6-sol"
-model_reasoning_effort = "xhigh"
-```
-
-(Adjust `model` / effort as needed; the gate was originally tuned
-against `gpt-5.5`. With a ChatGPT account, `gpt-6-sol` requires Codex
-CLI 0.156 or later; 0.154 rejects it with HTTP 400. `xhigh` is the recommended effort for adversarial
-review.)
-
-Do NOT add sandbox or approval pinning here — the wrapper supplies
-those per-invocation.
+The gate requests
+`--model gpt-6.3-astra -c model_reasoning_effort="high"` for every Codex
+review pass. The wrapper also supplies `-s read-only -c approval_policy="never"`.
+These settings apply to the review process. Interactive Codex defaults in
+`~/.codex/config.toml` can stay unchanged.
 
 ## Configure Claude auth (if a project uses the Claude reviewer)
 
-Install Claude Code 2.1.248 or later. The wrapper parses `claude --version`
-and fails closed before review launch when the executable is absent, older, or
-does not return the supported version format.
+Install Claude Code 2.1.354 or later and use an account with access to
+Opus 5.6 (`claude-opus-5-6`). The wrapper parses `claude --version` and stops
+before review launch when the executable is absent, older, or returns an
+unsupported version format.
 
 **Default path (recommended)**: log in to Claude Code interactively
 once on the machine:

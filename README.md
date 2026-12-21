@@ -8,6 +8,9 @@ paths remain valid for the corresponding installation. See
 [central deployment](docs/central-deployment-v1.md#prepare-the-first-project-attachment)
 for adoption on another computer.
 
+For an urgent GitHub update during review, see
+[Operator publication](#operator-publication).
+
 Version 2.7 supplies a read-only central launcher and an installation-managed
 local gate host. Project operations use independent project locks and retain
 review and recovery state in the project. Normal sandboxed sessions need no
@@ -187,9 +190,9 @@ can be slotted in as a backend.
 
 ## Concepts
 
-- **Backends**: `codex` (Codex CLI / the model set in
-  `~/.codex/config.toml`, e.g. GPT-6 Sol), `claude`
-  (Claude Code CLI / the `opus` alias) and `gemini` (Antigravity `agy`
+- **Backends**: `codex` (Codex CLI / `gpt-6.3-astra` with `high` reasoning
+  effort for reviews), `claude`
+  (Claude Code CLI / `claude-opus-5-6`) and `gemini` (Antigravity `agy`
   CLI). Each can act as IMPLEMENTER
   (the committer) or REVIEWER (the gate).
 - **`-AuthoringAgent` names the IMPLEMENTER** (not the reviewer). The
@@ -281,14 +284,14 @@ can be slotted in as a backend.
   The launcher's evidence diffs also pin `--no-relative`
   (available since Git 2.28)
 - [Codex CLI](https://github.com/openai/codex) installed and
-  authenticated, AND
-- [Claude Code CLI](https://claude.com/claude-code) 2.1.248 or later
-  with an active subscription, AND the Antigravity `agy` CLI 1.5.21 or
-  later, installed and authenticated: the reviewer of an ordinary change
-  is picked among the providers other than the author. INSTALL.md states
-  where the Gemini wrapper looks for `agy`. The Claude wrapper
-  requires the restricted-mode boundary introduced in 2.1.248 and refuses
-  missing, malformed, or older version output before launching a review
+  authenticated with access to GPT-6.3 Astra, AND
+- [Claude Code CLI](https://claude.com/claude-code) 2.1.354 or later
+  with an active subscription that includes Opus 5.6, AND the Antigravity
+  `agy` CLI 1.5.21 or later, installed and authenticated. An ordinary change
+  draws a reviewer from the providers other than the author. INSTALL.md states
+  where the Gemini wrapper looks for `agy`. The Claude wrapper requires
+  restricted mode and refuses missing, malformed, or older version output
+  before launching a review
 - Each backend can run review; the audit protocol references
   the backends' wrappers and the shared prompt template. Without `agy` a
   review that draws Gemini fails closed
@@ -320,10 +323,34 @@ The formats and the procedure are in "Prepare the first project attachment" of
 5. **`PROJECT-MODE.md`** — the project's mode declaration, prepared as that
    section describes.
 
-The machine also needs its reviewer CLIs configured: `~/.codex/config.toml`
-for the Codex reviewer, an interactive `claude` login for the Claude
-reviewer (INSTALL.md for both), and an authenticated `agy` for the Gemini
-reviewer.
+## Operator publication
+
+Run `scripts/operator-push.ps1` from a trusted source checkout in a fresh
+PowerShell console. This operator command has no launcher switch. Sessions
+still require review for every gate landing. Console confirmation prevents
+an unattended pipe from approving a push. The console does not authenticate
+the person at the keyboard. GitHub credentials and branch rules still apply.
+
+Example paths for a local installation and an attached project follow.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File 'E:\src\cross-review-gate\scripts\operator-push.ps1' -TargetRepo 'E:\src\project' -PushFrom 'E:\src\project-publisher' -Publish
+```
+
+- Select the attached `main` checkout with `-TargetRepo`. During a review,
+  use `-PushFrom` with an idle, already attached worktree of the same
+  repository. The normal push hook runs under that worktree's independent
+  gate lock. Keep such a worktree available before an emergency. Omitting
+  `-PushFrom` uses the target, where an active review can block the hook.
+- Omit `-Publish` for a read-only preview. Both worktrees need the same
+  GitHub fetch and push URL on `origin`. Local `main` must already contain
+  GitHub `main`. Fetch and integrate any missing commits first. Publication
+  uses a normal fast-forward push of the displayed commit to `main`.
+- Check the destination, commit and change summary before typing
+  the confirmation. Only committed local `main` goes to GitHub.
+  Staged edits and uncommitted files under review stay local.
+  A failed connection can leave the remote outcome unknown. Check GitHub
+  before retrying.
 
 ## Layout
 

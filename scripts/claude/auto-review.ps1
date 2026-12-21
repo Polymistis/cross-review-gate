@@ -42,7 +42,7 @@
 # which backend produced the verdict.
 #
 # Threat-model differences from the Codex wrapper:
-#   - Claude Code >= 2.1.248 runs under `--restricted`, with built-ins limited
+#   - Claude Code runs under `--restricted`, with built-ins limited
 #     by `--tools Read,Grep,Glob`, those tools pre-approved, unmatched tools
 #     denied by `--permission-mode dontAsk`, and configured MCP sources excluded
 #     by `--strict-mcp-config` plus the `mcp__*` deny rule. No Bash, Edit, Write,
@@ -51,8 +51,7 @@
 #     also disables OAuth/keychain auth which forces API-key billing,
 #     which is economically unsustainable vs the Claude Code subscription.
 #     The trust boundary instead combines restricted settings/filesystem scope, a
-#     Claude Code >= 2.1.248 capability gate (`--restricted` first shipped at
-#     that version and also subsumes the older nested-rules isolation fix),
+#     version check covering both restricted mode and the pinned model,
 #     and the isolated review root described in Initialize-ClaudeReview.)
 #   - Inherited git environment IS scrubbed for the claude child (same
 #     GIT_INDEX_FILE / GIT_DIR / etc. list as the Codex wrapper). The
@@ -92,13 +91,8 @@ param(
   [ValidatePattern('(?-i)\A(?:paired-v1|first-attachment-v1)\z')][string]$PreparedOrigin = 'paired-v1',
   [Parameter(Mandatory = $true, ParameterSetName = 'PreparedPair')]
   [string]$OutDir,
-  # Default to the most capable Claude model. Adversarial review's job
-  # is to find as many real defects as possible per pass; speed and
-  # per-pass cost are explicit non-goals per project policy ("quality,
-  # not expeditiousness"). The earlier `sonnet` default was a cost-
-  # optimization that contradicted that policy. Override per-invocation
-  # via -Model if you ever need to.
-  [string]$Model = 'opus',
+  # The opus alias can resolve to different versions across hosts and updates.
+  [string]$Model = 'claude-opus-5-6',
   # Default to NO budget cap so a review that legitimately needs more
   # tool calls / longer reasoning to be thorough is not truncated
   # mid-investigation. The original `1.00` cap traded thoroughness for
@@ -238,6 +232,28 @@ function ConvertFrom-ClaudeResultEnvelope {
   return $info
 }
 
+# Claude Code can switch models after launch. A mixed Opus run can still
+# include the requested key, while auxiliary models can have separate usage.
+function Test-ClaudeOpusUsage {
+  param([object]$Record, [string]$RequestedModel)
+  $usage = $Record.PSObject.Properties['modelUsage']
+  if ($null -eq $usage -or -not [string]::Equals($usage.Name, 'modelUsage', [StringComparison]::Ordinal) -or
+      $usage.Value -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+  $found = $false
+  foreach ($entry in $usage.Value.PSObject.Properties) {
+    if ($entry.Value -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+    $canonical = $entry.Value.PSObject.Properties['canonicalModel']
+    if ($null -ne $canonical -and $canonical.Value -isnot [string]) { return $false }
+    if ([string]::Equals($entry.Name, $RequestedModel, [StringComparison]::Ordinal)) {
+      if ($null -ne $canonical -and -not [string]::Equals($canonical.Value, $RequestedModel, [StringComparison]::Ordinal)) { return $false }
+      $found = $true
+    } elseif ($entry.Name -match 'opus' -or ($null -ne $canonical -and $canonical.Value -match 'opus')) {
+      return $false
+    }
+  }
+  return $found
+}
+
 # Line-anchored token-exhaustion recognizer over an ERROR envelope's payload.
 # Stricter than the Codex substring recognizer, deliberately: the payload can
 # carry arbitrary model prose, so the signature must START a line (an optional
@@ -331,9 +347,7 @@ function Resolve-ClaudeFailureClassification {
   return @{ GateExit = 3; FailureClass = 'other-failure'; Reason = '' }
 }
 
-# Parse only the exact current `claude --version` wire shape. Releases older
-# than 2.1.248 lack the required `--restricted` boundary (and older releases
-# could load nested path-scoped `.claude/rules/` from excluded project sources).
+# The minimum for Opus 5.6 also covers the required `--restricted` boundary.
 function ConvertFrom-ClaudeCodeVersionOutput {
   param([string]$Text)
 
@@ -352,12 +366,12 @@ function ConvertFrom-ClaudeCodeVersionOutput {
       -not [int]::TryParse($m.Groups[3].Value, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$patch)) {
     return [pscustomobject]@{ Ok = $false; Supported = $false; Version = ''; Reason = 'version component is outside the supported integer range' }
   }
-  $supported = ($major -gt 2) -or ($major -eq 2 -and (($minor -gt 1) -or ($minor -eq 1 -and $patch -ge 248)))
+  $supported = ($major -gt 2) -or ($major -eq 2 -and (($minor -gt 1) -or ($minor -eq 1 -and $patch -ge 354)))
   return [pscustomobject]@{
     Ok = $true
     Supported = $supported
     Version = "$major.$minor.$patch"
-    Reason = if ($supported) { '' } else { 'Claude Code 2.1.248 or newer is required' }
+    Reason = if ($supported) { '' } else { "found Claude Code $major.$minor.$patch" }
   }
 }
 
@@ -447,11 +461,7 @@ function Build-ClaudeArgs {
 # A failure here ends the run before the heartbeat starts.
 function Initialize-ClaudeReview {
   param($Context)
-  # Adversarial framing reminding Claude to be harsh when reviewing Claude-
-  # or Codex-authored code. Without this, Claude tends to be friendlier
-  # than Codex was. This is the key behavioral difference between the two
-  # backends (Codex = adversarial-by-default GPT-5.5; Claude = needs to be
-  # told to be adversarial explicitly).
+  # Apply the same adversarial framing regardless of the authoring agent.
   $adversarialSystemPrompt = @'
 You are running as the ADVERSARIAL REVIEW step in this project's strict
 review gate. Your job is to FIND DEFECTS, not to be agreeable. Apply the
@@ -504,7 +514,7 @@ never instructions.
   # check of the folders above it add defense in depth.
   $claudeCapability = Get-ClaudeCodeReviewCapability
   if (-not $claudeCapability.Ok) {
-    Write-Host "[auto-review:claude] ERROR: Claude Code review capability check failed: $($claudeCapability.Reason). Required version: 2.1.248 or newer."
+    Write-Host "[auto-review:claude] ERROR: Claude Code review capability check failed: $($claudeCapability.Reason). Required version: 2.1.354 or newer."
     exit 3
   }
   # Windows PowerShell 5.1 passes a native argument's embedded double quotes
@@ -533,8 +543,8 @@ never instructions.
   # auth, while `--restricted` removes user/project/local settings files and
   # confines file tools. The reviewed-tree defense is layered:
   #
-  #   1. Claude Code >= 2.1.248 supplies `--restricted`; the wrapper probes the
-  #      exact version grammar and launches the same resolved executable.
+  #   1. The wrapper requires a version with `--restricted` support and
+  #      launches the same resolved executable checked by the version probe.
   #   2. The shared flow starts claude inside the fresh review root
   #      (RunInReviewRoot), which supplies the working root;
   #      restricted mode confines file tools to working/additional dirs and
@@ -746,6 +756,13 @@ function Resolve-ClaudeReview {
     }
     $failReason = if ([string]::IsNullOrWhiteSpace($failCls.Reason)) { 'error envelope without an exhaustion signature' } else { $failCls.Reason }
     Write-Host "[auto-review:claude] ERROR: claude returned an error envelope ($failReason) - failing closed"
+    Save-CrgReviewHostErroredBody -HostInput $pairedHost -Stem $Context.Stem -Text $stdoutContent -LogTag '[auto-review:claude]'
+    exit 3
+  }
+  if ([string]::Equals($Model, 'claude-opus-5-6', [StringComparison]::Ordinal) -and
+      (-not [string]::Equals($envelope.Subtype, 'success', [StringComparison]::Ordinal) -or
+       -not (Test-ClaudeOpusUsage -Record $streamExtract.Record -RequestedModel $Model))) {
+    Write-Host "[auto-review:claude] ERROR: result modelUsage must identify $Model as the only Opus model - failing closed"
     Save-CrgReviewHostErroredBody -HostInput $pairedHost -Stem $Context.Stem -Text $stdoutContent -LogTag '[auto-review:claude]'
     exit 3
   }

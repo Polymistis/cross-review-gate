@@ -12,8 +12,12 @@ invocations retain the selected release through completion.
 ## Prerequisites and input approval
 
 Use Windows PowerShell 5.1 (included with Windows), Git for Windows, and the
-configured reviewer CLIs. The Claude route requires Claude Code 2.1.248 or later;
-its `opus` alias selects Opus 5.5 only from Claude Code 2.1.280.
+configured reviewer CLIs. The Codex route requires access to
+`gpt-6.3-astra` and requests `high` reasoning effort for each pass.
+The Claude route requests `claude-opus-5-6` and
+requires [Claude Code 2.1.354 or later](https://code.claude.com/docs/en/model-config)
+with access to Opus 5.6. The gate rejects a verdict unless the final
+`modelUsage` object identifies Opus 5.6 as the only Opus model used.
 Mandatory review and automatic positive-exhaustion fallback remain active; no
 manual reviewer-suppression flag is part of this procedure. Installing or
 attaching a project supplies no new provider or data-transmission authorization.

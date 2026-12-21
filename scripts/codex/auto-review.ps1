@@ -384,8 +384,10 @@ function Invoke-CodexReview {
   # below still applies.
   # Base codex args. Per-pass `-o <verdict>` and the `-` stdin marker are
   # appended inside the multi-pass review loop below.
+  $reviewModel = 'gpt-6.3-astra'
   $codexArgsBase = @(
     'exec',
+    '--model', $reviewModel,
     '--json',
     '--skip-git-repo-check',
     # Lock down sandbox + approval per-invocation. Do NOT delegate to the
@@ -404,11 +406,9 @@ function Invoke-CodexReview {
     '-C', $reviewRoot
   )
 
-  # Every child is PINNED to the canonical -ReasoningEffort, and the same value
-  # is the REVIEW-EFFORT stamp, so the stamp matches the tier the passes ran
-  # at; no Codex configuration file is read.
+  # Keep the requested effort and the REVIEW-EFFORT stamp on the same value.
   $codexArgsBase += @('-c', ('model_reasoning_effort="' + $ReasoningEffort + '"'))
-  Write-Host "[auto-review] reasoning-effort pinned for all passes: model_reasoning_effort=$ReasoningEffort (stamped as REVIEW-EFFORT)"
+  Write-Host "[auto-review] requested for all passes: model=$reviewModel model_reasoning_effort=$ReasoningEffort (stamped as REVIEW-EFFORT)"
 
   # Heartbeat: each pass's codex CLI (now run in a concurrent child runner)
   # redirects ALL output to per-pass files (events-$pass.jsonl +
