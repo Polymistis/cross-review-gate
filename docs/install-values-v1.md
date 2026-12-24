@@ -128,8 +128,8 @@ that rendered project text cannot make content a change leaves as it was a
 finding (the prompt's "Scope of a finding"), so retained project text that
 asks for such findings has no effect on that content. Re-rendering the same
 inputs therefore produces identical bytes. Preparation applies the separate
-document-role, code unit-test and scoped capture policies outside the slots as
-specified in `docs/project-preparation-v1.md`.
+mode rules and the document-role, code unit-test and scoped capture policies
+outside the slots as specified in `docs/project-preparation-v1.md`.
 
 After assembly, the output is reparsed. The output must retain the exact
 required slot set, and every slot body must equal the selected value bytes.

@@ -64,8 +64,12 @@ and supplies an internal envelope through stdin. The envelope contains the
 canonical request, admitted Git/common/private directories and exact
 present/absent selector digests. Public clients cannot supply that envelope.
 The child checks the binding under the project's operation lock before acquiring
-operation read owners or expanding roots. Subsequent association and common-dir
-reads remain bounded to the admitted databases while publication changes records.
+operation read owners or expanding roots. Another operation can land between the
+host's admission and the held lock. The child therefore takes the digests of the
+completed-pair pointer and the handoff anew under the lock. The operation
+opener validates both records, and Status only reports their presence; every
+other selector must be unchanged. Subsequent association and common-dir reads remain bounded to the admitted databases while
+publication changes records.
 Status also uses project lock custody; application files, indexes and refs remain
 unchanged by inspection. Both output pipes are drained
 through confirmed child exit. A disconnected client does not cancel publication.
@@ -114,7 +118,7 @@ lock boundary and preserving the guard on read facades.
 | --- | --- | --- |
 | Before connection | Host unavailable | Refuse; no project operation starts |
 | Before admission | Invalid frame, schema, caller or target | Refuse; no child starts |
-| Child admission | Changed selector or expanded namespace under lock | Refuse before dependent reads or mutation |
+| Child admission | Changed association selector or expanded namespace under lock | Refuse before dependent reads or mutation |
 | Read owner created | Guard wrapping fails | Close the new read owner; let the original caller unwind the lock |
 | Admitted | Capacity or launch failure | Report failure; release only owned resources |
 | Child running | Client disconnect | Finish and drain child; preserve normal recovery state |

@@ -34,10 +34,9 @@
 #           retired NON-BLOCKER prefix is refused, exit 3). QUALITY does NOT
 #           abort the gate; the
 #           QUALITY and NOTE findings are shown to the submitting session,
-#           grouped by what each cites, to fix as part of this change: the
+#           grouped by what each cites, to fix, keep as a task or drop: the
 #           paired session shows them from the verdict file
-#           (paired-governance.psm1). Nothing records them as work for a
-#           later session.
+#           (paired-governance.psm1). The gate records none of them as a task.
 #       A consumer should treat a NOTE- or QUALITY-bearing verdict as a
 #       pass WITH awareness that the verdict file still contains those entries
 #       (do not relabel it CLEAN).
@@ -82,6 +81,9 @@
 #                          tier. The wrapper PINS every pass to it via
 #                          `-c model_reasoning_effort="<tier>"` (so the pass runs
 #                          at exactly the stamped REVIEW-EFFORT).
+#   -Question <state|results>
+#                          the closing question of the prompt
+#                          (Add-CrgReviewQuestion).
 #   -OutDir <path>         the private attempt directory the paired session
 #                          owns (docs/paired-review-input-v1.md); the shared
 #                          input reader validates it.
@@ -138,7 +140,13 @@ param(
   # the prepared-pair interface have seen since the set was written.
   [Parameter(Mandatory = $true, ParameterSetName = 'PreparedPair')]
   [ValidateSet('', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')]
-  [string]$ReasoningEffort
+  [string]$ReasoningEffort,
+
+  # The closing question of the prompt, from the schedule in
+  # Get-CrgPairedSessionPolicy (paired-review-session.psm1).
+  [Parameter(Mandatory = $true, ParameterSetName = 'PreparedPair')]
+  [ValidatePattern('(?-i)\A(?:state|results)\z')]
+  [string]$Question
 )
 
 $ErrorActionPreference = 'Stop'
@@ -712,7 +720,7 @@ for ($scratchPass = 1; $scratchPass -le $ReviewPasses; $scratchPass++) {
 
 Invoke-CrgReviewHost -PreparedPairPath $PreparedPairPath -PreparedPairSha256 $PreparedPairSha256 `
   -PreparedPublicTreeSha256 $PreparedPublicTreeSha256 -PreparedPrivateTreeSha256 $PreparedPrivateTreeSha256 `
-  -PreparedOrigin $PreparedOrigin -OutDir $OutDir -Provider @{
+  -PreparedOrigin $PreparedOrigin -OutDir $OutDir -Question $Question -Provider @{
     Name                 = 'codex'
     LogTag               = '[auto-review]'
     HostScriptPath       = $PSCommandPath

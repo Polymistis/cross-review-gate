@@ -24,8 +24,9 @@ assertions, and safety checks.
 ## Why this exists
 
 The review system is implemented as a small set of trusted artifacts.
-The system's backends, Codex, Claude and Gemini, cross-review each other's
-work. The audit covers every packaged backend.
+The system's backends, Codex and Claude, cross-review each other's work. The
+Gemini backend is packaged and switched off. The audit covers every packaged
+backend.
 
 Codex backend:
 - `scripts/codex/review-prompt-template.md` (the stock prompt for every
@@ -42,8 +43,8 @@ Claude backend:
 Gemini backend:
 - `scripts/gemini/auto-review.ps1` (Gemini wrapper for the Antigravity `agy`
   CLI; receives the same rendered prompt body with Gemini's own tool rules)
-- `scripts/gemini/search-mcp.ps1` and `scripts/gemini/path-jail-hook.ps1` (the
-  read-only file server and tool guard wired into the Gemini review root
+- `scripts/gemini/search-mcp.ps1` (the
+  read-only file server wired into the Gemini review root
   by the provider snapshot constructor)
 
 Shared:
@@ -68,8 +69,8 @@ Shared:
   it for the functions they use; review infrastructure like the
   liveness module)
 - `scripts/shared/author-lint.ps1` (author-side MECHANICAL pre-pass, NOT a review
-  wrapper -- it runs no Codex/Claude review, but the launcher runs it as a
-  fail-fast pre-pass (`docs/central-publication-v1.md`); it encodes the
+  wrapper -- it runs no Codex/Claude review, but the launcher runs it, outside
+  prototype mode, as a fail-fast pre-pass (`docs/central-publication-v1.md`); it encodes the
   script-detectable defect classes the gate repeatedly raises; its
   implementation is audited against the same convention sources as the
   wrappers)
@@ -122,7 +123,7 @@ Each audit run consumes:
 2. **`scripts/codex/auto-review.ps1`** — Codex wrapper (header docs,
    helper docstrings, exit-code contract). Check that every pass requests
    `gpt-6.3-astra` and the effort selected by `Get-CrgPairedSessionPolicy`
-   in `scripts/paired-review-session.psm1` (`high`). No wrapper extracts a patch:
+   in `scripts/paired-review-session.psm1`. No wrapper extracts a patch:
    each reads the evidence the launcher captured. Patch, stat and name-status
    extraction is `Get-CrgPairedGitDiffEvidence` in `scripts/paired-diff.psm1`,
    through `Invoke-CrgAttributeNeutralDiffRuns`; confirm there that every
@@ -147,9 +148,11 @@ Each audit run consumes:
    a local copy. Check that the wrapper requests `claude-opus-5-6` by default
    and requires Claude Code 2.1.354 or later with `--restricted`. A successful
    default review must report that model as the only Opus model in the final
-   `modelUsage` object. Check that a mismatch stops review with exit 3. Built-in
-   availability and pre-approval are both `Read,Grep,Glob`, MCP is excluded,
-   and `dontAsk` rejects every unmatched tool request.
+   `modelUsage` object. Check that a mismatch stops review with exit 3, and
+   that the wrapper hands the effort it was given to the program in
+   `CLAUDE_CODE_EFFORT_LEVEL`. Built-in availability and pre-approval are both
+   `Read,Grep,Glob`, MCP is excluded, and `dontAsk` rejects every unmatched
+   tool request.
    **`scripts/gemini/auto-review.ps1`** has the Claude wrapper's shape and
    the same exit codes, except that it never returns exit 4. In every
    wrapper a start that PowerShell refuses, like an error the wrapper does
@@ -165,9 +168,9 @@ Each audit run consumes:
    its installer's folder and from nowhere else,
    requires `agy` 1.5.21 or newer, holds the paths of the checked program
    file, of the session settings file and of the snapshot's harness (the
-   PowerShell program, the hook script, the file server script) against
-   change (`Open-CrgPairedHostFileHold`), requires the held scripts
-   to be the release manifest's payloads
+   PowerShell program, the file server script) against
+   change (`Open-CrgPairedHostFileHold`), requires the held script
+   to be the release manifest's payload
    (`Assert-CrgPairedHostRuntimeFile`), starts the program and names the
    other files to `agy` by the volume's GUID, takes the hold of the
    settings file before the
@@ -176,8 +179,8 @@ Each audit run consumes:
    held on that path, and that a new entry in a held folder is not
    prevented),
    launches the `crg-reviewer` agent from the provider snapshot (`finish` as
-   the only built-in tool, the `scripts/gemini/search-mcp.ps1` file server and the
-   `scripts/gemini/path-jail-hook.ps1` guard), passes a session settings
+   the only built-in tool, and the `scripts/gemini/search-mcp.ps1` file server),
+   passes a session settings
    file that carries the tool limits (review requested for an action no
    allow rule covers, `mcp(crg_search/*)` as the only allow rule, deny
    rules for commands, file writes, built-in file reads and URL access;
@@ -187,7 +190,7 @@ Each audit run consumes:
    user's profile after a headless run.
 4. **`scripts/shared/author-lint.ps1`** — the author-side mechanical
    pre-pass. Runs no AI review (the AI gate stays authoritative), but the
-   launcher runs it as a fail-fast pre-pass
+   launcher runs it, outside prototype mode, as a fail-fast pre-pass
    (`docs/central-publication-v1.md`): `Invoke-CrgCentralAuthorLint`
    (`scripts/central-publication.psm1`) calls it in-process on the captured
    review input, requires one result whose review-unit identity matches that
@@ -296,7 +299,8 @@ impact-per-effort.
 
 The prompt template's `## What is NOT a finding` section lists observations
 a reviewer should not report. It should cover the false-positive patterns
-the project has found.
+the project has found. The list for prototype projects stands in the
+template's section `## The setting`.
 
 **Audit:** compare the findings in retained verdicts (the private review
 state, `crg-review-state` in the private Git directory) with later commits
@@ -444,7 +448,8 @@ a labeled evidence channel. Audit that the pieces still agree:
   declaration never governs that same run, but remains ordinary diff
   content and may land beside other work. No operator sanction,
   declaration isolation, activation-provenance gate, component-token
-  gate, or declaration-specific skip rule may reappear.
+  gate, or declaration-specific rule that skips a review may reappear.
+  Leaving out the author-lint pass for a `prototype` is not such a rule.
 - **Fallback direction.** Verified absence and a grammar-invalid governing
   regular file of at most 16 MiB both select `shipped` defaults; the injected
   block's `pm-state` line reports the fallback, and a grammar-invalid file
@@ -459,8 +464,9 @@ a labeled evidence channel. Audit that the pieces still agree:
   authority header both declare their free text DATA, never
   reviewer-facing instruction. The template's `## Project mode` and
   `## Verification evidence` sections must keep matching what the
-  review preparation injects (mode semantics, the code unit-test policy, evidence tiers,
-  citation metadata); a paired review's configured unit-test scope replaces
+  review preparation injects (mode semantics, the code unit-test policy, and,
+  outside prototype mode, evidence tiers and citation metadata); preparation
+  removes the sections of the modes that do not govern; a paired review's configured unit-test scope replaces
   the template's marked ban body and the `pm-authority` sentence together. The block must also say that campaign text is
   context, not a work allowlist.
 - **Commit-log channel framing.** A review's `COMMIT-LOG.txt` comes
@@ -554,15 +560,12 @@ across many iterations (sandbox/auth trade-offs, missing deny-list
 entries, env-leak patterns, clustered-short-option bypasses, ancestor-
 chain assumptions, etc.) that the wrapper's author kept missing from
 inside. The wrappers run only inside a launcher review
-(`docs/central-launcher-v1.md`). For an ordinary change the reviewer is
-one of the two providers other than the declared author, picked by the
-operation id that the gate draws at random for each new operation and that a
-resume keeps; a change to
-`scripts/paired-review-session.psm1`, which holds these rules, runs two
-review legs, the first preferring Codex and the second Claude, and each leg
-needs its own passing review; positively identified exhaustion moves a leg's
-review to the other of Codex and Claude, and the Gemini wrapper reports
-none.
+(`docs/central-launcher-v1.md`). `Get-CrgPairedSessionPolicy` in
+`scripts/paired-review-session.psm1` holds the whole schedule: the number of
+review legs by the size of the change, the provider, question and reasoning
+effort of each. `docs/paired-review-input-v1.md` ("Review schedule") states
+it, with the cases in which a provider reviews its own change. A change to
+`scripts/paired-review-session.psm1` runs one leg preferring Codex and one preferring Claude.
 
 **Cadence: ON-DEMAND, not routine.** The Claude backend consumes
 subscription tokens noticeably, and the audit is supposed to be

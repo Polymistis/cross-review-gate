@@ -105,7 +105,7 @@ The manifest requires exact `VERSION`,
 `scripts/central-launcher.ps1` entries; the declaration rule reads the
 launcher's bytes (braces abbreviate these lists only). The paired review
 session also requires
-`scripts/gemini/{auto-review,search-mcp,path-jail-hook}.ps1` in the release
+`scripts/gemini/{auto-review,search-mcp}.ps1` in the release
 it runs from and refuses dispatch without them, and `bootstrap.ps1` refuses
 to install a launcher from, or to activate, a release without them.
 Source publication uses this bootstrap's explicit `Get-CrgRuntimePayloadPaths`:

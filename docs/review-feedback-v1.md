@@ -34,12 +34,14 @@ reintroduce it.
 
 ## 3. Non-blocking findings notice
 
-A review is for the session that submitted the change. Only after every
-review leg has passed does the paired review session show that session each
-passing verdict's non-blocking findings (`Write-CrgPairNonBlockingFindings`,
-which calls `Write-NonBlockingFindingsNotice`); when a later leg blocks or
-fails, an earlier passing leg's findings stay in its verdict file and no
-notice is printed. The review wrappers print no notice. The notice takes the
+A review is for the session that submitted the change. Once every review leg
+has ended, the paired review session shows that session the path of each
+passing verdict and its non-blocking findings
+(`Write-CrgPairNonBlockingFindings`, which calls
+`Write-NonBlockingFindingsNotice`), also when another leg blocks or fails.
+The error that ends such a round names every leg that did not pass, and for a
+review that blocked also the folder with its verdict. Two legs can report the same defect; nothing merges
+their findings. The review wrappers print no notice. The notice takes the
 finding lines exactly as
 the verdict classifier (`Get-VerdictExitCode`) counts them. The verdict text is
 split at line feeds only; one CR before a line feed is the line ending, and
@@ -77,9 +79,9 @@ vertical tab, form feed, carriage return). A finding whose text then opens
 with any other white space, such as a no-break space, has no valid opening
 citation and goes in group 1.
 
-The session fixes the findings worth fixing as part of the current change.
-Nothing records a finding as work for a later session: the gate writes no
-task list, index or other hand-off. A finding the session does not act on
+The session decides for each finding: fix it, add a task for the outcome, or
+drop it (operator decision, 2026-12-23). The gate writes no task list, index or
+other hand-off. A finding the session does not act on
 stays in the verdict file, and no later review is shown it (section 2).
 The notice is console output
 only.

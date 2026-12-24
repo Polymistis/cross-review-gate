@@ -147,7 +147,7 @@ function Open-CrgOperationGitState {
   $state = [pscustomobject]@{ ProjectContext = $ProjectContext; OperationLock = $OperationLock; Domain = $Domain; Commands = $commands
     NativeModule = $native; Custody = $custody; EnvironmentEntries = $environment; GitFile = $gitFile; Directory = $null; CandidateRepository = $null
     CandidateAttributePins = [Collections.Generic.List[object]]::new(); InventoryGitDir = $null; InventorySettings = @()
-    GitParent = $null; GitSha256 = (Get-CrgOperationGitDigest -Bytes $gitFile.Bytes)
+    GitParent = $null
     Session = $null; Transcript = $null; BorrowedTranscriptHandle = $null; TranscriptRecord = $null; TranscriptAddedRef = $false
     LfsExecutable = $null; LfsExecutableCommands = $null; InputStream = $null; InputHandle = $null; InputRecord = $null; InputAddedRef = $false
     Observations = (New-Object 'System.Collections.Generic.List[object]'); Closed = $false }
@@ -196,14 +196,12 @@ function Assert-CrgOperationGitState {
   try {
     # Installed executable hard links are read-only aliases, not mutable
     # project/evidence leaves. Keep the latter single-link checks unchanged.
+    # The retained stream denies writes, so the same file has the same bytes.
     $probe = [CrgAttributeNeutral.NativeV1]::OpenReadFileRelative($State.GitParent.Handle, [IO.Path]::GetFileName($State.ProjectContext.GitExe), [ref]$errorCode)
     if ($null -eq $probe -or $probe.IsInvalid -or $State.GitFile.Stream.SafeFileHandle.IsClosed -or
         -not [CrgAttributeNeutral.NativeV1]::IsOrdinaryFile($probe) -or
         -not [CrgAttributeNeutral.NativeV1]::IsOrdinaryFile($State.GitFile.Stream.SafeFileHandle) -or
         -not [CrgAttributeNeutral.NativeV1]::SameIdentity($probe, $State.GitFile.Stream.SafeFileHandle)) { throw 'effective Git executable lost retained relative identity' }
-    $actual = & $State.NativeModule { param($Handle) Get-CrgOwnedBinaryFileDigest -Record @{ Handle = $Handle } } $State.GitFile.Stream.SafeFileHandle
-    if ($actual.Length -ne $State.GitFile.Bytes.Length -or $actual.Sha256 -cne $State.GitSha256 -or
-        (Get-CrgOperationGitDigest -Bytes $State.GitFile.Bytes) -cne $State.GitSha256) { throw 'effective Git executable differs from the retained bytes' }
   } finally { if ($null -ne $probe) { $probe.Dispose() } }
   if ($null -ne $State.LfsExecutable) { & $State.LfsExecutableCommands.Assert -Owner $State.LfsExecutable }
   foreach ($pin in $State.CandidateAttributePins) {
@@ -269,11 +267,8 @@ function Get-CrgOperationGitPrefix {
       '-c', 'core.bigFileThreshold=2147483647')
   }
   $selected = $State.ProjectContext.Domains[$State.Domain]
-  # The outgoing-commit enumeration binds GIT_GRAFT_FILE to an owned empty
-  # file; Git 2.55 then prints a graft-deprecation hint on stderr even for an
-  # empty file, which the merged transcript would carry into every result.
   return @('--no-pager', "--git-dir=$($selected.GitDir)", "--work-tree=$($State.ProjectContext.Root)",
-    '-c', 'core.fsmonitor=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'advice.graftFileDeprecated=false')
+    '-c', 'core.fsmonitor=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false')
 }
 
 function Invoke-CrgOperationGitChild {
@@ -346,7 +341,7 @@ function Invoke-CrgOperationGitChild {
     $lifetime = 1800000
     $lfsLabel = if ($LfsPrePush) { 'pre-push' } else { 'post-commit' }
     $lfsPrefix = if ($LfsPrePush) { '[paired-push]' } else { '[paired-publication]' }
-    if ($LfsPrePush) { Write-Host '[paired-push] completed-pair history validated; Git LFS pre-push is running...' }
+    if ($LfsPrePush) { Write-Host '[paired-push] completed-pair history read; Git LFS pre-push is running...' }
     else { Write-Host '[paired-publication] reviewed public result reached; Git LFS post-commit is running...' }
   }
   try {
@@ -1257,7 +1252,7 @@ function Initialize-CrgPairedPrivateDatabase {
       $marked = $_.Exception
       while ($null -ne $marked) {
         foreach ($key in $marked.Data.Keys) {
-          if ([System.Linq.Enumerable]::Contains([string[]]@('CrgPairedProcessSession', 'CrgPairRetentionUncertainReference', 'CrgUncertainGitChild', 'CrgPairedStageReadOwner', 'CrgCentralHistoryPins'), [string]$key, [System.StringComparer]::Ordinal)) { $retainPins = $true }
+          if ([System.Linq.Enumerable]::Contains([string[]]@('CrgPairedProcessSession', 'CrgPairRetentionUncertainReference', 'CrgUncertainGitChild', 'CrgPairedStageReadOwner'), [string]$key, [System.StringComparer]::Ordinal)) { $retainPins = $true }
         }
         $marked = $marked.InnerException
       }
@@ -1287,54 +1282,6 @@ function Write-CrgPairedPrivateEmptyTree {
 }
 
 Export-ModuleMember -Function Initialize-CrgPairedPrivateDatabase, Write-CrgPairedPrivateEmptyTree
-
-function Get-CrgPairedGitOutgoingCommits {
-  [CmdletBinding()]
-  param([Parameter(Mandatory = $true)][object]$ProjectContext, [Parameter(Mandatory = $true)][object]$OperationLock,
-    [Parameter(Mandatory = $true)][string]$TipOid, [Parameter(Mandatory = $true)][string]$BoundaryOid)
-  $format = $ProjectContext.Domains.public.ObjectFormat
-  Assert-CrgOperationGitOid -Oid $TipOid -ObjectFormat $format
-  Assert-CrgOperationGitOid -Oid $BoundaryOid -ObjectFormat $format
-  $state = Open-CrgOperationGitState -ProjectContext $ProjectContext -OperationLock $OperationLock -Domain public -IndexPath $ProjectContext.Domains.public.IndexPath
-  try {
-    Assert-CrgOperationGitNamespace -State $state
-    foreach ($directory in @($ProjectContext.Domains.public.GitDir, $ProjectContext.Domains.public.CommonDir)) {
-      foreach ($leaf in @('shallow', 'info/grafts')) {
-        $record = & $ProjectContext.Runtime.ReadFile -Path (Join-Path $directory $leaf) -Maximum 65536 -AllowAbsent
-        if ($null -eq $record -or $record.Present -isnot [bool] -or $record.Present) { throw 'outgoing commit enumeration requires complete ungrafted history' }
-      }
-    }
-    # Absence alone cannot keep a later graft/shallow insertion out of rev-list.
-    # Bind this owned enumeration to immutable empty history controls instead.
-    $emptyDigest = Get-CrgOperationGitDigest -Bytes ([byte[]]@())
-    $historyControl = & $state.NativeModule {
-      param($State, $Digest)
-      New-CrgOwnedBinaryFile -Custody $State.Custody -Parent $State.Directory -Leaf 'history-control' -Bytes ([byte[]]@()) -ExpectedSha256 $Digest
-    } $state $emptyDigest
-    $state.EnvironmentEntries += @(('GIT_GRAFT_FILE=' + $historyControl.Path), ('GIT_SHALLOW_FILE=' + $historyControl.Path))
-    $tip = Get-CrgOperationGitLine -Result (Invoke-CrgOperationGitChild -State $state -Arguments @('rev-parse', '--verify', '--end-of-options', ($TipOid + '^{commit}')))
-    Assert-CrgOperationGitOid -Oid $tip -ObjectFormat $format
-    $null = Read-CrgOperationGitCommit -State $state -Oid $tip
-    $null = Read-CrgOperationGitCommit -State $state -Oid $BoundaryOid
-    $result = Invoke-CrgOperationGitChild -State $state -Arguments @('rev-list', '--topo-order', '--end-of-options', $tip, ('^' + $BoundaryOid)) -Maximum 16777216 -TimeoutMilliseconds 120000
-    $actualControl = & $state.NativeModule { param($Record) Get-CrgOwnedBinaryFileDigest -Record $Record } $historyControl
-    if ($actualControl.Length -ne 0 -or $actualControl.Sha256 -cne $emptyDigest) { throw 'outgoing history control differs from the retained empty bytes' }
-    $text = [Text.UTF8Encoding]::new($false, $true).GetString($result.Bytes)
-    if ($result.ExitCode -ne 0 -or ($text.Length -gt 0 -and -not $text.EndsWith("`n", [StringComparison]::Ordinal))) { throw 'outgoing commit enumeration failed or returned incomplete output' }
-    $oids = [Collections.Generic.List[string]]::new(); $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    if ($text.Length -gt 0) {
-      foreach ($oid in $text.Substring(0, $text.Length - 1).Split([char]10)) {
-        Assert-CrgOperationGitOid -Oid $oid -ObjectFormat $format
-        if (-not $seen.Add($oid)) { throw 'outgoing commit enumeration contains a duplicate object' }
-        $oids.Add($oid)
-      }
-    }
-    return [pscustomobject]@{ Value = [pscustomobject]@{ TipCommitOid = $tip; CommitOids = $oids.ToArray() }; Checks = $state.Observations.ToArray(); ReadyForPublication = $false }
-  } catch { $_.Exception.Data['CrgPairedGitObservations'] = $state.Observations.ToArray(); throw }
-  finally { Close-CrgOperationGitState -State $state }
-}
-
-Export-ModuleMember -Function Get-CrgPairedGitOutgoingCommits
 
 function Open-CrgOperationGitLfsExecutable {
   param([object]$State)

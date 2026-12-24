@@ -168,7 +168,7 @@ function Open-CrgPairedProjectOperation {
     $marked = $_.Exception
     while ($null -ne $marked) {
       foreach ($key in $marked.Data.Keys) {
-        if ([System.Linq.Enumerable]::Contains([string[]]@('CrgPairedProcessSession', 'CrgPairRetentionUncertainReference', 'CrgUncertainGitChild', 'CrgPairedStageReadOwner', 'CrgCentralHistoryPins'), [string]$key, [System.StringComparer]::Ordinal)) { $retainOwners = $true }
+        if ([System.Linq.Enumerable]::Contains([string[]]@('CrgPairedProcessSession', 'CrgPairRetentionUncertainReference', 'CrgUncertainGitChild', 'CrgPairedStageReadOwner'), [string]$key, [System.StringComparer]::Ordinal)) { $retainOwners = $true }
       }
       $marked = $marked.InnerException
     }

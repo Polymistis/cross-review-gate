@@ -119,9 +119,18 @@ The supplied template contains exactly one ordered nonnested pair of standalone
 `<!-- crg-document-role-policy v1 BEGIN -->` / `END` comments around the complete
 stock role-collision body. These comments are not install-values/render slots.
 
+The rules that depend on the project mode stand in the template between
+standalone `<!-- crg-mode-rules v1 prototype BEGIN -->` / `END` or
+`<!-- crg-mode-rules v1 other BEGIN -->` / `END` comments, outside every other
+marked region. Preparation keeps the `prototype` sections under a valid
+prototype declaration and the `other` sections in every other case, absent and
+fallback declarations included, and removes the rest and the marker lines
+before inserting project text. A reviewer therefore reads the rules of the
+governing mode only. An unpaired or unknown boundary refuses.
+
 With zero roles the stock body remains byte-identical. With explicit roles the
 complete marked body is replaced by fixed diff-anchored collision instructions
-and the configured role records. The stock sole-owner table and unconditional
+and the configured role records. The stock ownership rules and unconditional
 second-package/receipt/history restrictions do not remain alongside conflicting
 configured ownership. Configured descriptions define document ownership only;
 no role can alter independent review, severity, output grammar, or capture duties.

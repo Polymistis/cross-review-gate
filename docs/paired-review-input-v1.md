@@ -53,6 +53,8 @@ parameter set of each Codex, Claude and Gemini review host:
 -PreparedPublicTreeSha256 <expected public listing SHA-256>
 -PreparedPrivateTreeSha256 <expected private listing SHA-256>
 -OutDir <owned private attempt directory>
+-ReasoningEffort <reasoning level>
+-Question <state|results>
 ```
 
 A host declares its parameters on the script block that holds the wrapper
@@ -60,15 +62,14 @@ and not on the file, so that a start PowerShell refuses ends with exit 3
 ("How a host starts" in `scripts/review-common.ps1`). `Get-Command -Syntax`
 on a host file therefore shows no parameters.
 
-Codex also requires explicit
-`ReviewPasses` and nonempty `ReasoningEffort`; neither is resolved from ambient
-child configuration. Existing tier validation remains unchanged. Claude retains
-its existing model/effort and single-pass interface. Gemini
-(`scripts/gemini/auto-review.ps1`) runs one pass and takes, beside the
-prepared-pair parameters, an optional `-Model` and no other provider
-parameter (no effort and no budget); an `agy` model ID carries its reasoning
-tier, so the artifact records `REVIEW-EFFORT: n/a`. Provider-specific
-parameters are constrained by the live coordinator's captured policy.
+The level and the question come from the review schedule ("Review schedule"
+below), never from ambient child configuration. Claude receives the level in
+`CLAUDE_CODE_EFFORT_LEVEL`, Codex as `model_reasoning_effort`, and Gemini as the
+end of the `agy` model ID, which carries its reasoning tier. The transcript of
+the attempt names it; the artifact records it as `REVIEW-EFFORT` for Codex and
+holds `n/a` for Claude and Gemini. The question selects the last section of the
+prompt (`Add-CrgReviewQuestion` in `scripts/review-common.ps1`). Codex also
+requires explicit `ReviewPasses`; Claude and Gemini run one pass.
 No environment variable chooses a different pair or preparation.
 The descriptor is input, never a receipt, PASS token or publication capability.
 The two listing pins cover fixed public.tree/private.tree transfer files beside
@@ -164,13 +165,13 @@ exits 3. Held this way:
   folder the scratch's handle holds, and every folder of the scratch
   folder's path, opened without following a link, must be the held folder
   at the same depth; otherwise the Gemini host exits 3.
-- The harness programs of the Gemini snapshot: the PowerShell program, the
-  hook script and the file server script, named in the snapshot's
-  configuration by the volume spelling (the scripts as `\\?\Volume{...}`,
+- The harness programs of the Gemini snapshot: the PowerShell program and
+  the file server script, named in the snapshot's
+  configuration by the volume spelling (the script as `\\?\Volume{...}`,
   the PowerShell program as `\\.\Volume{...}`; the comment at the Gemini
-  host's `Get-GeminiSnapshotArguments` records why). The scripts are
-  files of the executed release: `Assert-CrgPairedHostRuntimeFile` requires
-  each held file to have the length and SHA-256 the release manifest gives
+  host's `Get-GeminiSnapshotArguments` records why). The script is a
+  file of the executed release: `Assert-CrgPairedHostRuntimeFile` requires
+  the held file to have the length and SHA-256 the release manifest gives
   for it.
 
 The holds of programs and scripts end with the host process, because the
@@ -187,18 +188,17 @@ and the snapshot is removed) and the heartbeat's stop is confirmed;
 otherwise it does neither.
 
 The Gemini snapshot names its root by drive letter in the inventory's root
-line and in the file server's arguments, as the published snapshot does:
-the volume spelling is longer, and the file server bounds the root and an
-entry's path together. `agy` itself takes the agent definition, the hook list
+line and in the file server's arguments, as the published snapshot does;
+the file server takes no other spelling. `agy` itself takes the agent definition
 and the file server configuration from its working folder, and found the
 agent definition only when that folder was named through a drive letter
 (the comment at the Gemini host's `RunInReviewRoot` records the runs; the
-hook list and the file server configuration were not run under the other
+file server configuration was not run under the other
 spellings). On that path the folders
 from the volume root to the scratch folder are held by the settings hold,
 and the review root, its folders and its files by the snapshot. The drive
 letter is not held: made to lead elsewhere while `agy` starts, it gives
-`agy` another folder's agent text, hook list and file server command. The
+`agy` another folder's agent text and file server command. The
 tool limits of the session settings do not come from that folder. A drive letter changed while a review runs is
 not handled. A new entry in a held folder is not prevented either: the
 shared flow lists the snapshot's folders before the launch and after a run
@@ -290,24 +290,31 @@ The original parent input remains unchanged. Evidence files retain the fixed
 names above directly beside REVIEW_SRC. Codex receives a runtime-owned root
 AGENTS.md trust frame; candidate instructions remain exclusively under REVIEW_SRC.
 For `-Backend gemini`, `-GeminiRuntimePaths` supplies runtime-owned
-`PowerShellExe`, `McpServerScript`, `HookScript`, and `AgentSystemPrompt`
+`PowerShellExe`, `McpServerScript`, and `AgentSystemPrompt`
 values (each path by drive letter, or by the volume's GUID as a host that
 holds the files names it) and materializes an isolated `.agents/` harness beside `REVIEW_SRC`
 (`snapshot-inventory.txt` in `crg-gemini-snapshot-inventory v1` format with
-explicit empty `dir` records under a shared 64 MiB bound,
-`agents/crg-reviewer/agent.md`, `hooks.json`, and
+explicit empty `dir` records,
+`agents/crg-reviewer/agent.md`, and
 `plugins/crg/{plugin,mcp_config}.json` using LF-only UTF-8). The
 `scripts/gemini/search-mcp.ps1` stdio MCP server verifies `snapshot-inventory.txt`
-against `-InventorySha256`, pins ordinary non-reparse handles inside `-ReviewRoot`,
-and exposes read-only `list_files`, `read_file`, and `grep_files` tools; the
-`scripts/gemini/path-jail-hook.ps1` PreToolUse hook parses strict
-JSON and fails closed (`deny`) for every tool outside those three MCP tools.
+against `-InventorySha256` and exposes read-only `list_files`, `read_file`, and
+`grep_files` tools. It serves the files of that inventory by relative path and
+no others, refuses a link and a file with a second name, and serves bytes only
+with the length and SHA-256 the inventory gives; it holds checked text in memory,
+so that a search does not read the files again.
+`agy` cuts a tool answer above 10,240 bytes and drops its middle, so an answer
+holds one page that stays below. The first line of an answer to `read_file` gives
+the lines shown and names every remaining page of the requested range (above a
+fixed number of pages, the place where to go on); that of `grep_files` and
+`list_files` counts what did not fit, per file or folder. The line stands before
+any file content, so that no content can pass for it.
 `scripts/gemini/auto-review.ps1` is the Gemini review host: the shared flow
 with Gemini's provider part, launching `agy` 1.5.21 or newer in headless
 `stream-json` mode with `--agent crg-reviewer` and a session settings file
 that carries the tool limits: review is requested for an action no allow
 rule covers, the only allow rule is `mcp(crg_search/*)`, and deny rules name
-commands, file writes, built-in file reads and URL access. The host documents the tool restrictions and the limits of verification. The agent definition, the file server and the hook are
+commands, file writes, built-in file reads and URL access. The host documents the tool restrictions and the limits of verification. The agent definition and the file server are
 the second layer. As the Codex and Claude hosts do, the host removes the
 trailing whitespace of the response and gives that one text to the shared
 classifier and to the artifact.
@@ -326,11 +333,9 @@ fails closed as exit 3, because no `agy` exhaustion error text is known, and
 the exhaustion readers refuse `gemini`.
 `Open-CrgPairedHostInput` supplies the
 Gemini tool rules, and `bootstrap.ps1` packages the Gemini scripts into a
-release. Paired dispatch schedules Gemini: `Get-CrgPairedSessionPolicy`
-gives an ordinary change one review leg, whose provider is one of the two
-other than the author, picked by the last digit of the operation id.
-The delivered prompt combines fixed paired framing, governing mode and compiled
-governing `PROMPT.md`. Reviewers receive the scope's policy-authority
+release. "Review schedule" below says when Gemini reviews.
+The delivered prompt combines fixed paired framing, governing mode, compiled
+governing `PROMPT.md` and the closing question. Reviewers receive the scope's policy-authority
 statements inline. The prepared-file reader compares `SCOPE.md` against the
 scope rendered from the pinned unit before the host includes the complete file
 as captured data. Larger scopes and other renderings remain available through
@@ -860,7 +865,7 @@ REVIEW-PUBLIC-TREE-OID: <public-oid>
 REVIEW-PRIVATE-TREE-OID: <private-oid>
 DIFF-SHA256: <display-diff-sha256>
 REVIEW-BACKEND: <codex, claude or gemini>
-REVIEW-EFFORT: <existing provider effort value>
+REVIEW-EFFORT: <the requested Codex level, or n/a>
 REVIEW-SEVERITY-CONTRACT: blocker-only
 REVIEW-DURATION-SECS: <existing canonical duration value>
 
@@ -959,10 +964,7 @@ pending compiler, Git or filesystem bindings listed by the returned object.
 `scripts/paired-review-session.psm1` exports `Invoke-CrgPairedReviewSession` and
 `Invoke-CrgFirstAttachmentReviewSession`, each requiring the retained runtime,
 captured input and canonical authoring agent (`codex`, `claude`, or `gemini`).
-For ordinary changes, the review goes to one of the two providers other than
-the author, picked by the last digit of the operation id; changes to
-`scripts/paired-review-session.psm1` require
-separate `codex` and `claude` legs. The distinct first-attachment origin
+The distinct first-attachment origin
 uses runtime bootstrap authority, never a fabricated preceding pair. Every host
 accepts `-PreparedOrigin paired-v1|first-attachment-v1` with exact descriptor and
 public/private tree-transfer digest pins. Origin-specific readers and artifact
@@ -972,14 +974,47 @@ The dispatcher owns each suspended child in a private kill-on-close job, supplie
 an explicit standard-handle inheritance allowlist and waits for observed root exit
 plus zero active descendants before acquiring verdict evidence or releasing input.
 After observing root exit with descendants still active, the coordinator allows
-one further bounded ten-second drain interval, then fails the attempt through
-owned termination and close. Unconfirmed cleanup retains native, input, output
-and transcript custody. This post-exit bound imposes no wall-clock limit on a
+one bounded ten-second drain interval, then fails the leg and terminates what is
+left of it. Unconfirmed cleanup retains native, input, output and transcript
+custody. This post-exit bound imposes no wall-clock limit on a
 reviewer host that remains alive and never substitutes for review acceptance.
 Separate required review legs remain separate complete calls even when exhaustion
 substitution selects the same effective provider. Saved verdicts supply no live
 publication authority. The caller receives current review identity, legs, attempts
 and private evidence location; final publication guards remain the caller's duty.
+
+### Review schedule
+
+`Get-CrgPairedSessionPolicy` holds the whole schedule. The size of a change is
+its added plus removed lines, public plus private, read from the captured
+stats. `$CrgReviewProviders` at the top of the module switches each provider on
+or off; Gemini is off, and the comment there gives the reason. The reviewer is
+a provider that is on and is not the author; between two, the last digit of the
+operation id picks one. With no other provider on, the author's own reviews the
+change; with none on at all, the review is refused.
+
+| Change | Leg 1 | Leg 2 |
+| --- | --- | --- |
+| up to 400 lines | the reviewer, `results` | none |
+| above 400 lines | the reviewer, `state` | same provider, `results` |
+| changes `scripts/paired-review-session.psm1`, any size | Codex, `state` | Claude, `results` |
+
+The question `state` sends the reviewer through the life of every piece of
+state the change touches, `results` through worked cases of every behavior.
+Codex reviews at `high`, Claude at `high` up to 400 lines and `xhigh` above,
+Gemini at `xhigh`. Above 400 lines another enabled reviewer takes the place of
+Gemini; without one, Gemini reviews the change once. The table does not apply
+to a change to the module: Codex and Claude both review one, whoever wrote it.
+After exhaustion the other of Codex and Claude, if on, takes the leg with the
+leg's question and its own level, even when that provider wrote the change: a
+review by the author's own provider is accepted over a stalled gate (operator
+decision of 2026-08-22).
+
+Two legs run at the same time on the same retained input. Neither prompt
+mentions another reviewer. A leg that blocks, fails or is replaced does not
+stop the other one; the round passes only when every leg has passed.
+
+### Snapshot ownership and attempts
 
 Snapshot-construction exceptions retain partial ownership and exact cleanup state.
 Every host retains the original failure and refuses generic scratch cleanup after

@@ -460,7 +460,6 @@ function Get-CrgCurrentFileList {
     @{ Src = 'scripts/claude/auto-review.ps1';           Dst = 'scripts/claude/auto-review.ps1' },
     @{ Src = 'scripts/gemini/auto-review.ps1';           Dst = 'scripts/gemini/auto-review.ps1' },
     @{ Src = 'scripts/gemini/search-mcp.ps1';            Dst = 'scripts/gemini/search-mcp.ps1' },
-    @{ Src = 'scripts/gemini/path-jail-hook.ps1';        Dst = 'scripts/gemini/path-jail-hook.ps1' },
     @{ Src = 'scripts/review-liveness.psm1';             Dst = 'scripts/review-liveness.psm1' },
     @{ Src = 'scripts/review-common.ps1';                Dst = 'scripts/review-common.ps1' },
     @{ Src = 'docs/audit-protocol.md';                   Dst = 'docs/audit-protocol.md' }
@@ -3351,7 +3350,7 @@ function Invoke-CrgCentralRuntimeOperation {
       $rtRelease = Open-CrgRuntimeRelease -Root (Join-Path $rtStore "releases/$ReleaseId") -ExpectedId $ReleaseId
       # The Gemini entries are here because the paired review session refuses
       # every dispatch from a release without them.
-      $rtCapabilities = @('scripts/central-launcher.ps1', 'scripts/central-context.psm1', 'scripts/private-governance.psm1', 'scripts/central-transport.psm1', 'scripts/paired-diff.psm1', 'scripts/gemini/auto-review.ps1', 'scripts/gemini/search-mcp.ps1', 'scripts/gemini/path-jail-hook.ps1')
+      $rtCapabilities = @('scripts/central-launcher.ps1', 'scripts/central-context.psm1', 'scripts/private-governance.psm1', 'scripts/central-transport.psm1', 'scripts/paired-diff.psm1', 'scripts/gemini/auto-review.ps1', 'scripts/gemini/search-mcp.ps1')
       $rtMissingCapabilities = $rtCapabilities | Where-Object {
         $rtRequired = $_
         @($rtRelease.Manifest.Entries | Where-Object { $_.Path -ceq $rtRequired }).Count -ne 1

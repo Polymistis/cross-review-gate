@@ -4,7 +4,8 @@ Draft dependent storage boundary for the closed origins `paired-v1` and
 `first-attachment-v1`. No installed flow, review authority, attachment activation,
 branch publication, completed-pair activation or recovery execution is delivered
 by this module. Receipt/prepared-pair grammars and storage serialization remain
-unchanged. `private-governance-v1.md` owns publication/recovery policy;
+unchanged, except for the stored `prepared-pair.txt` of a change that was placed on
+moved branch tips (below). `private-governance-v1.md` owns publication/recovery policy;
 `first-attachment-v1.md` owns initial authority.
 
 ## API and authority
@@ -18,9 +19,12 @@ current reviewer-child provenance and publication guards. No mutable object flag
 or retained receipt supplies any of that authority.
 
 - `Write-CrgPairRetention -ProjectContext -OperationLock -ReceiptBytes -CapturedInput
-  -ReviewAttempts [-PhaseTimer]` validates exact ordinary data, writes immutable
-  retention objects/references, and returns the same reread result as the reader.
+  -ReviewAttempts [-PhaseTimer] [-ReviewedInput]` validates exact ordinary data,
+  writes immutable retention objects/references, and returns the same reread
+  result as the reader.
   The optional `-PhaseTimer` accepts the ordinary Commit phase stopwatch.
+  `-ReviewedInput` is the input the reviewers were given when the captured input
+  is that change placed on branch tips that moved during the review.
 - `Read-CrgPairRetention -ProjectContext -ReceiptSha256` requires the recorded
   retained runtime/template and both actual object databases. The result includes
   origin `paired-v1`, receipt bytes/record, private reference/commit/tree IDs,
@@ -92,6 +96,15 @@ The metadata tree is flat and admits only mode100644 blobs:
 - leg-N-attempt-N.transcript for every counted attempt, plus .verdict and
   .exhaustion only when the corresponding receipt digest is present.
 
+A change placed on moved branch tips is retained as it landed. Only its
+`prepared-pair.txt` differs in form: the descriptor of the landed input is followed
+by the descriptor and the review unit that its reviewers were given. The two review
+units must agree in every field except the branch parents and trees, the preceding
+pair, both preparations and the consistency envelope, so both diffs and the message
+are the reviewed ones. Verdict and exhaustion artifacts are checked against the
+reviewed descriptor and unit. The installed gate host reads the receipt and the
+leaf names of every record with its own code, which is why neither changes.
+
 No extra file, directory, executable mode, symlink, gitlink or arbitrary evidence
 path is accepted. Raw tree-listing bytes are evidence, not imported public Git
 trees. REVIEW_SRC is not copied into the private database; regular context blobs
@@ -119,9 +132,9 @@ guard owner bind each reference transaction's `core.hooksPath` to the exact
 private execution projection at
 `<private-git-dir>/.crg-hooks-<guid>/<domain>`. Registered guard ownership and the
 private domain path are validated; admitted bytes and explicit no-effect entries
-for absent supported hooks remain held through the child. Unbound effective
-configuration is checked before and after the child; a custom hook path cannot
-gain authority through retention.
+for absent supported hooks remain held through the child. The command-scoped
+binding wins over every configuration file, so a custom hook path cannot gain
+authority through retention.
 Complete descendant exit is required; timeout/uncertain cleanup preserves
 operation state without claiming completion.
 An unconfirmed Stop/Close carries CrgPairedProcessSession and the fixed uncertain
@@ -231,8 +244,8 @@ private-result parent and actual prior association bindings must match; for a
 linked worktree bound through Git's back-link the association excludes the
 recorded worktree folder (see `private-governance-v1.md`). The private parent and
 its tree must be the predecessor's private result and tree. The preceding public
-result-only ref must exist exactly whatever the public parent, because the push
-check requires that ref for every receipt. The public parent is the branch tip
+result-only ref must exist exactly whatever the public parent, because the ref
+keeps that commit reachable after a public reset or rewrite. The public parent is the branch tip
 the pair was based on (operator decision 2026-11-23); receipt storage compares it
 with the predecessor only when it is the predecessor's public result, and then
 its tree must match the predecessor's. A public parent that is a different

@@ -155,7 +155,7 @@ function Invoke-CrgPairedSelection {
       @{ Module = 'paired-git-operation'; Names = @('Open-CrgPairedWorktreeInventory', 'Get-CrgPairedGitWorktreeInventory', 'Close-CrgPairedWorktreeInventory') }
     }
     else {
-      @{ Module = 'central-guards'; Names = @('Open-CrgCentralGuardCustody', 'Get-CrgCentralGuardBinding', 'Close-CrgCentralGuardCustody') }
+      @{ Module = 'central-guards'; Names = @('Open-CrgCentralGuardCustody', 'Close-CrgCentralGuardCustody') }
       @{ Module = 'paired-operation'; Names = @('Release-CrgPairedOperationReadFiles') }
       @{ Module = 'paired-git-operation'; Names = @('Get-CrgPairedGitStageInventory', 'Set-CrgPairedGitPrivateIndex', 'Add-CrgPairedGitPublicPaths', 'Remove-CrgPairedGitIndexPaths') }
     }
@@ -201,9 +201,6 @@ function Invoke-CrgPairedSelection {
     }
     if ($pendingStage) { $guard = $Operation.GuardCustody }
     elseif ($ownsGuard) { $guard = & $commands['Open-CrgCentralGuardCustody'] @common -Origin paired-v1 }
-    if (-not $WorktreeReview) {
-      foreach ($domain in @('public', 'private')) { $null = & $commands['Get-CrgCentralGuardBinding'] @common -Domain $domain }
-    }
     $before = Get-CrgPairedStageIndexState -Operation $Operation
     if ($before.public.State -cne 'present' -or $before.private.State -cne 'present') { throw 'staging requires both existing fixed indexes before classification' }
     if ($WorktreeReview) {
@@ -440,7 +437,7 @@ function Invoke-CrgPairedSelection {
     while ($null -ne $failure) {
       if ($failure.Data.Contains('CrgPairedProcessSession') -or $failure.Data.Contains('CrgPairedGitOperationState') -or
           $failure.Data.Contains('CrgCentralGuardCustody') -or $failure.Data.Contains('CrgUncertainGitChild') -or
-          ($WorktreeReview -and ($failure.Data.Contains('CrgPairRetentionUncertainReference') -or $failure.Data.Contains('CrgCentralHistoryPins')))) { $preserveCustody = $true; break }
+          ($WorktreeReview -and $failure.Data.Contains('CrgPairRetentionUncertainReference'))) { $preserveCustody = $true; break }
       $failure = $failure.InnerException
     }
     if ($preserveCustody) {

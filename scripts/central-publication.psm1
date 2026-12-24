@@ -1,6 +1,7 @@
 # Current owned review is the only publication authority. Retention records
 # identify prior work and recovery inputs, never permission for a new operation.
 $script:CrgUncertainCentralOperations = New-Object 'System.Collections.Generic.List[object]'
+$script:CrgContentUnderReview = New-Object 'System.Collections.Generic.List[object]'
 
 function Get-CrgPublicationCommand {
   param([object]$Runtime, [string]$Module, [string]$Name)
@@ -27,7 +28,7 @@ function Save-CrgUncertainCentralOperation {
   while ($null -ne $cause) {
     if ($cause.Data['CrgCentralOperationRetained'] -eq $true) { return $true }
     foreach ($key in $cause.Data.Keys) {
-      if ([System.Linq.Enumerable]::Contains([string[]]@('CrgPairedProcessSession', 'CrgPairRetentionUncertainReference', 'CrgUncertainGitChild', 'CrgPairedStageReadOwner', 'CrgCentralHistoryPins', 'CrgPairedWorktreeCandidate'), [string]$key, [System.StringComparer]::Ordinal)) { $uncertain = $true }
+      if ([System.Linq.Enumerable]::Contains([string[]]@('CrgPairedProcessSession', 'CrgPairRetentionUncertainReference', 'CrgUncertainGitChild', 'CrgPairedStageReadOwner', 'CrgPairedWorktreeCandidate'), [string]$key, [System.StringComparer]::Ordinal)) { $uncertain = $true }
     }
     $cause = $cause.InnerException
   }
@@ -46,19 +47,9 @@ function Assert-CrgCentralCapturedState {
   param([object]$Operation, [object]$CapturedInput,
     [ValidatePattern('\A(?:paired-v1|first-attachment-v1)\z', Options = 'None')][string]$Origin,
     [System.Collections.IDictionary]$ExpectedRefs, [AllowNull()][byte[]]$ExpectedPointerBytes,
-    [AllowNull()][byte[]]$ExpectedHandoffBytes, [object]$PostCommitResult,
-    [switch]$BeforeWorktreePublication, [switch]$WorktreeLanding, [object]$WorktreeCandidate)
-  if (($WorktreeLanding -and ($BeforeWorktreePublication -or -not [StringComparer]::Ordinal.Equals($Origin, 'paired-v1'))) -or
-      ($null -ne $WorktreeCandidate -and -not $WorktreeLanding)) { throw 'invalid worktree publication state' }
-  $captureIndexes = $true
-  if ($PSBoundParameters.ContainsKey('PostCommitResult')) {
-    if ($PostCommitResult -isnot [pscustomobject] -or $PostCommitResult -is [array] -or $PostCommitResult.Invoked -isnot [bool] -or
-        $PostCommitResult.ReadyForPublication -isnot [bool] -or $PostCommitResult.ReadyForPublication -or
-        $PostCommitResult.Invoked -ne ($null -ne $PostCommitResult.PSObject.Properties['Result']) -or
-        ($PostCommitResult.Invoked -and ($PostCommitResult.Result.ExitCode -isnot [int] -or $PostCommitResult.Result.ExitCode -ne 0))) { throw 'invalid Git LFS post-commit guard result' }
-    # A disabled hook leaves the just-verified indexes under the same read custody.
-    $captureIndexes = $PostCommitResult.Invoked
-  }
+    [AllowNull()][byte[]]$ExpectedHandoffBytes,
+    [switch]$SkipIndexes, [switch]$WorktreeLanding)
+  if ($WorktreeLanding -and ($SkipIndexes -or -not [StringComparer]::Ordinal.Equals($Origin, 'paired-v1'))) { throw 'invalid worktree publication state' }
   $project = $Operation.ProjectContext; $runtime = $Operation.Runtime
   $assertReads = Get-CrgPublicationCommand -Runtime $runtime -Module paired-operation -Name Assert-CrgPairedOperationReads
   & $assertReads -Owner $Operation.ReadOwner
@@ -66,14 +57,14 @@ function Assert-CrgCentralCapturedState {
   $assertGitState = & $getIndex.Module { Get-Command Assert-CrgCentralGitState -CommandType Function }
   & $assertGitState -Context $runtime -PublicGitDir $project.Domains.public.GitDir -PrivateGitDir $project.Domains.private.GitDir -PublicRef $project.Domains.public.Ref
   $retention = Get-CrgPublicationCommand -Runtime $runtime -Module paired-retention -Name Read-CrgCompletedPairRetention
-  if ($captureIndexes -and -not $BeforeWorktreePublication) {
-    $indexState = if ($WorktreeLanding) { 'worktree-index-tree' } else { 'copied-index-tree' }
+  if (-not $SkipIndexes) {
+    [string[]]$indexStates = if ($WorktreeLanding) { 'copied-index-tree', 'worktree-index-tree' } else { 'copied-index-tree' }
     $trees = @{}
     foreach ($domain in @('public', 'private')) {
       $captured = $CapturedInput.Indexes[$domain]
       if ($null -eq $captured -or $captured.TreeBytes -isnot [byte[]] -or
           -not [StringComparer]::Ordinal.Equals($captured.Domain, $domain) -or
-          -not [StringComparer]::Ordinal.Equals($captured.ValidationState, $indexState)) { throw "central $domain candidate tree has no validated listing to recheck" }
+          -not [Linq.Enumerable]::Contains($indexStates, [string]$captured.ValidationState, [StringComparer]::Ordinal)) { throw "central $domain candidate tree has no validated listing to recheck" }
       if ($WorktreeLanding) {
         # Selected entries may share the live index with unrelated staged edits.
         # The reviewed commit takes its tree from the exact live object namespace.
@@ -96,10 +87,6 @@ function Assert-CrgCentralCapturedState {
       if (-not [StringComparer]::Ordinal.Equals((Get-CrgPublicationDigest -Bytes $listings[$domain]), (Get-CrgPublicationDigest -Bytes $CapturedInput.Indexes[$domain].TreeBytes))) { throw "central $domain tree listing differs from the reviewed candidate" }
     }
     if ($WorktreeLanding) {
-      if ($null -ne $WorktreeCandidate) {
-        $assertCandidate = Get-CrgPublicationCommand -Runtime $runtime -Module paired-git-operation -Name Assert-CrgPairedWorktreeCandidate
-        $null = & $assertCandidate -Candidate $WorktreeCandidate
-      }
       $assertProjection = Get-CrgPublicationCommand -Runtime $runtime -Module paired-worktree-publication -Name Assert-CrgPairedWorktreeIndexProjection
       $null = & $assertProjection -Operation $Operation -CapturedInput $CapturedInput
     }
@@ -124,6 +111,10 @@ function Assert-CrgCentralCapturedState {
 
 function Invoke-CrgCentralAuthorLint {
   param([object]$Operation, [object]$CapturedInput, [string]$Origin)
+  # No class that this check refuses is a finding under the prototype rules. Its
+  # advisory lines are given up for the time: tens of seconds on long documents.
+  $governing = $CapturedInput.Bundle.Metadata.Preparations['governing']
+  if ([string]::Equals($governing.ModeState, 'valid', [System.StringComparison]::Ordinal) -and [string]::Equals($governing.Mode.Mode, 'prototype', [System.StringComparison]::Ordinal)) { return }
   $Runtime = $Operation.Runtime
   $payload = $Runtime.Payloads['scripts/shared/author-lint.ps1']
   if ($null -eq $payload -or $payload.Bytes -isnot [byte[]] -or -not [string]::Equals($payload.Path, (Join-Path $Runtime.Root 'scripts\shared\author-lint.ps1'), [System.StringComparison]::Ordinal)) { throw 'central author-lint payload is not retained' }
@@ -191,23 +182,97 @@ function New-CrgCentralReceipt {
   return ,(& $constructor -Fields $fields -ReviewLegs $legs -ReviewAttempts $attempts -PublicObjectFormat $project.Domains.public.ObjectFormat -PrivateObjectFormat $project.Domains.private.ObjectFormat)
 }
 
-function Invoke-CrgCentralCapturedPublication {
-  [CmdletBinding()]
-  param([Parameter(Mandatory = $true)][object]$Operation,
-    [Parameter(Mandatory = $true)][object]$CapturedInput,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:paired-v1|first-attachment-v1)\z', Options = 'None')][string]$Origin,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:codex|claude|gemini)\z', Options = 'None')][string]$AuthoringAgent,
-    [Diagnostics.Stopwatch]$PhaseTimer)
-  Invoke-CrgCentralCandidateReview @PSBoundParameters
+# Only one review at a time may land a file in a checkout: whichever landed second
+# would have been paid for in full and then stop at the landed file. A name ends
+# with this process. The second request is refused and does not wait: its files
+# can be half edited by the time the first review ends, its session can be gone,
+# and it would occupy one of the few workers that all projects share.
+function Enter-CrgCentralContentReview {
+  param([object]$CapturedInput)
+  $checkout = $CapturedInput.Bundle.Metadata.ReviewUnit.Fields['public-git-dir']
+  $paths = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+  foreach ($domain in @('public', 'private')) {
+    $changes = [Text.UTF8Encoding]::new($false, $true).GetString($CapturedInput.Bundle.Buffers[$domain + '.name-status'])
+    foreach ($line in $changes.Split([char]10)) {
+      foreach ($path in ($line.Split([char]9) | Select-Object -Skip 1)) { $paths[$path.ToUpperInvariant()] = $path }
+    }
+  }
+  foreach ($key in $paths.Keys) {
+    $name = 'crg-review-' + (Get-CrgPublicationDigest -Bytes ([Text.Encoding]::UTF8.GetBytes($checkout + "`n" + $key)))
+    $created = $false
+    $script:CrgContentUnderReview.Add([Threading.Mutex]::new($false, $name, [ref]$created))
+    if ($created) { continue }
+    foreach ($mutex in $script:CrgContentUnderReview) { $mutex.Dispose() }
+    throw "'$($paths[$key])' is already under review for landing in this checkout, so no review started. Send this request again when that review has ended."
+  }
 }
 
-function Invoke-CrgCentralCandidateReview {
-  param([object]$Operation, [object]$CapturedInput, [string]$Origin, [string]$AuthoringAgent,
-    [Diagnostics.Stopwatch]$PhaseTimer, [object]$WorktreeCandidate, [switch]$FeedbackOnly)
+# Refuses before the review what the landing would refuse after it. Nothing
+# checked here permits a publication: a landing outside this lock takes the lock
+# again and checks the state it then holds.
+function Assert-CrgCentralReviewStart {
+  param([object]$Operation, [object]$CapturedInput, [string]$Origin,
+    [Diagnostics.Stopwatch]$PhaseTimer, [switch]$FeedbackOnly)
   $runtime = $Operation.Runtime; $project = $Operation.ProjectContext
   $writePhaseTiming = if ($null -ne $PhaseTimer) { Get-CrgPublicationCommand -Runtime $runtime -Module central-context -Name Write-CrgPhaseTiming }
   $guard = $null; $retained = $false; $ownsGuard = [string]::Equals($Origin, 'paired-v1', [System.StringComparison]::Ordinal)
   $publicationTimer = if ($null -ne $writePhaseTiming -and $ownsGuard) { [Diagnostics.Stopwatch]::StartNew() }
+  $openGuard = Get-CrgPublicationCommand -Runtime $runtime -Module central-guards -Name Open-CrgCentralGuardCustody
+  $assertGuard = Get-CrgPublicationCommand -Runtime $runtime -Module central-guards -Name Assert-CrgCentralPublicationGuards
+  $closeGuard = Get-CrgPublicationCommand -Runtime $runtime -Module central-guards -Name Close-CrgCentralGuardCustody
+  $expected = @{ public = $project.Domains.public.Parent; private = $project.Domains.private.Parent }
+  $pointerBytes = $null; $handoffBytes = $null
+  if ($ownsGuard) { $pointerBytes = $Operation.PointerBytes }
+  elseif ($null -ne $Operation.PSObject.Properties['CorrectionAnchor']) { $handoffBytes = $Operation.CorrectionAnchor.HandoffBytes }
+  try {
+    if (-not $FeedbackOnly) {
+      if ($ownsGuard) { $guard = & $openGuard -ProjectContext $project -OperationLock $Operation.OperationLock -Origin $Origin }
+      else { $guard = $Operation.GuardCustody }
+      & $assertGuard -ProjectContext $project -OperationLock $Operation.OperationLock -CapturedInput $CapturedInput -Origin $Origin -GuardCustody $guard
+    }
+    # A paired capture still holds the index it read, or sealed its own.
+    Assert-CrgCentralCapturedState -Operation $Operation -CapturedInput $CapturedInput -Origin $Origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $handoffBytes -SkipIndexes:$ownsGuard
+    $assertInstructions = Get-CrgPublicationCommand -Runtime $runtime -Module central-instructions -Name Assert-CrgCentralInstructionDiscovery
+    $null = & $assertInstructions -Operation $Operation -CapturedInput $CapturedInput -RequireWorkingBytes:(-not $ownsGuard)
+    if ($null -ne $publicationTimer) { & $writePhaseTiming -Timer $publicationTimer -Phase 'commit.preparation-publication-checks' }
+    if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase 'commit.preparation' }
+    if ($ownsGuard -and -not $FeedbackOnly) { Enter-CrgCentralContentReview -CapturedInput $CapturedInput }
+    Invoke-CrgCentralAuthorLint -Operation $Operation -CapturedInput $CapturedInput -Origin $Origin
+    if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase 'commit.lint' }
+  } catch {
+    $retained = Save-CrgUncertainCentralOperation -Operation $Operation -GuardCustody $guard -Failure $_.Exception
+    throw
+  } finally {
+    if (-not $retained -and $ownsGuard -and $null -ne $guard) { & $closeGuard -GuardCustody $guard }
+  }
+}
+
+# This call owns reviewer children and validates current exits/artifacts. No
+# exported command accepts a saved review result, receipt, or permission flag: a
+# verdict reaches its landing only in the memory of the process that obtained it.
+function Invoke-CrgCentralReview {
+  param([object]$Runtime, [object]$CapturedInput, [string]$Origin, [string]$AuthoringAgent, [Diagnostics.Stopwatch]$PhaseTimer)
+  $reviewName = if ([string]::Equals($Origin, 'paired-v1', [System.StringComparison]::Ordinal)) { 'Invoke-CrgPairedReviewSession' } else { 'Invoke-CrgFirstAttachmentReviewSession' }
+  $reviewer = Get-CrgPublicationCommand -Runtime $Runtime -Module paired-review-session -Name $reviewName
+  $reviewArguments = @{ Runtime = $Runtime; CapturedInput = $CapturedInput; AuthoringAgent = $AuthoringAgent }
+  if ($null -ne $PhaseTimer) { $reviewArguments.PhaseTimer = $PhaseTimer }
+  $review = & $reviewer @reviewArguments
+  $unit = $CapturedInput.Bundle.Metadata.ReviewUnit
+  if ($review -isnot [pscustomobject] -or $review -is [array] -or
+      -not [StringComparer]::Ordinal.Equals($review.ValidationState, 'current-invocation-reviewed-pair') -or
+      $review.ReviewUnitSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or $review.DescriptorSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+      -not [string]::Equals($review.ReviewUnitSha256, $unit.ReviewUnitSha256, [System.StringComparison]::Ordinal) -or
+      -not [string]::Equals($review.DescriptorSha256, $CapturedInput.Bundle.DescriptorSha256, [System.StringComparison]::Ordinal)) { throw 'current review does not bind the captured publication input' }
+  return $review
+}
+
+function Invoke-CrgCentralLanding {
+  param([object]$Operation, [object]$CapturedInput, [string]$Origin, [object]$Review,
+    [Diagnostics.Stopwatch]$PhaseTimer, [object]$ReviewedInput)
+  $runtime = $Operation.Runtime; $project = $Operation.ProjectContext
+  $writePhaseTiming = if ($null -ne $PhaseTimer) { Get-CrgPublicationCommand -Runtime $runtime -Module central-context -Name Write-CrgPhaseTiming }
+  $guard = $null; $retained = $false; $ownsGuard = [string]::Equals($Origin, 'paired-v1', [System.StringComparison]::Ordinal)
+  $publicationTimer = if ($null -ne $writePhaseTiming -and $ownsGuard) { [Diagnostics.Stopwatch]::new() }
   $openGuard = Get-CrgPublicationCommand -Runtime $runtime -Module central-guards -Name Open-CrgCentralGuardCustody
   $assertGuard = Get-CrgPublicationCommand -Runtime $runtime -Module central-guards -Name Assert-CrgCentralPublicationGuards
   $closeGuard = Get-CrgPublicationCommand -Runtime $runtime -Module central-guards -Name Close-CrgCentralGuardCustody
@@ -219,56 +284,24 @@ function Invoke-CrgCentralCandidateReview {
   $pointerBytes = $null
   if ([string]::Equals($Origin, 'paired-v1', [System.StringComparison]::Ordinal)) { $pointerBytes = $Operation.PointerBytes }
   $precedingHandoffBytes = $null
-  $candidateState = @{}
   if ([string]::Equals($Origin, 'first-attachment-v1', [System.StringComparison]::Ordinal) -and $null -ne $Operation.PSObject.Properties['CorrectionAnchor']) {
     $precedingHandoffBytes = $Operation.CorrectionAnchor.HandoffBytes
   }
   try {
-    if ($null -eq $WorktreeCandidate) {
-      if ($ownsGuard) { $guard = & $openGuard -ProjectContext $project -OperationLock $Operation.OperationLock -Origin $Origin }
-      else { $guard = $Operation.GuardCustody }
-      & $assertGuard -ProjectContext $project -OperationLock $Operation.OperationLock -CapturedInput $CapturedInput -Origin $Origin -GuardCustody $guard
-    }
-    Assert-CrgCentralCapturedState -Operation $Operation -CapturedInput $CapturedInput -Origin $Origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $precedingHandoffBytes -BeforeWorktreePublication:($null -ne $WorktreeCandidate)
-    $assertInstructions = Get-CrgPublicationCommand -Runtime $runtime -Module central-instructions -Name Assert-CrgCentralInstructionDiscovery
-    $null = & $assertInstructions -Operation $Operation -CapturedInput $CapturedInput -RequireWorkingBytes:([string]::Equals($Origin, 'first-attachment-v1', [System.StringComparison]::Ordinal))
-    if ($null -ne $publicationTimer) { & $writePhaseTiming -Timer $publicationTimer -Phase 'commit.preparation-publication-checks' }
-    if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase 'commit.preparation' }
-    Invoke-CrgCentralAuthorLint -Operation $Operation -CapturedInput $CapturedInput -Origin $Origin
-    if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase 'commit.lint' }
-    $reviewName = if ([string]::Equals($Origin, 'paired-v1', [System.StringComparison]::Ordinal)) { 'Invoke-CrgPairedReviewSession' } else { 'Invoke-CrgFirstAttachmentReviewSession' }
-    $reviewer = Get-CrgPublicationCommand -Runtime $runtime -Module paired-review-session -Name $reviewName
-    # This call owns reviewer children and validates current exits/artifacts.
-    # No parameter accepts a saved review result, receipt, or permission flag.
-    $reviewArguments = @{ Runtime = $runtime; CapturedInput = $CapturedInput; AuthoringAgent = $AuthoringAgent }
-    if ($null -ne $PhaseTimer) { $reviewArguments.PhaseTimer = $PhaseTimer }
-    $review = & $reviewer @reviewArguments
     $unit = $CapturedInput.Bundle.Metadata.ReviewUnit
-    if ($review -isnot [pscustomobject] -or $review -is [array] -or
-        -not [StringComparer]::Ordinal.Equals($review.ValidationState, 'current-invocation-reviewed-pair') -or
-        $review.ReviewUnitSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or $review.DescriptorSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
-        -not [string]::Equals($review.ReviewUnitSha256, $unit.ReviewUnitSha256, [System.StringComparison]::Ordinal) -or
-        -not [string]::Equals($review.DescriptorSha256, $CapturedInput.Bundle.DescriptorSha256, [System.StringComparison]::Ordinal)) { throw 'current review does not bind the captured publication input' }
     $message = $CapturedInput.Bundle.Buffers['COMMIT-MESSAGE.txt']
     if ($message -isnot [byte[]] -or
         -not [StringComparer]::Ordinal.Equals((Get-CrgPublicationDigest -Bytes $message), $unit.Fields['message-sha256'])) { throw 'captured publication message differs from the reviewed digest' }
-    if ($null -ne $WorktreeCandidate) {
-      if ($FeedbackOnly) {
-        return [pscustomobject]@{ Status = 'reviewed'; Verdict = 'PASS'; Runtime = $runtime.Id
-          ReviewUnitSha256 = $review.ReviewUnitSha256; DescriptorSha256 = $review.DescriptorSha256; ReviewOutput = $review.OutputRoot }
-      }
-      Assert-CrgCentralCapturedState -Operation $Operation -CapturedInput $CapturedInput -Origin $Origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -BeforeWorktreePublication
-      $guard = & $openGuard -ProjectContext $project -OperationLock $Operation.OperationLock -Origin $Origin
-      & $assertGuard -ProjectContext $project -OperationLock $Operation.OperationLock -CapturedInput $CapturedInput -Origin $Origin -GuardCustody $guard
-      $publish = Get-CrgPublicationCommand -Runtime $runtime -Module paired-worktree-objects -Name Publish-CrgPairedWorktreeObjects
-      $setProjection = Get-CrgPublicationCommand -Runtime $runtime -Module paired-worktree-publication -Name Set-CrgPairedWorktreeIndexProjection
-      $null = & $publish -Candidate $WorktreeCandidate -Operation $Operation -CapturedInput $CapturedInput
-      $null = & $setProjection -Operation $Operation -CapturedInput $CapturedInput
-      $candidateState.WorktreeCandidate = $WorktreeCandidate
-      $candidateState.WorktreeLanding = $true
-    }
+    if ($ownsGuard) { $guard = & $openGuard -ProjectContext $project -OperationLock $Operation.OperationLock -Origin $Origin }
+    else { $guard = $Operation.GuardCustody }
     & $assertGuard -ProjectContext $project -OperationLock $Operation.OperationLock -CapturedInput $CapturedInput -Origin $Origin -GuardCustody $guard
-    Assert-CrgCentralCapturedState -Operation $Operation -CapturedInput $CapturedInput -Origin $Origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $precedingHandoffBytes @candidateState
+    if ($ownsGuard) {
+      $setProjection = Get-CrgPublicationCommand -Runtime $runtime -Module paired-worktree-publication -Name Set-CrgPairedWorktreeIndexProjection
+      $null = & $setProjection -Operation $Operation -CapturedInput $CapturedInput
+    }
+    # The one index check of a landing. The result commits take their trees
+    # from the reviewed object IDs, so a later index change cannot alter them.
+    Assert-CrgCentralCapturedState -Operation $Operation -CapturedInput $CapturedInput -Origin $Origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $precedingHandoffBytes -WorktreeLanding:$ownsGuard
     # Retention requires the message even when initial attachment reuses both commits.
     $writeMessage = Get-CrgPublicationCommand -Runtime $runtime -Module central-context -Name Write-CrgCentralPrivateMessageBlob
     $messageOid = & $writeMessage -ProjectContext $project -Bytes $message
@@ -282,24 +315,26 @@ function Invoke-CrgCentralCandidateReview {
         $results[$domain] = $commit.Value.Oid
       }
     }
-    $receiptBytes = New-CrgCentralReceipt -Operation $Operation -CapturedInput $CapturedInput -Review $review -Results $results -Origin $Origin
+    $receiptBytes = New-CrgCentralReceipt -Operation $Operation -CapturedInput $CapturedInput -Review $Review -Results $results -Origin $Origin
     $retentionName = if ([string]::Equals($Origin, 'paired-v1', [System.StringComparison]::Ordinal)) { 'Write-CrgPairRetention' } else { 'Write-CrgFirstAttachmentRetention' }
     $retain = Get-CrgPublicationCommand -Runtime $runtime -Module paired-retention -Name $retentionName
-    $retentionArguments = @{ ProjectContext = $project; OperationLock = $Operation.OperationLock; ReceiptBytes = $receiptBytes; CapturedInput = $CapturedInput; ReviewAttempts = $review.ReviewAttempts }
+    $retentionArguments = @{ ProjectContext = $project; OperationLock = $Operation.OperationLock; ReceiptBytes = $receiptBytes; CapturedInput = $CapturedInput; ReviewAttempts = $Review.ReviewAttempts }
     if ([string]::Equals($Origin, 'first-attachment-v1', [System.StringComparison]::Ordinal)) { $retentionArguments.AttachmentBytes = $Operation.AttachmentBytes }
-    elseif ($null -ne $PhaseTimer) { $retentionArguments.PhaseTimer = $PhaseTimer }
+    else {
+      if ($null -ne $PhaseTimer) { $retentionArguments.PhaseTimer = $PhaseTimer }
+      if ($null -ne $ReviewedInput) { $retentionArguments.ReviewedInput = $ReviewedInput }
+    }
     if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase 'commit.result-preparation' }
     $record = & $retain @retentionArguments
     if ($ownsGuard -and $null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase 'commit.retention-revalidation' }
     $handoffName = if ([string]::Equals($Origin, 'paired-v1', [System.StringComparison]::Ordinal)) { 'New-CrgPairHandoffBytes' } else { 'New-CrgFirstAttachmentHandoffBytes' }
     $newHandoff = Get-CrgPublicationCommand -Runtime $runtime -Module paired-governance -Name $handoffName
     $handoffArguments = @{ ReceiptBytes = $receiptBytes; PublicObjectFormat = $project.Domains.public.ObjectFormat; PrivateObjectFormat = $project.Domains.private.ObjectFormat }
-    if ($null -ne $WorktreeCandidate) { $handoffArguments.WorktreeCandidate = $true }
     $handoff = & $newHandoff @handoffArguments
     if ($null -ne $precedingHandoffBytes) {
       $assertCorrection = Get-CrgPublicationCommand -Runtime $runtime -Module central-attachment -Name Assert-CrgCentralAttachmentCorrectionCandidate
       $null = & $assertCorrection -Operation $Operation -Anchor $Operation.CorrectionAnchor -RequireChanges
-      Assert-CrgCentralCapturedState -Operation $Operation -CapturedInput $CapturedInput -Origin $Origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $precedingHandoffBytes
+      Assert-CrgCentralCapturedState -Operation $Operation -CapturedInput $CapturedInput -Origin $Origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $precedingHandoffBytes -SkipIndexes
     }
     & $releaseReads -Owner $Operation.ReadOwner -Paths @((Join-Path $project.Domains.public.GitDir 'crg-handoff'))
     & $writeState -ProjectContext $project -OperationLock $Operation.OperationLock -Leaf crg-handoff -ExpectedBytes $precedingHandoffBytes -Bytes $handoff
@@ -311,7 +346,7 @@ function Invoke-CrgCentralCandidateReview {
     # Resume inspects actual refs and obtains a fresh review of retained input.
     if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase 'commit.handoff' }
     if ($null -ne $publicationTimer) { $publicationTimer.Restart() }
-    Assert-CrgCentralCapturedState -Operation $Operation -CapturedInput $CapturedInput -Origin $Origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $handoff @candidateState
+    Assert-CrgCentralCapturedState -Operation $Operation -CapturedInput $CapturedInput -Origin $Origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $handoff -SkipIndexes
     if ($null -ne $publicationTimer) { & $writePhaseTiming -Timer $publicationTimer -Phase 'commit.ref-movement-pre-checks' }
     $update = Get-CrgPublicationCommand -Runtime $runtime -Module paired-git-operation -Name Set-CrgPairedGitExpectedRef
     foreach ($domain in @('private', 'public')) {
@@ -321,14 +356,12 @@ function Invoke-CrgCentralCandidateReview {
       }
     }
     if ($null -ne $publicationTimer) { & $writePhaseTiming -Timer $publicationTimer -Phase 'commit.ref-movement-updates' }
-    Assert-CrgCentralCapturedState -Operation $Operation -CapturedInput $CapturedInput -Origin $Origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $handoff @candidateState
-    if ($null -ne $publicationTimer) { & $writePhaseTiming -Timer $publicationTimer -Phase 'commit.ref-movement-post-checks' }
     if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase 'commit.ref-movement' }
     if (-not [string]::Equals($record.Receipt.Fields['public-parent'], $record.Receipt.Fields['public-result'], [System.StringComparison]::Ordinal)) {
       $postCommit = Get-CrgPublicationCommand -Runtime $runtime -Module central-guards -Name Invoke-CrgCentralLfsPostCommit
-      $postCommitResult = & $postCommit -ProjectContext $project -OperationLock $Operation.OperationLock -GuardCustody $guard -ExpectedPublicOid $record.Receipt.Fields['public-result']
-      Assert-CrgCentralCapturedState -Operation $Operation -CapturedInput $CapturedInput -Origin $Origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $handoff -PostCommitResult $postCommitResult @candidateState
+      & $postCommit -ProjectContext $project -OperationLock $Operation.OperationLock -GuardCustody $guard -ExpectedPublicOid $record.Receipt.Fields['public-result']
     }
+    Assert-CrgCentralCapturedState -Operation $Operation -CapturedInput $CapturedInput -Origin $Origin -ExpectedRefs $expected -ExpectedPointerBytes $pointerBytes -ExpectedHandoffBytes $handoff -SkipIndexes
     if ([string]::Equals($Origin, 'first-attachment-v1', [System.StringComparison]::Ordinal)) {
       $installGuards = Get-CrgPublicationCommand -Runtime $runtime -Module central-guards -Name Install-CrgCentralGuards
       $syncInstructions = Get-CrgPublicationCommand -Runtime $runtime -Module central-instructions -Name Sync-CrgCentralInstructions
@@ -343,19 +376,116 @@ function Invoke-CrgCentralCandidateReview {
       & $releaseReads -Owner $Operation.ReadOwner -Paths @((Join-Path $project.Domains.public.GitDir 'crg-attachment'))
       & $writeState -ProjectContext $project -OperationLock $Operation.OperationLock -Leaf crg-attachment -Bytes $Operation.AttachmentBytes
     }
-    Assert-CrgCentralCapturedState -Operation $Operation -CapturedInput $CapturedInput -Origin $Origin -ExpectedRefs $expected -ExpectedPointerBytes $completed -ExpectedHandoffBytes $handoff @candidateState
+    Assert-CrgCentralCapturedState -Operation $Operation -CapturedInput $CapturedInput -Origin $Origin -ExpectedRefs $expected -ExpectedPointerBytes $completed -ExpectedHandoffBytes $handoff -SkipIndexes
     & $releaseReads -Owner $Operation.ReadOwner -Paths @((Join-Path $project.Domains.public.GitDir 'crg-handoff'))
     & $removeHandoff -ProjectContext $project -OperationLock $Operation.OperationLock -ExpectedBytes $handoff
-    Assert-CrgCentralCapturedState -Operation $Operation -CapturedInput $CapturedInput -Origin 'paired-v1' -ExpectedRefs $expected -ExpectedPointerBytes $completed @candidateState
+    Assert-CrgCentralCapturedState -Operation $Operation -CapturedInput $CapturedInput -Origin 'paired-v1' -ExpectedRefs $expected -ExpectedPointerBytes $completed -SkipIndexes
     if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase 'commit.finalization' }
     return [pscustomobject]@{ Status = 'completed'; Origin = $Origin; Runtime = $runtime.Id; ReceiptSha256 = $record.ReceiptSha256
-      PublicCommit = $results.public; PrivateCommit = $results.private; ReviewOutput = $review.OutputRoot }
+      PublicCommit = $results.public; PrivateCommit = $results.private; ReviewOutput = $Review.OutputRoot }
   } catch {
     $retained = Save-CrgUncertainCentralOperation -Operation $Operation -GuardCustody $guard -Failure $_.Exception
     throw
   } finally {
     if (-not $retained -and $ownsGuard -and $null -ne $guard) { & $closeGuard -GuardCustody $guard }
   }
+}
+
+# What keeps a landing out of the checkout ends by itself or with the author's
+# next command: another landing, a merge in progress, another branch checked out,
+# a landing that waits for Resume. A passed review costs more than the wait.
+function Open-CrgCentralLanding {
+  param([string]$TargetRepo, [object]$Context)
+  $open = Get-CrgPublicationCommand -Runtime $Context -Module paired-project-operation -Name Open-CrgPairedProjectOperation
+  $getIndex = Get-CrgPublicationCommand -Runtime $Context -Module central-context -Name Get-CrgCentralIndexTree
+  $isUncertain = & $getIndex.Module { Get-Command Test-CrgContextUncertainFailure -CommandType Function }
+  $waited = [Diagnostics.Stopwatch]::StartNew(); $shown = ''
+  while ($true) {
+    try { return & $open -TargetRepo $TargetRepo -Runtime $Context }
+    catch {
+      if (& $isUncertain -Failure $_.Exception) { throw }
+      $reason = $_.Exception.Message
+      if ($waited.Elapsed.TotalMinutes -ge 30) { throw [InvalidOperationException]::new("the review passed, but nothing landed, because the checkout refused the landing for 30 minutes: $reason", $_.Exception) }
+      if (-not [string]::Equals($reason, $shown, [StringComparison]::Ordinal)) { $shown = $reason; Write-Host "[central-publication] the review passed; the landing waits for up to 30 minutes: $reason" }
+    }
+    # Each attempt takes the project lock, for which every other operation waits,
+    # so attempts stay rare.
+    Start-Sleep -Seconds 15
+  }
+}
+
+# Another change can land while a review runs. A reviewed change that shares no
+# file with it is placed on the new branch tips and captured there like any other.
+# Both diffs must equal the reviewed ones byte for byte: they are what the review
+# passed. A shared file needs a new review, because no reviewer saw the result.
+function Get-CrgCentralLandingInput {
+  param([object]$Operation, [object]$Reviewed)
+  $project = $Operation.ProjectContext; $runtime = $Operation.Runtime
+  $fields = $Reviewed.Bundle.Metadata.ReviewUnit.Fields
+  if ([string]::Equals($Operation.PreviousReceipt.ReceiptSha256, $fields['previous-pair'], [StringComparison]::Ordinal) -and
+      [string]::Equals($project.Domains.public.Parent, $fields['public-parent'], [StringComparison]::Ordinal) -and
+      [string]::Equals($project.Domains.private.Parent, $fields['private-parent'], [StringComparison]::Ordinal)) { return $Reviewed }
+  $retention = Get-CrgPublicationCommand -Runtime $runtime -Module paired-retention -Name Read-CrgCompletedPairRetention
+  $git = {
+    param($Project, $Domain, $Arguments, $ExitCodes = @(0))
+    $result = Invoke-CrgRetentionGit -ProjectContext $Project -Domain $Domain -Maximum 67108864 -AllowedExitCodes $ExitCodes -Arguments $Arguments
+    [pscustomobject]@{ ExitCode = $result.ExitCode; Records = [Text.UTF8Encoding]::new($false, $true).GetString($result.Bytes).Split([char[]]@([char]0), [StringSplitOptions]::RemoveEmptyEntries) }
+  }
+  $shared = [Collections.Generic.SortedSet[string]]::new([StringComparer]::OrdinalIgnoreCase); $placed = @{}
+  foreach ($domain in @('public', 'private')) {
+    $base = $Reviewed.PreparationSources.governing.($domain + 'TreeOid')
+    $tip = $project.Domains[$domain].ParentTree; $tree = $Reviewed.Indexes[$domain].TreeOid
+    $landed, $changed = foreach ($side in @($tip, $tree)) {
+      $names = & $retention.Module $git $project $domain @('diff-tree', '-r', '--no-renames', '--name-only', '-z', $base, $side)
+      ,[Collections.Generic.HashSet[string]]::new([string[]]$names.Records, [StringComparer]::OrdinalIgnoreCase)
+    }
+    $landed.IntersectWith($changed)
+    $shared.UnionWith($landed)
+    if ($shared.Count -gt 0) { continue }
+    $merge = & $retention.Module $git $project $domain @('merge-tree', '--write-tree', '--no-messages', '-z', '-X', 'no-renames', ('--merge-base=' + $base), $tip, $tree) @(0, 1)
+    $placed[$domain] = $merge.Records[0]
+    # Without a shared file the merge refuses only a file of one side that is a
+    # folder of the other.
+    if ($merge.ExitCode -ne 0) { $shared.UnionWith($changed) }
+  }
+  if ($shared.Count -gt 0) {
+    $names = "'" + (($shared | Select-Object -First 5) -join "', '") + "'"
+    if ($shared.Count -gt 5) { $names += ' and other files' }
+    throw "nothing landed: another change that landed during the review also touches $names, so this change needs a new complete review"
+  }
+  $capture = Get-CrgPublicationCommand -Runtime $runtime -Module paired-preparation -Name Get-CrgCentralStagedReviewInput
+  $landing = & $capture -ProjectContext $project -OperationId $fields['operation-id'] -PreviousPairSha256 $Operation.PreviousReceipt.ReceiptSha256 -MessageBytes $Reviewed.Bundle.Buffers['COMMIT-MESSAGE.txt'] -TempParent $project.Domains.private.GitDir -MaximumBlobBytes 33554432 -PlacedTrees $placed
+  foreach ($name in @('public-diff-sha256', 'private-diff-sha256')) {
+    if (-not [string]::Equals($landing.Bundle.Metadata.ReviewUnit.Fields[$name], $fields[$name], [StringComparison]::Ordinal)) { throw "nothing landed: on the new branch tips this change differs from the reviewed one at '$name', so this change needs a new complete review" }
+  }
+  $assertInstructions = Get-CrgPublicationCommand -Runtime $runtime -Module central-instructions -Name Assert-CrgCentralInstructionDiscovery
+  $null = & $assertInstructions -Operation $Operation -CapturedInput $landing
+  Write-Host '[central-publication] another change landed during the review and shares no file with this one; this change lands on top of it'
+  return $landing
+}
+
+# The review runs without the project lock and without a held project file, so
+# the checkout stays usable. What lands is the captured content, not what the
+# checkout holds by then.
+function Invoke-CrgCentralReviewedLanding {
+  param([string]$TargetRepo, [object]$Context, [object]$CapturedInput, [string]$AuthoringAgent, [Diagnostics.Stopwatch]$PhaseTimer)
+  $close = Get-CrgPublicationCommand -Runtime $Context -Module paired-project-operation -Name Close-CrgPairedProjectOperation
+  $review = Invoke-CrgCentralReview -Runtime $Context -CapturedInput $CapturedInput -Origin paired-v1 -AuthoringAgent $AuthoringAgent -PhaseTimer $PhaseTimer
+  $operation = Open-CrgCentralLanding -TargetRepo $TargetRepo -Context $Context
+  $retained = $false
+  try {
+    $landing = Get-CrgCentralLandingInput -Operation $operation -Reviewed $CapturedInput
+    $arguments = @{ Operation = $operation; CapturedInput = $landing; Origin = 'paired-v1'; Review = $review; PhaseTimer = $PhaseTimer }
+    if (-not [object]::ReferenceEquals($landing, $CapturedInput)) { $arguments.ReviewedInput = $CapturedInput }
+    if ($null -ne $PhaseTimer) {
+      $writePhaseTiming = Get-CrgPublicationCommand -Runtime $Context -Module central-context -Name Write-CrgPhaseTiming
+      & $writePhaseTiming -Timer $PhaseTimer -Phase 'commit.landing-admission'
+    }
+    return Invoke-CrgCentralLanding @arguments
+  } catch {
+    $retained = Save-CrgUncertainCentralOperation -Operation $operation -Failure $_.Exception
+    throw
+  } finally { if (-not $retained) { & $close -Operation $operation } }
 }
 
 function Invoke-CrgCentralWorktreeReview {
@@ -396,7 +526,16 @@ function Invoke-CrgCentralWorktreeReview {
     if (-not $captured.HasChanges) { return [pscustomobject]@{ Status = 'no-change'; Runtime = $Context.Id } }
     if ($captured.Bundle.Buffers -isnot [Collections.IDictionary] -or $captured.Bundle.Buffers['COMMIT-MESSAGE.txt'] -isnot [byte[]] -or
         -not [Linq.Enumerable]::SequenceEqual([byte[]]$messageBytes, [byte[]]$captured.Bundle.Buffers['COMMIT-MESSAGE.txt'])) { throw 'worktree selection did not seal the requested message' }
-    return Invoke-CrgCentralCandidateReview -Operation $operation -CapturedInput $captured -Origin paired-v1 -AuthoringAgent $Request.AuthoringAgent -PhaseTimer $PhaseTimer -WorktreeCandidate $candidate -FeedbackOnly:$feedbackOnly
+    Assert-CrgCentralReviewStart -Operation $operation -CapturedInput $captured -Origin paired-v1 -PhaseTimer $PhaseTimer -FeedbackOnly:$feedbackOnly
+    if (-not $feedbackOnly) {
+      # The sealed objects are the reviewed content, and the candidate that owns
+      # them ends with this lock. A blocked review leaves them unreferenced in
+      # the project's object databases, as staging does.
+      $publish = Get-CrgPublicationCommand -Runtime $operation.Runtime -Module paired-worktree-objects -Name Publish-CrgPairedWorktreeObjects
+      $assertProjection = Get-CrgPublicationCommand -Runtime $operation.Runtime -Module paired-worktree-publication -Name Assert-CrgPairedWorktreeIndexProjection
+      $null = & $publish -Candidate $candidate -Operation $operation -CapturedInput $captured
+      $null = & $assertProjection -Operation $operation -CapturedInput $captured -BeforeReview
+    }
   } catch {
     $retained = Save-CrgUncertainCentralOperation -Operation $operation -Failure $_.Exception
     if ($retained -and $null -ne $candidate) { $_.Exception.Data['CrgPairedWorktreeCandidate'] = $candidate }
@@ -414,6 +553,11 @@ function Invoke-CrgCentralWorktreeReview {
       & $close -Operation $operation
     }
   }
+  $arguments = @{ CapturedInput = $captured; AuthoringAgent = $Request.AuthoringAgent; PhaseTimer = $PhaseTimer }
+  if (-not $feedbackOnly) { return Invoke-CrgCentralReviewedLanding -TargetRepo $TargetRepo -Context $Context @arguments }
+  $review = Invoke-CrgCentralReview -Runtime $Context -Origin paired-v1 @arguments
+  return [pscustomobject]@{ Status = 'reviewed'; Verdict = 'PASS'; Runtime = $Context.Id
+    ReviewUnitSha256 = $review.ReviewUnitSha256; DescriptorSha256 = $review.DescriptorSha256; ReviewOutput = $review.OutputRoot }
 }
 
 function Invoke-CrgCentralCommit {
@@ -439,11 +583,12 @@ function Invoke-CrgCentralCommit {
       if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase 'commit.preparation' }
       return [pscustomobject]@{ Status = 'no-change'; Runtime = $Context.Id }
     }
-    return Invoke-CrgCentralCapturedPublication -Operation $operation -CapturedInput $input -Origin paired-v1 -AuthoringAgent $AuthoringAgent -PhaseTimer $PhaseTimer
+    Assert-CrgCentralReviewStart -Operation $operation -CapturedInput $input -Origin paired-v1 -PhaseTimer $PhaseTimer
   } catch {
     $retained = Save-CrgUncertainCentralOperation -Operation $operation -Failure $_.Exception
     throw
   } finally { if (-not $retained) { & $close -Operation $operation } }
+  return Invoke-CrgCentralReviewedLanding -TargetRepo $TargetRepo -Context $Context -CapturedInput $input -AuthoringAgent $AuthoringAgent -PhaseTimer $PhaseTimer
 }
 
 function Invoke-CrgCentralAttach {
@@ -459,7 +604,10 @@ function Invoke-CrgCentralAttach {
   $retained = $false
   try {
     $operation = & $open @parameters
-    $result = Invoke-CrgCentralCapturedPublication -Operation $operation -CapturedInput $operation.CapturedInput -Origin first-attachment-v1 -AuthoringAgent $AuthoringAgent
+    $candidate = @{ CapturedInput = $operation.CapturedInput; Origin = 'first-attachment-v1' }
+    Assert-CrgCentralReviewStart -Operation $operation @candidate
+    $review = Invoke-CrgCentralReview -Runtime $operation.Runtime -AuthoringAgent $AuthoringAgent @candidate
+    $result = Invoke-CrgCentralLanding -Operation $operation -Review $review @candidate
     $cleanup = Get-CrgPublicationCommand -Runtime $operation.Runtime -Module central-attachment -Name Remove-CrgCentralAttachmentProposal
     $null = & $cleanup -Operation $operation
     return $result
@@ -511,4 +659,4 @@ function Invoke-CrgCentralPendingAttachmentStage {
   if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase 'stage.finalization' }
 }
 
-Export-ModuleMember -Function Invoke-CrgCentralCommit, Invoke-CrgCentralCapturedPublication, Invoke-CrgCentralAttach, Invoke-CrgCentralPendingAttachmentStage, Invoke-CrgCentralWorktreeReview
+Export-ModuleMember -Function Invoke-CrgCentralCommit, Invoke-CrgCentralAttach, Invoke-CrgCentralPendingAttachmentStage, Invoke-CrgCentralWorktreeReview

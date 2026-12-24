@@ -82,7 +82,7 @@ function Get-CrgCentralStagedReviewInput {
     [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][byte[]]$MessageBytes,
     [Parameter(Mandatory = $true)][string]$TempParent,
     [Parameter(Mandatory = $true)][ValidateRange(1, 2147483647)][int]$MaximumBlobBytes,
-    [Diagnostics.Stopwatch]$PreparationTimer, [object]$WorktreeCandidate)
+    [Diagnostics.Stopwatch]$PreparationTimer, [object]$WorktreeCandidate, [System.Collections.IDictionary]$PlacedTrees)
   if ($OperationId -cnotmatch '\A[0-9a-f]{32}\z' -or $PreviousPairSha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 'paired preparation requires canonical operation and preceding-pair identities' }
   Assert-CrgPairedMessageBytes -Bytes $MessageBytes
   if ($null -eq $ProjectContext -or $ProjectContext.Schema -ne 1 -or
@@ -149,6 +149,12 @@ function Get-CrgCentralStagedReviewInput {
           -not [StringComparer]::Ordinal.Equals($sealed.ObjectFormat, $source.ObjectFormat)) { throw "worktree $domain object source differs from the admitted parent" }
       $indexes[$domain] = [pscustomobject]@{ Domain = $domain; IndexPath = $sealed.IndexPath; IndexSha256 = $sealed.IndexSha256
         TreeOid = $sealed.Tree; TreeBytes = $null; ValidationState = 'worktree-index-identity'; ReadyForReview = $false }
+      continue
+    }
+    if ($null -ne $PlacedTrees) {
+      # A reviewed change placed on a branch that moved exists only as trees.
+      $indexes[$domain] = [pscustomobject]@{ Domain = $domain; IndexPath = $ProjectContext.Domains[$domain].IndexPath
+        TreeOid = $PlacedTrees[$domain]; TreeBytes = $null; ValidationState = 'copied-index-identity'; ReadyForReview = $false }
       continue
     }
     $indexes[$domain] = & $centralModule {

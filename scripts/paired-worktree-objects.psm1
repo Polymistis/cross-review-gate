@@ -1,5 +1,6 @@
-# The publication coordinator owns the current PASS. This module can install
-# immutable objects from its still-held candidate before the durable handoff.
+# Installs the immutable objects of a candidate that the publication
+# coordinator still holds. The objects stay unreferenced until a landing, which
+# needs the current PASS.
 
 function Open-CrgWorktreeFanout {
   param($Parent, [string]$Leaf, $Pins)
@@ -60,7 +61,9 @@ function Test-CrgExistingWorktreeObject {
       if ($errorCode -eq 2) { return $false }
       throw "existing object '$Leaf' could not be inspected (Win32 error $errorCode)"
     }
-    if (-not [CrgAttributeNeutral.NativeV1]::IsOrdinarySingleLinkFile($old)) { throw "existing object '$Leaf' has an unsafe file identity" }
+    # A stored object can have several names: a local clone, and Git LFS with a
+    # local remote, link the file instead of copying it. The content decides.
+    if (-not [CrgAttributeNeutral.NativeV1]::IsOrdinaryFile($old)) { throw "existing object '$Leaf' is a link or not an ordinary file" }
     if ($Media) {
       $actual = & $Digest -Record @{ Handle = $old }
       if ($actual.Length -ne $Source.Length -or -not [StringComparer]::Ordinal.Equals($actual.Sha256, $Source.Sha256)) {

@@ -1,6 +1,21 @@
 # Live reviewer dispatch dependency. Publication remains the operation owner's
 # responsibility; saved results or caller-constructed data never grant passage.
 
+# The review providers: $true switches a provider on, $false off. A provider
+# that is off replaces no other one, can still be the author of a change, and
+# reviews nothing but changes to this module, which Codex and Claude always
+# review: no table can then lock out the change that corrects it. The table is
+# part of the release and not a setting of a project, so that a session cannot
+# switch off its own reviewer.
+# Gemini 4 Neon is off (operator decision 2026-12-23): on recorded changes with
+# known defects its reviews took several times as long as those of the other
+# two and named fewer of the defects.
+$CrgReviewProviders = [ordered]@{
+  codex  = $true
+  claude = $true
+  gemini = $false
+}
+
 function Get-CrgPairedSessionCommand {
   param([object]$Runtime, [string]$Module, [string]$Name)
   $relative = 'scripts/' + $Module + '.psm1'
@@ -27,7 +42,18 @@ function Get-CrgPairedSessionPolicy {
   if (-not [System.Linq.Enumerable]::Contains([string[]]@('codex', 'claude', 'gemini'), [string]$AuthoringAgent, [StringComparer]::Ordinal)) { throw 'paired dispatch requires the canonical authoring agent, not a reviewer override' }
   if ([string]$OperationId -cnotmatch '\A[0-9a-f]{32}\z') { throw 'paired dispatch requires the captured operation id' }
   $protectedChange = $false
+  $changedLines = 0
   foreach ($domain in @('public', 'private')) {
+    # The size is the added plus the removed lines, from the summary line that
+    # ends Git's stat; Git does not translate that line. An unchanged domain
+    # has an empty stat, and a binary file counts no lines.
+    $stat = $CapturedInput.Bundle.Buffers[$domain + '.stat']
+    if ($stat -isnot [byte[]]) { throw 'paired dispatch lacks the captured per-domain change size' }
+    if ($stat.Length -ne 0) {
+      $summary = [regex]::Match([Text.Encoding]::ASCII.GetString($stat), '(?:\A|\n) [0-9]+ files? changed(?:, ([0-9]+) insertions?\(\+\))?(?:, ([0-9]+) deletions?\(-\))?\n\z')
+      if (-not $summary.Success) { throw 'paired dispatch cannot read the size of the captured change' }
+      $changedLines += [int]$summary.Groups[1].Value + [int]$summary.Groups[2].Value
+    }
     $bytes = $CapturedInput.Bundle.Buffers[$domain + '.name-status']
     if ($bytes -isnot [byte[]]) { throw 'paired dispatch lacks captured per-domain change names' }
     $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
@@ -39,27 +65,46 @@ function Get-CrgPairedSessionPolicy {
       }
       foreach ($path in $columns[1..($columns.Count - 1)]) {
         # A change to code that decides which providers review must itself
-        # pass both providers, or a single provider could approve a change to
-        # its own scheduling: this module, which schedules the legs of a
+        # pass Codex and Claude, or a single provider could approve a change
+        # to its own scheduling: this module, which schedules the legs of a
         # launcher review. Both rename endpoints participate; unrelated
         # filenames are not heuristics.
         if ([string]::Equals($path, 'scripts/paired-review-session.psm1', [StringComparison]::Ordinal)) { $protectedChange = $true }
       }
     }
   }
-  # The gate draws the operation id at random for each new operation, so a
-  # session does not set its reviewer, and a resumed operation
-  # keeps its id, so Invoke-CrgCentralResume derives the recorded schedule
-  # again. A stored turn that flips on every run was not built (2026-12-07):
-  # the authoring session can rewrite a file in the project's private Git
-  # directory, and resume would need the turn recorded with the receipt.
-  $order = [string[]]@('codex', 'claude', 'gemini')
-  $turn = [Convert]::ToInt32($OperationId.Substring(31, 1), 16) % 2
-  [string[]]$providers = if ($protectedChange) { @('codex', 'claude') } else { @($order[([Array]::IndexOf($order, $AuthoringAgent) + 1 + $turn) % 3]) }
-  $legs = for ($i = 0; $i -lt $providers.Count; $i++) {
-    [pscustomobject]@{ Leg = ($i + 1); PreferredProvider = $providers[$i]; RequiredPassCount = 1 }
+  $large = $changedLines -gt 400
+  [string[]]$providers = @('codex', 'claude')
+  if (-not $protectedChange) {
+    $enabled = [string[]]@($CrgReviewProviders.Keys | Where-Object { $CrgReviewProviders[$_] })
+    if ($enabled.Count -eq 0) { throw 'no review provider is switched on ($CrgReviewProviders in scripts/paired-review-session.psm1)' }
+    # Another provider than the author's is preferred and not required: with no
+    # other one on, the author's own reviews the change (operator decision
+    # 2026-12-23), as after exhaustion.
+    $reviewers = [string[]]@($enabled | Where-Object { -not [string]::Equals($_, $AuthoringAgent, [StringComparison]::Ordinal) })
+    if ($reviewers.Count -eq 0) { $reviewers = $enabled }
+    # The gate draws the operation id at random for each new operation, so a
+    # session does not set its reviewer, and a resumed operation keeps its id,
+    # so Invoke-CrgCentralResume derives the recorded schedule again. A stored
+    # turn that flips on every run was not built (2026-12-07): the authoring
+    # session can rewrite a file in the project's private Git directory, and
+    # resume would need the turn recorded with the receipt.
+    $provider = $reviewers[[Convert]::ToInt32($OperationId.Substring(31, 1), 16) % $reviewers.Count]
+    # One review of a large change misses too many defects. Two reviews, each
+    # with its own closing question, find more than two with the same one. The
+    # receipt reader refuses Gemini in a receipt of two legs, so another enabled
+    # provider takes both; without one, Gemini reviews the change once.
+    $isGemini = [string]::Equals($provider, 'gemini', [StringComparison]::Ordinal)
+    if ($large -and $isGemini -and $reviewers.Count -gt 1) { $provider = $reviewers[0]; $isGemini = $false }
+    $providers = if ($large -and -not $isGemini) { @($provider, $provider) } else { @($provider) }
   }
-  return [pscustomobject]@{ Legs = @($legs); CodexEffort = 'high'; MaximumAttempts = 2 }
+  [string[]]$questions = if ($providers.Count -eq 1) { @('results') } else { @('state', 'results') }
+  $legs = for ($i = 0; $i -lt $providers.Count; $i++) {
+    [pscustomobject]@{ Leg = ($i + 1); PreferredProvider = $providers[$i]; RequiredPassCount = 1; Question = $questions[$i] }
+  }
+  # By the provider that runs, so a replacement after exhaustion has its own.
+  $efforts = @{ codex = 'high'; claude = $(if ($large) { 'xhigh' } else { 'high' }); gemini = 'xhigh' }
+  return [pscustomobject]@{ Legs = @($legs); Efforts = $efforts; MaximumAttempts = 2 }
 }
 
 function Get-CrgPairedSessionEnvironment {
@@ -199,6 +244,19 @@ function Read-CrgPairedSessionFile {
   }
 }
 
+# Quiescent stays false when the end of the reviewer and its descendants cannot
+# be confirmed; what they still use must then not be released.
+function Stop-CrgPairedReviewLeg {
+  param([object]$Review, [System.Collections.IDictionary]$Commands)
+  if ($null -eq $Review.Process) { return }
+  try {
+    $stopped = @(& $Commands['Stop-CrgPairedReviewProcess'] -Session $Review.Process -TimeoutMilliseconds 10000)
+    if ($stopped.Count -ne 1 -or -not $stopped[0].Quiescent) { return }
+    $closed = @(& $Commands['Close-CrgPairedReviewProcess'] -Session $Review.Process)
+    if ($closed.Count -eq 1 -and $closed[0].Closed -and $closed[0].Quiescent -and $null -eq $closed[0].Error) { $Review.Process = $null; $Review.Quiescent = $true }
+  } catch { }
+}
+
 function Invoke-CrgPairedReviewSessionCore {
   [CmdletBinding()]
   param([Parameter(Mandatory = $true)][object]$Runtime,
@@ -233,18 +291,16 @@ function Invoke-CrgPairedReviewSessionCore {
       $commands[$name] = Get-CrgPairedSessionCommand -Runtime $Runtime -Module $item.Module -Name $selectedName
     }
   }
-  foreach ($relative in @('scripts/codex/auto-review.ps1', 'scripts/claude/auto-review.ps1', 'scripts/gemini/auto-review.ps1', 'scripts/gemini/search-mcp.ps1', 'scripts/gemini/path-jail-hook.ps1', 'scripts/codex/review-prompt-template.md', 'scripts/review-liveness.psm1', 'scripts/review-common.ps1')) {
+  foreach ($relative in @('scripts/codex/auto-review.ps1', 'scripts/claude/auto-review.ps1', 'scripts/gemini/auto-review.ps1', 'scripts/gemini/search-mcp.ps1', 'scripts/codex/review-prompt-template.md', 'scripts/review-liveness.psm1', 'scripts/review-common.ps1')) {
     if ($relative -cnotin @($Runtime.Payloads.Keys) -or $Runtime.Payloads[$relative].Bytes -isnot [byte[]] -or
         -not [string]::Equals($Runtime.Payloads[$relative].Path, (Join-Path $Runtime.Root $relative.Replace('/', '\')), [StringComparison]::Ordinal)) {
       throw 'paired dispatch lacks an exact retained provider or template payload'
     }
   }
   $template = $Runtime.Payloads['scripts/codex/review-prompt-template.md'].Bytes
-  $output = $null; $snapshot = $null; $process = $null; $allQuiescent = $true; $failed = $false
+  $output = $null; $snapshot = $null; $reviews = @(); $allQuiescent = $true; $failed = $false; $dispatchError = $null
   $readers = New-Object 'System.Collections.Generic.List[object]'
   $transcripts = New-Object 'System.Collections.Generic.List[object]'
-  $attemptRecords = New-Object 'System.Collections.Generic.List[object]'
-  $passedVerdicts = New-Object 'System.Collections.Generic.List[object]'
   try {
     # Full materialization validation precedes policy classification or launch;
     # ignore mutable caller metadata when deriving the live artifact pins.
@@ -264,57 +320,82 @@ function Invoke-CrgPairedReviewSessionCore {
     $engine = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -ceq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' })
     Write-Host '[paired-review] reviewing captured software and private governance...'
     if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase 'commit.review-preparation' }
-    foreach ($leg in $policy.Legs) {
-      $backend = $leg.PreferredProvider
-      for ($attemptNumber = 1; $attemptNumber -le $policy.MaximumAttempts; $attemptNumber++) {
+    # The legs run side by side, and each ends by itself: whatever ends one is
+    # kept as its Failure while the others go on, so that the author receives
+    # the findings of the whole round at once. Process is set from the launch
+    # to the confirmed close; a session that is stopped leaves it set, and the
+    # finally below then ends the reviewers. Quiescent is false from before the
+    # launch: a session stopped inside the launch leaves a reviewer that runs
+    # and no Process to end it with.
+    $reviews = @(foreach ($leg in $policy.Legs) {
+      [pscustomobject]@{ Leg = $leg; Backend = $leg.PreferredProvider; AttemptNumber = 1; Attempt = $null; Transcript = $null
+        Process = $null; Quiescent = $true; Drain = $null; Timer = $null; Failure = $null; Passed = $null
+        Records = (New-Object 'System.Collections.Generic.List[object]') }
+    })
+    $running = New-Object 'System.Collections.Generic.Queue[object]'
+    foreach ($review in $reviews) { $running.Enqueue($review) }
+    while ($running.Count -ne 0) {
+      $review = $running.Dequeue()
+      try {
+        $leg = $review.Leg; $backend = $review.Backend; $attemptNumber = $review.AttemptNumber
         $attemptTiming = if ($null -ne $writePhaseTiming) { "leg=$($leg.Leg) attempt=$attemptNumber provider=$backend" }
-        & $commands['Assert-CrgPairedInputSnapshot'] -Snapshot $snapshot
-        $attempt = New-CrgPairedSessionAttempt -Runtime $Runtime -Output $output -Leg $leg.Leg -Attempt $attemptNumber
-        $errorCode = 0
-        $handle = [CrgAttributeNeutral.NativeV1]::CreateOwnedFileRelative($attempt.Handle, 'transcript.log', [ref]$errorCode)
-        if ($null -eq $handle -or $handle.IsInvalid -or -not [CrgAttributeNeutral.NativeV1]::IsOrdinarySingleLinkFile($handle)) {
-          if ($null -ne $handle) { $handle.Dispose() }
-          throw "paired transcript create-new custody failed (Win32 error $errorCode)"
-        }
-        try { $transcript = [IO.FileStream]::new($handle, [IO.FileAccess]::ReadWrite) }
-        catch { $handle.Dispose(); throw }
-        $transcripts.Add($transcript)
-        $arguments = @('-NoProfile', '-NonInteractive', '-File', $Runtime.Payloads['scripts/' + $backend + '/auto-review.ps1'].Path,
-          '-PreparedPairPath', $snapshot.PreparedPairPath, '-PreparedPairSha256', $snapshot.PreparedPairSha256,
-          '-PreparedPublicTreeSha256', $snapshot.PublicTreeSha256, '-PreparedPrivateTreeSha256', $snapshot.PrivateTreeSha256,
-          '-OutDir', $attempt.Path, '-PreparedOrigin', $Origin)
-        if ($backend -ceq 'codex') { $arguments += @('-ReviewPasses', [string]$leg.RequiredPassCount, '-ReasoningEffort', $policy.CodexEffort) }
-        $allQuiescent = $false
-        try {
-          $process = & $commands['Start-CrgPairedReviewProcess'] -ApplicationName $engine -Arguments $arguments -WorkingDirectory $snapshot.Root -EnvironmentEntries $environmentEntries -TranscriptStream $transcript
-        } catch {
-          $failure = $_.Exception
-          while ($null -ne $failure -and -not $failure.Data.Contains('CrgPairedProcessSession')) { $failure = $failure.InnerException }
-          if ($null -ne $failure) { $process = $failure.Data['CrgPairedProcessSession'] }
-          else { $allQuiescent = $true }
-          throw
-        }
-        if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase "commit.reviewer-startup $attemptTiming" }
-        $rootExitedWithDescendants = $false
-        do {
-          $observations = @(& $commands['Wait-CrgPairedReviewProcess'] -Session $process -TimeoutMilliseconds 10000)
-          if ($observations.Count -ne 1 -or ($null -ne $observations[0].Error -and $observations[0].Error -cne 'drain-timeout')) { throw 'paired review process observation failed' }
-          $observation = $observations[0]
-          if ($observation.ExitObserved -and -not $observation.Quiescent) {
-            # Root exit ends review execution, not ownership of descendants.
-            # One further bounded wait grants drain time before owned cleanup.
-            if ($rootExitedWithDescendants) { throw 'paired reviewer host exited but descendants did not drain within the additional 10-second interval; owned termination is required' }
-            $rootExitedWithDescendants = $true
-            Write-Host '[paired-review] reviewer host exited; waiting up to 10 seconds for descendant drain.'
+        if ($null -eq $review.Process) {
+          $review.Timer = [Diagnostics.Stopwatch]::StartNew()
+          & $commands['Assert-CrgPairedInputSnapshot'] -Snapshot $snapshot
+          $review.Attempt = New-CrgPairedSessionAttempt -Runtime $Runtime -Output $output -Leg $leg.Leg -Attempt $attemptNumber
+          $errorCode = 0
+          $handle = [CrgAttributeNeutral.NativeV1]::CreateOwnedFileRelative($review.Attempt.Handle, 'transcript.log', [ref]$errorCode)
+          if ($null -eq $handle -or $handle.IsInvalid -or -not [CrgAttributeNeutral.NativeV1]::IsOrdinarySingleLinkFile($handle)) {
+            if ($null -ne $handle) { $handle.Dispose() }
+            throw "paired transcript create-new custody failed (Win32 error $errorCode)"
           }
-        } while (-not $observation.Quiescent)
-        $observations = @(& $commands['Complete-CrgPairedReviewProcess'] -Session $process -TimeoutMilliseconds 0)
+          try { $review.Transcript = [IO.FileStream]::new($handle, [IO.FileAccess]::ReadWrite) }
+          catch { $handle.Dispose(); throw }
+          $transcripts.Add($review.Transcript)
+          $arguments = @('-NoProfile', '-NonInteractive', '-File', $Runtime.Payloads['scripts/' + $backend + '/auto-review.ps1'].Path,
+            '-PreparedPairPath', $snapshot.PreparedPairPath, '-PreparedPairSha256', $snapshot.PreparedPairSha256,
+            '-PreparedPublicTreeSha256', $snapshot.PublicTreeSha256, '-PreparedPrivateTreeSha256', $snapshot.PrivateTreeSha256,
+            '-OutDir', $review.Attempt.Path, '-PreparedOrigin', $Origin, '-ReasoningEffort', $policy.Efforts[$backend], '-Question', $leg.Question)
+          if ($backend -ceq 'codex') { $arguments += @('-ReviewPasses', [string]$leg.RequiredPassCount) }
+          $review.Quiescent = $false
+          try {
+            $review.Process = & $commands['Start-CrgPairedReviewProcess'] -ApplicationName $engine -Arguments $arguments -WorkingDirectory $snapshot.Root -EnvironmentEntries $environmentEntries -TranscriptStream $review.Transcript
+          } catch {
+            $failure = $_.Exception
+            while ($null -ne $failure -and -not $failure.Data.Contains('CrgPairedProcessSession')) { $failure = $failure.InnerException }
+            if ($null -ne $failure) { $review.Process = $failure.Data['CrgPairedProcessSession'] }
+            else { $review.Quiescent = $true }
+            throw
+          }
+          $review.Drain = $null
+          if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $review.Timer -Phase "commit.reviewer-startup $attemptTiming" }
+          $running.Enqueue($review)
+          continue
+        }
+        # A short wait, so that the end of one review is seen while another
+        # one is still running.
+        $observations = @(& $commands['Wait-CrgPairedReviewProcess'] -Session $review.Process -TimeoutMilliseconds 500)
+        if ($observations.Count -ne 1 -or ($null -ne $observations[0].Error -and $observations[0].Error -cne 'drain-timeout')) { throw 'paired review process observation failed' }
+        if (-not $observations[0].Quiescent) {
+          if ($observations[0].ExitObserved) {
+            # Root exit ends review execution, not ownership of descendants.
+            # A bounded interval grants drain time before owned cleanup.
+            if ($null -eq $review.Drain) {
+              $review.Drain = [Diagnostics.Stopwatch]::StartNew()
+              Write-Host '[paired-review] reviewer host exited; waiting up to 10 seconds for descendant drain.'
+            } elseif ($review.Drain.ElapsedMilliseconds -ge 10000) { throw 'paired reviewer host exited but descendants did not drain within the additional 10-second interval; owned termination is required' }
+          }
+          $running.Enqueue($review)
+          continue
+        }
+        $observations = @(& $commands['Complete-CrgPairedReviewProcess'] -Session $review.Process -TimeoutMilliseconds 0)
         if ($observations.Count -ne 1) { throw 'paired review completion returned an invalid observation count' }
         $observation = $observations[0]
         if (-not $observation.ProcessCreated -or -not $observation.ExitObserved -or $observation.ActiveProcesses -ne 0 -or
             -not $observation.Quiescent -or -not $observation.Closed -or $null -ne $observation.Error) { throw 'paired review completion did not establish actual root exit and complete descendant drain' }
-        $allQuiescent = $true; $process = $null
-        if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase "commit.reviewer-execution $attemptTiming" }
+        $review.Process = $null; $review.Quiescent = $true
+        $attempt = $review.Attempt; $transcript = $review.Transcript
+        if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $review.Timer -Phase "commit.reviewer-execution $attemptTiming" }
         & $commands['Assert-CrgPairedInputSnapshot'] -Snapshot $snapshot
         $transcript.Flush($true)
         if ($transcript.Length -gt 67108864) { throw 'paired wrapper transcript exceeds the acquisition bound' }
@@ -341,14 +422,14 @@ function Invoke-CrgPairedReviewSessionCore {
         if ($observation.ExitCode -eq 0) {
           if ($verdicts.Count -ne 1 -or $exhaustions.Count -ne 0) { throw 'paired success requires one current verdict and no exhaustion sidecar' }
           $successful = & $commands['Read-CrgSuccessfulPairArtifactBytes'] -Bytes $verdictBytes @pins -ExpectedBackend $backend -ScheduledPassCount $leg.RequiredPassCount
-          if ([string]::Equals($backend, 'codex', [StringComparison]::Ordinal) -and -not [string]::Equals($successful.Effort, $policy.CodexEffort, [StringComparison]::Ordinal)) { throw 'paired successful effort differs from the scheduled effort' }
-          # The notice printed once every leg has passed needs only the
+          if ([string]::Equals($backend, 'codex', [StringComparison]::Ordinal) -and -not [string]::Equals($successful.Effort, $policy.Efforts[$backend], [StringComparison]::Ordinal)) { throw 'paired successful effort differs from the scheduled effort' }
+          # The notice printed once every leg has ended needs only the
           # finding lines, so the decoded verdict is not kept for it. Taking
           # them is display work: a failure is reported with that notice and
           # never fails the review.
           $findingLines = $null; $findingError = ''
           try { $findingLines = @(& $commands['Get-CrgPairNonBlockingFindingLines'] -VerdictText $successful.VerdictText) } catch { $findingError = $_.Exception.Message }
-          $passedVerdicts.Add([pscustomobject]@{ Provider = $backend; Directory = $attempt.Path; Leaf = $verdicts[0]; FindingLines = $findingLines; FindingError = $findingError })
+          $review.Passed = [pscustomobject]@{ Provider = $backend; Directory = $attempt.Path; Leaf = $verdicts[0]; FindingLines = $findingLines; FindingError = $findingError }
         } else {
           if ($attemptNumber -ge $policy.MaximumAttempts -or $exhaustions.Count -ne 1) { throw 'paired exhausted attempt cannot satisfy this review leg' }
           if ($backend -ceq 'codex' -and $verdicts.Count -ne 1) { throw 'paired Codex exhaustion is missing the producer-required forensic verdict' }
@@ -360,53 +441,61 @@ function Invoke-CrgPairedReviewSessionCore {
           $exhaustion = & $commands['Read-CrgPairExhaustionBytes'] -Bytes $exhaustionBytes @pins -ExpectedBackend $backend -ScheduledPassCount $leg.RequiredPassCount
           $exhaustionDigest = $exhaustion.ExhaustionSha256
         }
-        $attemptRecords.Add([pscustomobject]@{
+        $review.Records.Add([pscustomobject]@{
           Leg = $leg.Leg; Attempt = $attemptNumber; ActualProvider = $backend; ScheduledPassCount = $leg.RequiredPassCount
           ObservedExit = [int]$observation.ExitCode; TranscriptSha256 = (Get-CrgPairedSessionDigest -Bytes $transcriptBytes)
           VerdictSha256 = $verdictDigest; ExhaustionSha256 = $exhaustionDigest; Directory = $attempt.Path
           VerdictFileName = if ($verdicts.Count -eq 1) { $verdicts[0] } else { $null }
           TranscriptBytes = $transcriptBytes; VerdictBytes = $verdictBytes; ExhaustionBytes = $exhaustionBytes
         })
-        if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $PhaseTimer -Phase "commit.reviewer-evidence $attemptTiming" }
-        if ($observation.ExitCode -eq 0) { break }
+        if ($null -ne $writePhaseTiming) { & $writePhaseTiming -Timer $review.Timer -Phase "commit.reviewer-evidence $attemptTiming" }
+        if ($observation.ExitCode -eq 0) { continue }
         # Reached for Codex and Claude alone: the Gemini host reports no
         # exhaustion, and the exhaustion reader above refuses that backend.
-        $backend = if ($backend -ceq 'claude') { 'codex' } else { 'claude' }
+        $other = if ($backend -ceq 'claude') { 'codex' } else { 'claude' }
+        if (-not $CrgReviewProviders[$other]) { throw "$backend has reached its usage limit and $other is switched off" }
+        $review.Backend = $other
+        $review.AttemptNumber++
+        $running.Enqueue($review)
+      } catch {
+        $review.Failure = $_.Exception
+        Stop-CrgPairedReviewLeg -Review $review -Commands $commands
       }
     }
-    Write-Host '[paired-review] captured-pair review PASS - covers this source diff only, not target execution or deployment readiness; publication guards remain required.'
+    # The reviews have clocks of their own; the next phase starts here.
+    if ($null -ne $PhaseTimer) { $PhaseTimer.Restart() }
+    $failures = @($reviews | Where-Object { $null -ne $_.Failure })
+    if ($failures.Count -eq 0) { Write-Host '[paired-review] captured-pair review PASS - covers this source diff only, not target execution or deployment readiness; publication guards remain required.' }
     # Console projection for the submitting session only. The review outcome is
     # already decided, so a print failure is reported on stderr, in a guard of
     # its own (Write-Warning throws under $WarningPreference = 'Stop'), and
-    # never fails the PASS; $null keeps stray pipeline output out of this
+    # never changes the outcome; $null keeps stray pipeline output out of this
     # function's result. The reminder and each verdict have their own block so
     # one failed print cannot suppress the others.
-    foreach ($passed in $passedVerdicts) {
+    foreach ($passed in @($reviews | Where-Object { $null -ne $_.Passed } | ForEach-Object { $_.Passed })) {
       try {
         Write-Host "[paired-review] $($passed.Provider) verdict: $(Join-Path $passed.Directory $passed.Leaf)"
         if ($null -eq $passed.FindingLines) { throw $passed.FindingError }
         $null = & $commands['Write-CrgPairNonBlockingFindings'] -FindingLines $passed.FindingLines -LogTag 'paired-review'
       } catch { try { [Console]::Error.WriteLine("[paired-review] WARN: the $($passed.Provider) verdict's non-blocking findings could not be printed ($($_.Exception.Message))") } catch { } }
     }
+    if ($failures.Count -ne 0) {
+      throw [InvalidOperationException]::new((@($failures | ForEach-Object { "leg $($_.Leg.Leg) ($($_.Backend)): $($_.Failure.Message)" }) -join "`n"), $failures[0].Failure)
+    }
     try { Write-Host "[paired-review] $(& $commands['Get-CrgPairTaskReminderText'])" }
     catch { try { [Console]::Error.WriteLine("[paired-review] WARN: the task reminder could not be printed ($($_.Exception.Message))") } catch { } }
     return [pscustomobject]@{
       ReviewUnitSha256 = $unit.ReviewUnitSha256; DescriptorSha256 = $snapshot.PreparedPairSha256
-      ReviewLegs = $policy.Legs; ReviewAttempts = $attemptRecords.ToArray(); OutputRoot = $output.Root
+      ReviewLegs = $policy.Legs; ReviewAttempts = @($reviews | ForEach-Object { $_.Records }); OutputRoot = $output.Root
       ValidationState = 'current-invocation-reviewed-pair'; ReadyForPublication = $false
     }
   } catch {
-    $failed = $true
+    $failed = $true; $dispatchError = $_.Exception
     throw
   } finally {
-    if ($null -ne $process) {
-      try {
-        $stopped = @(& $commands['Stop-CrgPairedReviewProcess'] -Session $process -TimeoutMilliseconds 10000)
-        if ($stopped.Count -eq 1 -and $stopped[0].Quiescent) {
-          $closed = @(& $commands['Close-CrgPairedReviewProcess'] -Session $process)
-          $allQuiescent = $closed.Count -eq 1 -and $closed[0].Closed -and $closed[0].Quiescent -and $null -eq $closed[0].Error
-        }
-      } catch { $allQuiescent = $false }
+    foreach ($review in $reviews) {
+      Stop-CrgPairedReviewLeg -Review $review -Commands $commands
+      if (-not $review.Quiescent) { $allQuiescent = $false }
     }
     foreach ($reader in $readers) { $reader.Dispose() }
     if ($allQuiescent) {
@@ -444,8 +533,10 @@ function Invoke-CrgPairedReviewSessionCore {
         }
       }
     } else {
-      $uncertain = New-Object InvalidOperationException 'paired review descendant drain is unconfirmed; input, output and native ownership remain retained'
-      $uncertain.Data['CrgPairedProcessSession'] = $process
+      # This error takes the place of the one being thrown, so it carries that one along.
+      $cause = if ($null -ne $dispatchError) { "; the review had ended with: $($dispatchError.Message)" } else { '' }
+      $uncertain = [InvalidOperationException]::new("paired review descendant drain is unconfirmed; input, output and native ownership remain retained$cause", $dispatchError)
+      $uncertain.Data['CrgPairedProcessSession'] = @($reviews | Where-Object { $null -ne $_.Process } | ForEach-Object { $_.Process })
       $uncertain.Data['CrgPairedInputSnapshot'] = $snapshot
       $uncertain.Data['CrgPairedOutputOwner'] = $output
       $uncertain.Data['CrgPairedTranscripts'] = $transcripts

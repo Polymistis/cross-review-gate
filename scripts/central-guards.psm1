@@ -373,13 +373,8 @@ function Get-CrgCentralGuardBinding {
   if ($owners.Count -ne 1) { throw 'hook selection requires one current guard owner for the exact project and operation lock' }
   $state = Get-CrgCentralGuardState -GuardCustody $owners[0].Owner
   Assert-CrgCentralGuardCustody -State $state
-  # Admission sees ordinary effective configuration without the child override.
-  # Bind the admitted value at execution: holding hook files alone cannot stop
-  # local, global or included configuration from redirecting the next Git child.
-  $hooks = Get-CrgCentralGuardCommand -ProjectContext $ProjectContext -Module paired-git-operation -Name Get-CrgPairedGitHooksPath
-  $actual = & $hooks -ProjectContext $ProjectContext -OperationLock $OperationLock -Domain $Domain
-  if ($null -eq $actual -or -not [string]::Equals($actual.Value.State, 'unset', [StringComparison]::Ordinal)) { throw "$Domain effective core.hooksPath must be positively unset" }
-  Assert-CrgCentralGuardCustody -State $state
+  # The caller passes this path as command-scoped core.hooksPath, which wins
+  # over every configuration file, so the effective value is not queried here.
   $directory = $state.Domains[$Domain]
   $path = Join-Path $directory.Parent.Path 'hooks'
   if (-not [string]::Equals($directory.Parent.Path, $ProjectContext.Domains[$Domain].CommonDir, [StringComparison]::Ordinal) -or
@@ -437,8 +432,8 @@ function Assert-CrgCentralPublicationGuards {
       -not [Linq.Enumerable]::SequenceEqual($priorValidation, $validation, [StringComparer]::Ordinal)) {
     $null = & $tree @treeArguments -ErrorVariable parseErrors
   }
-  # This evidence covers only parsing. The coordinator independently recaptures
-  # live indexes, refs, messages and prepared bytes at final publication.
+  # This evidence covers only parsing. The coordinator checks the live indexes,
+  # refs, messages and prepared bytes itself (docs/central-publication-v1.md).
   Assert-CrgCentralGuardCustody -State $state
   if ($parseErrors.Count -eq 0) { $state.TreeValidation = $validation }
 }
@@ -450,13 +445,10 @@ function Invoke-CrgCentralLfsPostCommit {
   $state = Get-CrgCentralGuardState -GuardCustody $GuardCustody
   if (-not [object]::ReferenceEquals($state.Project, $ProjectContext) -or -not [object]::ReferenceEquals($state.Lock, $OperationLock)) { throw 'Git LFS post-commit context differs from its retained guard owner' }
   Assert-CrgCentralGuardCustody -State $state
-  if (-not $state.LfsEnabled) {
-    return [pscustomobject]@{ Invoked = $false; ReadyForPublication = $false }
-  }
+  if (-not $state.LfsEnabled) { return }
   $lfs = Get-CrgCentralGuardCommand -ProjectContext $ProjectContext -Module paired-git-operation -Name Invoke-CrgPairedGitLfsPostCommit
-  $result = & $lfs -ProjectContext $ProjectContext -OperationLock $OperationLock -ExpectedPublicOid $ExpectedPublicOid
+  $null = & $lfs -ProjectContext $ProjectContext -OperationLock $OperationLock -ExpectedPublicOid $ExpectedPublicOid
   Assert-CrgCentralGuardCustody -State $state
-  return [pscustomobject]@{ Invoked = $true; Result = $result; ReadyForPublication = $false }
 }
 
 function Install-CrgCentralGuards {
@@ -568,97 +560,44 @@ function Read-CrgCentralPushUpdates {
   return ,$updates.ToArray()
 }
 
-function Read-CrgCentralHistoricalPair {
-  param([object]$ProjectContext, [string]$ReceiptSha256, [string]$ExpectedOrigin)
+# Retention validated each receipt with its evidence before the pair was
+# published, and a receipt never changes afterwards. Reading the text of the
+# chain is therefore enough here; validating the evidence of the whole chain
+# would take longer with every landing. The chain feeds only the information
+# line, so a lost old receipt shortens the history instead of refusing every
+# later push. A failing Git and a lost newest receipt refuse the push: neither
+# leaves a history to check.
+function Read-CrgCentralReceiptChain {
+  param([object]$ProjectContext, [string]$ReceiptSha256)
   $retention = Get-CrgCentralGuardCommand -ProjectContext $ProjectContext -Module paired-retention -Name Read-CrgCompletedPairRetention
-  $record = & $retention.Module {
-    param($Project, $Digest, $Origin)
-    $record = Read-CrgRetentionRecord -ProjectContext $Project -ReceiptSha256 $Digest -ExpectedOrigin $Origin
-    Assert-CrgRetentionAttachment -ProjectContext $Project -Fields $record.Receipt.Fields -Origin $record.Origin
-    $fields = $record.Receipt.Fields
-    $expected = @{ 'project-id' = $Project.Status.ProjectId
-      'public-git-dir' = $Project.Domains.public.GitDir; 'public-common-dir' = $Project.Domains.public.CommonDir
-      'private-git-dir' = $Project.Domains.private.GitDir; 'public-ref' = $Project.Domains.public.Ref; 'private-ref' = $Project.Domains.private.Ref }
-    # Folder binding, which keeps receipts from before a linked-worktree move
-    # valid: see Open-CrgPairedProjectOperation.
-    if (-not [string]::Equals($Project.FolderBinding, 'git-back-link', [StringComparison]::Ordinal)) { $expected['public-worktree'] = $Project.Root }
-    foreach ($name in $expected.Keys) { if (-not [string]::Equals($fields[$name], $expected[$name], [StringComparison]::Ordinal)) { throw "historical pair association differs at '$name' (recorded '$($fields[$name])', current '$($expected[$name])')" } }
-    $results = @{}
-    foreach ($domain in @('public', 'private')) { $results[$domain] = Read-CrgRetentionDomainResult -ProjectContext $Project -Domain $domain -Fields $fields -Origin $record.Origin }
-    if ([string]::Equals($record.Origin, 'first-attachment-v1', [StringComparison]::Ordinal)) { Assert-CrgFirstAttachmentBaseline -ProjectContext $Project -Fields $fields -PrivateParent $results.private.Parent }
-    if (-not [string]::Equals((Get-CrgRetentionRef -ProjectContext $Project -Domain public -Ref ('refs/crg-results/' + $fields['public-result'])), $fields['public-result'], [StringComparison]::Ordinal)) { throw 'historical public result lacks exact retained completion evidence' }
-    # Validate retained evidence by canonical identity, not by rerunning an old
-    # release's compiler or crediting historical PASS toward a new publication.
-    $evidence = Read-CrgRetentionRecordEvidence -Project $Project -Record $record
-    $buffers = $evidence.Buffers; $grokModels = $evidence.GrokModels
-    $treeModule = (Get-CrgRetentionCommand -Module central-context -Name Read-CrgCentralTreeBytes).Module
-    $readTree = Get-CrgRetentionCommand -Module paired-tree -Name Read-CrgGitTreeBytes
-    $configPath = '.crg-project/project.conf'
-    $candidateConfig = @()
-    $trees = @{}
-    foreach ($domain in @('public', 'private')) {
-      # The result commit check authenticated this literal root as a raw tree.
-      $trees[$domain] = & $treeModule {
-        param($Project, $Domain, $TreeOid)
-        return ,(Read-CrgCentralTreeListingBytes -ProjectContext $Project -Domain $Domain -TreeOid $TreeOid -AuthenticatedRoot)
-      } $Project $domain $results[$domain].Result.TreeOid
-      # Only the private path lookup needs entries before paired validation.
-      if ($domain -ceq 'private') { $entries = & $readTree -Bytes $trees[$domain] -ObjectFormat $Project.Domains[$domain].ObjectFormat }
-      if (-not [string]::Equals($buffers[$domain + '.tree'], (Get-CrgRetentionDigest -Bytes $trees[$domain]), [StringComparison]::Ordinal)) { throw 'historical tree evidence differs from the exact result commit' }
-      if ($domain -ceq 'private') {
-        $candidateConfig = @($entries | Where-Object { [string]::Equals($_.Path, $configPath, [StringComparison]::Ordinal) })
-      }
+  return & $retention.Module {
+    param($Project, $Newest)
+    $names = Invoke-CrgRetentionGit -ProjectContext $Project -Domain private -Maximum 16777216 -Arguments @(
+      'for-each-ref', '--format=%(refname):receipt.txt %(refname:lstrip=2)', '--', 'refs/crg-pairs/')
+    $batch = Invoke-CrgRetentionGit -ProjectContext $Project -Domain private -Maximum 268435456 -InputBytes $names.Bytes -Arguments @(
+      'cat-file', '--batch=receipt %(rest)')
+    $pattern = '(?ms)\A([0-9a-f]{64})\n.*?^public-parent ([0-9a-f]+)\n.*?^(?:previous-pair ([0-9a-f]{64})|private-baseline-tree [0-9a-f]+)\n.*?^public-result ([0-9a-f]+)\n'
+    $receipts = @{}
+    foreach ($text in [regex]::Split([Text.Encoding]::UTF8.GetString($batch.Bytes), '(?m)^receipt (?=[0-9a-f]{64}\n)')) {
+      $receipt = [regex]::Match($text, $pattern)
+      if ($receipt.Success) { $receipts[$receipt.Groups[1].Value] = $receipt.Groups }
     }
-    # The exact result listing already binds the candidate path. The parent
-    # can name a different tree, so its configuration path needs its own lookup.
-    if ($candidateConfig.Count -ne 1 -or $candidateConfig[0].Mode -cnotmatch '\A(?:100644|100755)\z' -or $candidateConfig[0].Type -cne 'blob') { throw "status document '$configPath' is not a regular Git blob" }
-    Assert-CrgRetentionOid -Oid $candidateConfig[0].Oid -ObjectFormat $Project.Domains.private.ObjectFormat
-    $configs = & $treeModule {
-      param($Project, $Fields, $Origin, $Path, $CandidateOid)
-      $git = @("--git-dir=$($Project.Domains.private.GitDir)", "--work-tree=$($Project.Root)")
-      $lookup = @{ Git = $git; Path = $Path; Maximum = 65536; GitExe = $Project.GitExe }
-      $candidate = [pscustomobject]@{ Oid = $CandidateOid; Type = 'blob'; Maximum = $lookup.Maximum; SaveAs = 'Candidate' }
-      $requests = @($candidate)
-      $paired = [string]::Equals($Origin, 'paired-v1', [StringComparison]::Ordinal)
-      # Finish path lookups before opening the batch so an error can leave
-      # only one Git child with unconfirmed cleanup. Keep both blob requests
-      # even for a shared OID so each role receives independent verified bytes.
-      if ($paired) {
-        $governing = Get-CrgStatusBlobRequest @lookup -Commit $Fields['private-parent']
-        Add-Member -InputObject $governing -NotePropertyName SaveAs -NotePropertyValue 'Governing'
-        $requests += $governing
+    $completed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    $baseline = $gap = $null; $count = 0; $next = $Newest
+    do {
+      $fields = $receipts[$next]
+      if ($null -eq $fields) {
+        if ($count -eq 0) { throw "the newest completed-pair receipt $next is missing or damaged" }
+        $gap = "receipt $next"; break
       }
-      $verified = @{}
-      $null = Read-CrgCentralGitObjectBatch -GitExe $Project.GitExe -Prefix $git -OidWidth $candidate.Oid.Length -Ordered $requests -RequestContext $verified -NextRequest {
-        param($Configs, $Request, $Bytes)
-        $Configs[$Request.SaveAs] = $Bytes
-      }
-      if (-not $paired) { $verified.Governing = $verified.Candidate }
-      return $verified
-    } $Project $fields $record.Origin $configPath $candidateConfig[0].Oid
-    $pairedTree = Get-CrgRetentionCommand -Module paired-tree -Name Read-CrgPairedTreeBytes
-    $null = & $pairedTree -PublicTreeBytes $trees.public -PrivateTreeBytes $trees.private -PublicObjectFormat $Project.Domains.public.ObjectFormat -PrivateObjectFormat $Project.Domains.private.ObjectFormat -GoverningConfigBytes $configs.Governing -CandidateConfigBytes $configs.Candidate
-    # Every accepted Grok artifact is bound to the enablement of the
-    # configuration that governed its review. A first attachment is governed
-    # by the bootstrap `reviewer-policy default`, never by its candidate (which
-    # $configs.Governing holds above for tree parsing), so no Grok success can
-    # be authorized for that origin. The recorded model and effort are bound
-    # to every identity the governing selection could have run (its profile's
-    # historical mappings, and a legacy record's own model), not to the
-    # current table: this guard runs under the current release and does not
-    # load the retained release whose table may have mapped the profile
-    # differently.
-    if ($grokModels.Count -gt 0 -and -not [string]::Equals($record.Origin, 'paired-v1', [StringComparison]::Ordinal)) { throw 'historical first-attachment review cannot credit Grok under the bootstrap governing policy' }
-    if ($grokModels.Count -gt 0) {
-      $readConfig = Get-CrgRetentionCommand -Module private-governance -Name Read-CrgProjectConfigBytes
-      $governingConfig = & $readConfig -Bytes $configs.Governing
-      $allowed = @(& (Get-CrgRetentionCommand -Module private-governance -Name Get-CrgGrokAllowedIdentities) -Config $governingConfig)
-      if (-not [string]::Equals($governingConfig.ReviewerPolicy, 'grok-fallback', [StringComparison]::Ordinal) -or $null -eq $governingConfig.Grok -or
-          @($grokModels | Where-Object { -not [System.Linq.Enumerable]::Contains([string[]]$allowed, [string]$_, [System.StringComparer]::Ordinal) }).Count -gt 0) { throw 'historical Grok review lacks governing enablement or ran an identity its governing selection could not have run' }
-    }
-    return [pscustomobject]@{ Receipt = $record.Receipt; Origin = $record.Origin; Results = $results; PrivateRetentionOid = $record.CommitOid }
-  } $ProjectContext $ReceiptSha256 $ExpectedOrigin
-  return $record
+      $receipts.Remove($next) # A receipt named twice ends the walk as a gap.
+      $baseline = $fields[2].Value; $count++; $next = $fields[3].Value
+      # An unchanged public side records its parent, which may be a commit made
+      # outside the gate, as its result; only a changed result is a gate commit.
+      if (-not [string]::Equals($fields[4].Value, $baseline, [StringComparison]::Ordinal)) { $null = $completed.Add($fields[4].Value) }
+    } while ($next.Length -ne 0)
+    return [pscustomobject]@{ Completed = $completed; Baseline = $baseline; Count = $count; Gap = $gap }
+  } $ProjectContext $ReceiptSha256
 }
 
 function Invoke-CrgCentralPushCheck {
@@ -672,106 +611,51 @@ function Invoke-CrgCentralPushCheck {
   $updates = Read-CrgCentralPushUpdates -InputBytes $InputBytes -ObjectFormat $ProjectContext.Domains.public.ObjectFormat
   $guard = Open-CrgCentralGuardCustody -ProjectContext $ProjectContext -OperationLock $OperationLock -Origin paired-v1
   $state = Get-CrgCentralGuardState -GuardCustody $guard
-  $retention = Get-CrgCentralGuardCommand -ProjectContext $ProjectContext -Module paired-retention -Name Read-CrgCompletedPairRetention
-  $historyPins = $null; $uncertain = $false
+  $uncertain = $false
   try {
-    $hooks = Get-CrgCentralGuardCommand -ProjectContext $ProjectContext -Module paired-git-operation -Name Get-CrgPairedGitHooksPath
-    foreach ($domain in @('public', 'private')) {
-      $actual = & $hooks -ProjectContext $ProjectContext -OperationLock $OperationLock -Domain $domain
-      if (-not [string]::Equals($actual.Value.State, 'unset', [StringComparison]::Ordinal)) { throw "$domain effective core.hooksPath must be positively unset before push" }
-    }
-    $historyPins = & $retention.Module { param($Project) Open-CrgRetentionContext -ProjectContext $Project } $ProjectContext
-    $pending = & $ProjectContext.Runtime.ReadFile -Path (Join-Path $ProjectContext.Domains.public.GitDir 'crg-handoff') -Maximum 16384 -AllowAbsent
-    if ($null -eq $pending -or $pending.Present -isnot [bool] -or $pending.Present) { throw 'public push refuses pending or indeterminate paired publication' }
     $pointerFile = & $ProjectContext.Runtime.ReadFile -Path (Join-Path $ProjectContext.Domains.public.GitDir 'crg-pair') -Maximum 256
     $readPointer = Get-CrgCentralGuardCommand -ProjectContext $ProjectContext -Module paired-governance -Name Read-CrgCompletedPairPointerBytes
     $pointer = & $readPointer -Bytes $pointerFile.Bytes
-    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-    $completed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-    $next = $pointer.ReceiptSha256; $origin = $pointer.Origin; $successor = $null; $baseline = $null
-    # The receipt walk and the outgoing report share one supported history bound.
-    $historyBound = 100000
-    # The public branch tip is not compared with the newest receipt, and a public
-    # parent is linked to its predecessor only where it is that predecessor's
-    # result (operator decision 2026-11-23). Only the gate writes the private
-    # database, so the private tip and every private link stay exact.
-    while ($null -ne $next) {
-      if ($seen.Count -ge $historyBound -or -not $seen.Add($next)) { throw 'completed-pair chain is cyclic or exceeds the supported history bound' }
-      $record = Read-CrgCentralHistoricalPair -ProjectContext $ProjectContext -ReceiptSha256 $next -ExpectedOrigin $origin
-      $fields = $record.Receipt.Fields
-      if ($null -eq $successor) {
-        if (-not [string]::Equals($fields['private-result'], $ProjectContext.Domains.private.Parent, [StringComparison]::Ordinal) -or
-            -not [string]::Equals($fields['private-tree'], $ProjectContext.Domains.private.ParentTree, [StringComparison]::Ordinal)) { throw 'current private branch differs from the completed-pair pointer' }
-      } else {
-        foreach ($domain in @('public', 'private')) {
-          if ([string]::Equals($domain, 'public', [StringComparison]::Ordinal) -and
-              -not [string]::Equals($fields['public-result'], $successor.Receipt.Fields['public-parent'], [StringComparison]::Ordinal)) { continue }
-          if (-not [string]::Equals($fields[$domain + '-result'], $successor.Receipt.Fields[$domain + '-parent'], [StringComparison]::Ordinal) -or
-              -not [string]::Equals($fields[$domain + '-tree'], $successor.Results[$domain].Parent.TreeOid, [StringComparison]::Ordinal)) { throw 'historical pair linkage differs from exact predecessor result and parent trees' }
-        }
-      }
-      # An unchanged public side records its parent, which may be a commit made
-      # outside the gate, as its result; only a changed result is a gate commit.
-      if (-not [string]::Equals($fields['public-result'], $fields['public-parent'], [StringComparison]::Ordinal)) { $null = $completed.Add($fields['public-result']) }
-      if ([string]::Equals($record.Origin, 'first-attachment-v1', [StringComparison]::Ordinal)) { $baseline = $fields['public-parent']; $next = $null }
-      else { $next = $fields['previous-pair']; $origin = ''; $successor = $record }
-    }
-    if ([string]::IsNullOrEmpty($baseline)) { throw 'completed-pair history has no validated first-attachment boundary' }
-    $enumerate = Get-CrgCentralGuardCommand -ProjectContext $ProjectContext -Module paired-git-operation -Name Get-CrgPairedGitOutgoingCommits
-    $checked = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-    $outside = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-    $outsideShown = New-Object 'System.Collections.Generic.List[string]'
-    # Each tip's revision list is bounded only on its own, so this informational
-    # set stops growing at the shared history bound. The count stays exact at
-    # the bound and becomes a lower bound once a further distinct commit is met.
-    $outsideMore = $false
-    foreach ($update in $updates) {
-      if ($update.Delete) { continue }
-      $outgoing = & $enumerate -ProjectContext $ProjectContext -OperationLock $OperationLock -TipOid $update.TipOid -BoundaryOid $baseline
-      foreach ($oid in $outgoing.Value.CommitOids) {
-        if ($completed.Contains($oid)) { $null = $checked.Add($oid) }
-        elseif ($outside.Count -lt $historyBound) { if ($outside.Add($oid) -and $outsideShown.Count -lt 10) { $outsideShown.Add($oid.Substring(0, 12)) } }
-        elseif (-not $outside.Contains($oid)) { $outsideMore = $true }
-      }
+    $chain = Read-CrgCentralReceiptChain -ProjectContext $ProjectContext -ReceiptSha256 $pointer.ReceiptSha256
+    $tips = @($updates | Where-Object { -not $_.Delete } | ForEach-Object { $_.TipOid })
+    $outgoing = [string[]]@()
+    if ($tips.Count -ne 0) {
+      $retention = Get-CrgCentralGuardCommand -ProjectContext $ProjectContext -Module paired-retention -Name Read-CrgCompletedPairRetention
+      $listing = & $retention.Module {
+        param($Project, $Revisions)
+        Invoke-CrgRetentionGit -ProjectContext $Project -Domain public -Maximum 16777216 -Arguments @('rev-list', '--topo-order', '--stdin') -InputBytes ([Text.Encoding]::ASCII.GetBytes(($Revisions -join "`n") + "`n"))
+      } $ProjectContext ($tips + ('^' + $chain.Baseline))
+      $outgoing = [Text.Encoding]::ASCII.GetString($listing.Bytes).Split([char[]]"`n", [StringSplitOptions]::RemoveEmptyEntries)
     }
     # Informational: a commit that no receipt in this attachment's chain records
     # as a changed public result is named, not refused for lacking such a
-    # receipt; the enumeration's own bounds still apply whoever made it. Only
-    # this attachment's chain is indexed, so a commit reviewed under another
-    # attachment, such as another linked worktree's, is named too: the line
-    # does not state that the commit went unreviewed.
+    # receipt. Only this attachment's chain is indexed, so a commit reviewed
+    # under another attachment, such as another linked worktree's, is named too:
+    # the line does not state that the commit went unreviewed.
+    $outside = @($outgoing | Where-Object { -not $chain.Completed.Contains($_) })
     $outsideLine = 'none'
     if ($outside.Count -gt 0) {
-      $atLeast = if ($outsideMore) { 'at least ' } else { '' }
-      $outsideLine = "$atLeast$($outside.Count) public commit(s) that no receipt in this attachment's completed-pair chain records as a changed public result: $($outsideShown -join ', ')"
-      if ($outside.Count -gt $outsideShown.Count) { $outsideLine += " and $atLeast$($outside.Count - $outsideShown.Count) more" }
+      $outsideLine = "$($outside.Count) public commit(s) that no receipt in this attachment's completed-pair chain records as a changed public result: $(@($outside | Select-Object -First 10 | ForEach-Object { $_.Substring(0, 12) }) -join ', ')"
+      if ($outside.Count -gt 10) { $outsideLine += " and $($outside.Count - 10) more" }
     }
-    Assert-CrgCentralGuardCustody -State $state
+    if ($null -ne $chain.Gap) {
+      $outsideLine += "; the history is incomplete: $($chain.Gap) is missing or damaged, so only commits after $($chain.Baseline.Substring(0, 12)) were checked"
+    }
     if ($state.LfsEnabled) {
       $lfs = Get-CrgCentralGuardCommand -ProjectContext $ProjectContext -Module paired-git-operation -Name Invoke-CrgPairedGitLfsPrePush
       $null = & $lfs -ProjectContext $ProjectContext -OperationLock $OperationLock -RemoteName $RemoteName -RemoteLocation $RemoteLocation -InputBytes $InputBytes
     }
-    & $retention.Module {
-      param($Project)
-      foreach ($domain in @('public', 'private')) {
-        if (-not [string]::Equals((Get-CrgRetentionRef -ProjectContext $Project -Domain $domain -Ref $Project.Domains[$domain].Ref), $Project.Domains[$domain].Parent, [StringComparison]::Ordinal)) { throw 'project branches changed during public push validation' }
-      }
-    } $ProjectContext
-    Assert-CrgCentralGuardCustody -State $state
-    return [pscustomobject]@{ CheckedUpdates = $updates.Count; CheckedCommits = $checked.Count; OutsideGateCommits = $outsideLine; CompletedPairs = $seen.Count; LfsPrePush = $state.LfsEnabled; ValidationState = 'completed-public-history'; ReadyForPublication = $false }
+    return [pscustomobject]@{ CheckedUpdates = $updates.Count; CheckedCommits = $outgoing.Count - $outside.Count; OutsideGateCommits = $outsideLine; CompletedPairs = $chain.Count; LfsPrePush = $state.LfsEnabled }
   } catch {
     $failure = $_.Exception
     while ($null -ne $failure) {
       if ($failure.Data.Contains('CrgPairedProcessSession') -or $failure.Data.Contains('CrgUncertainGitChild')) { $uncertain = $true; break }
       $failure = $failure.InnerException
     }
-    if ($uncertain) { $_.Exception.Data['CrgCentralGuardCustody'] = $guard; $_.Exception.Data['CrgCentralHistoryPins'] = $historyPins }
+    if ($uncertain) { $_.Exception.Data['CrgCentralGuardCustody'] = $guard }
     throw
   } finally {
-    if (-not $uncertain) {
-      if ($null -ne $historyPins) { foreach ($pin in $historyPins) { $pin.Handle.Dispose() } }
-      Close-CrgCentralGuardCustody -GuardCustody $guard
-    }
+    if (-not $uncertain) { Close-CrgCentralGuardCustody -GuardCustody $guard }
   }
 }
 

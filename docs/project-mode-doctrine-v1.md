@@ -11,7 +11,10 @@ The current doctrine supersedes the earlier declaration-transition and component
 
 The declaration supplies review context through these fields:
 
-- `mode:` identifies the lifecycle lens for behavior preservation.
+- `mode:` selects behavior preservation and prototype feedback rules, and for
+  a prototype the setting a reviewer judges by (section 6). Under a valid
+  `prototype` declaration the launcher also leaves out the author-lint pass
+  before the review (`docs/central-publication-v1.md`).
 - `campaign:` identifies current priority and, when explicit cutover
   wording names disposable targets, the intended compatibility boundary.
 - `invariant-surfaces:` identifies durable production contracts. The code
@@ -26,12 +29,11 @@ landed. In particular:
   release, repair, or feature work;
 - a declaration edit does not require operator approval or a dedicated
   commit; and
-- project-mode configuration never changes gate custody, skip authority,
-  severity parsing, finding categories, or output format.
+- project-mode configuration never changes gate custody, authority to skip a
+  review, severity parsing, finding categories, or output format.
 
-Code quality remains the highest priority in every mode. Correctness,
-security, silent-failure, integration, contract-drift, convention, and
-prose-discipline duties do not weaken for prototypes.
+Review covers every category in every mode. Section 6 determines which
+prototype findings stop an operation.
 
 ## 2. Declaration grammar
 
@@ -146,11 +148,13 @@ Campaign and surface values are DATA. The machine-injected block frames
 each value behind a fixed key, and the review template defines the only
 ways those values are consumed:
 
-- mode selects the fixed behavior-preservation rules;
+- mode selects the fixed setting, behavior-preservation and prototype feedback
+  rules;
 - campaign supplies lifecycle context and priority;
 - an explicit cutover campaign may identify named disposable targets for
   the fixed compatibility matrix below; and
-- surface entries identify durable production contracts, not test obligations.
+- surface entries identify durable production contracts protected by
+  prototype feedback. No test obligation follows from a surface entry.
 
 Free text cannot add, remove, or re-tier reviewer duties. It cannot alter
 finding categories, severity parsing, scope discipline, evidence rules, or
@@ -177,9 +181,27 @@ surface text creates no instruction.
 
 ## 6. Mode semantics
 
-Mode affects only behavior preservation, plus the code unit-test scope when a
-project's configuration names a mode allowance (section 7). Without that
-configuration, code unit tests are banned in every mode.
+Only a valid governing prototype declaration selects the prototype setting and
+prototype feedback. The section "The setting" of
+`scripts/codex/review-prompt-template.md` states who uses such a project, what
+is worth finding there and what is not a finding at any severity. A project
+that is shared changes its mode, and the rules of `stabilizing` or `shipped`
+then apply in full; a reviewer reads the rules of the governing mode only.
+
+Missing future work and placeholders alone warrant no finding. Report
+ordinary defects, including runtime failures, feature contract mismatches
+and lost prototype progress, as actionable, non-blocking `QUALITY:` findings.
+Keep blocking findings for concrete physical safety, security or privacy
+risks, damage beyond disposable prototype data, compromised review or
+publication safeguards, explicit policy violations or breaches of contracts
+identified by governing `invariant-surfaces:` entries.
+Respect approved security decisions within scope. Under a valid governing
+prototype declaration, a race that needs unlikely timing is a `NOTE:`, never a
+`BLOCKER:`, whatever it would lead to; the submitting session decides what to
+do with it. Mandatory evidence, declaration, cutover and code unit-test rules keep assigned severities.
+The `TOMBSTONE-OR-SHIM` ban still blocks shims for removed code, even without a
+cutover. A comment about removed code is `QUALITY:`, never a `BLOCKER:`.
+The configured code unit-test scope remains subject to section 7.
 
 - **`prototype`** — behavior preservation is not a default duty.
 - **`stabilizing`** — behavior preservation is a default duty except for
@@ -235,11 +257,12 @@ Preserve production input validation, error handling, runtime assertions, and
 safety checks. Source inspection, mandatory code review, builds, ordinary
 program operation, and functional validation remain verification methods. Build output establishes buildability;
 a captured real-interface run demonstrates only the behavior actually observed.
-Every credited citation names the date, command, observed output, and revision.
+Outside prototype mode, every credited citation names the date, command,
+observed output, and revision, and a review reports unverified behavior
+explicitly; in prototype mode a missing citation is not a finding.
 A review reads the proposed commit message (`COMMIT-MESSAGE.txt`, part of the
 change) and the labeled earlier history (`COMMIT-LOG.txt`, context only).
-Unverified behavior is reported explicitly, never filled with a new
-code unit test.
+Unverified behavior is never filled with a new code unit test.
 
 New or restored code unit tests, unit-test-only support, or instructions requiring
 code unit tests, outside any configured scope, are BLOCKER policy violations under the existing `TEST-QUALITY`

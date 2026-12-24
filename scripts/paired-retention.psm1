@@ -555,7 +555,6 @@ function New-CrgRetentionRef {
       }
     }
   }
-  if (-not [string]::Equals((& $bindHooks -ProjectContext $ProjectContext -OperationLock $OperationLock -Domain $Domain), $hooksPath, [StringComparison]::Ordinal)) { throw 'retention reference hook binding changed after the owned child' }
   if ((Get-CrgRetentionRef -ProjectContext $ProjectContext -Domain $Domain -Ref $Ref) -cne $Oid) { throw 'new retention reference failed exact reread' }
 }
 
@@ -692,16 +691,47 @@ function Read-CrgRetentionRecord {
   return [pscustomobject]@{ Origin = $origin; Ref = $ref; CommitOid = $oid; TreeOid = $commit.TreeOid; Entries = $entries; Bounds = $bounds; Receipt = $receipt; ReceiptBytes = $bytes }
 }
 
+# A change whose branch moved during its review is retained as it landed. The
+# descriptor and review unit its reviewers were given then follow the landed
+# descriptor in the same leaf, because the installed gate host admits no other
+# leaf and no other receipt field. The verdicts are checked against those two.
+# Both units must name one change; only the branch positions and what the gate
+# compiles from them may differ.
+function Read-CrgRetentionDescriptorLeaf {
+  param([byte[]]$Bytes, [object]$Receipt, [object]$ProjectContext)
+  $utf8 = [Text.UTF8Encoding]::new($false, $true)
+  $parts = [regex]::Split($utf8.GetString($Bytes), '(?<=\n)(?=crg-prepared-pair v1\n|crg-pair-receipt v1\n)')
+  $leaf = [pscustomobject]@{ DescriptorBytes = $Bytes; ReviewedPins = @{} }
+  if ($parts.Count -eq 1) { return $leaf }
+  if ($parts.Count -ne 3) { throw 'retained descriptor carries an incomplete reviewed input' }
+  $leaf.DescriptorBytes = $utf8.GetBytes($parts[0]); $descriptorBytes = $utf8.GetBytes($parts[1]); $unitBytes = $utf8.GetBytes($parts[2])
+  $readDescriptor = Get-CrgRetentionCommand -Module paired-review-input -Name Read-CrgPreparedPairDescriptorBytes
+  $descriptor = & $readDescriptor.Module { param($Bytes, $Digest) Read-CrgPreparedDescriptorFields -Bytes $Bytes -ExpectedSha256 $Digest } $descriptorBytes (Get-CrgRetentionDigest -Bytes $descriptorBytes)
+  $readUnit = Get-CrgRetentionCommand -Module paired-governance -Name Read-CrgReviewUnitBytes
+  $unit = & $readUnit -Bytes $unitBytes -PublicObjectFormat $ProjectContext.Domains.public.ObjectFormat -PrivateObjectFormat $ProjectContext.Domains.private.ObjectFormat
+  if (-not [string]::Equals($descriptor.Fields['review-unit-sha256'], $unit.ReviewUnitSha256, [StringComparison]::Ordinal)) { throw 'retained reviewed descriptor and review unit differ' }
+  $positions = [string[]]@('public-parent', 'private-parent', 'public-tree', 'private-tree', 'previous-pair',
+    'governing-preparation-sha256', 'candidate-preparation-sha256', 'consistency-envelope-sha256')
+  foreach ($name in $unit.Fields.Keys) {
+    if (-not [System.Linq.Enumerable]::Contains($positions, [string]$name, [StringComparer]::Ordinal) -and
+        -not [string]::Equals($unit.Fields[$name], $Receipt.Fields[$name], [StringComparison]::Ordinal)) { throw "the landed change differs from the reviewed one at '$name'" }
+  }
+  $leaf.ReviewedPins = @{ ReviewUnitBytes = $unitBytes; DescriptorSha256 = $descriptor.DescriptorSha256; DisplayDiffSha256 = $descriptor.Fields['display-diff-sha256'] }
+  return $leaf
+}
+
 # Validates a retained record's stored evidence by canonical identity: the
 # descriptor, the prepared buffers and each review attempt's artifacts match
 # the digests the receipt records, and every successful attempt holds a
 # passing verdict. Nothing is rerun and no retained release is loaded.
-# Returns the digests of the two retained tree listings and the model and
-# effort of each successful Grok attempt, for the caller's own checks.
+# Returns the model and effort of each successful Grok attempt, for the
+# caller's own check.
 function Read-CrgRetentionRecordEvidence {
   param([object]$Project, [object]$Record)
   $fields = $Record.Receipt.Fields
-  $descriptorBytes = Read-CrgRetentionObject -ProjectContext $Project -Domain private -Oid $record.Entries['prepared-pair.txt'] -Type blob -Maximum $record.Bounds['prepared-pair.txt']
+  $leaf = Read-CrgRetentionDescriptorLeaf -ProjectContext $Project -Receipt $record.Receipt -Bytes (
+    Read-CrgRetentionObject -ProjectContext $Project -Domain private -Oid $record.Entries['prepared-pair.txt'] -Type blob -Maximum $record.Bounds['prepared-pair.txt'])
+  $descriptorBytes = $leaf.DescriptorBytes
   $prepared = Get-CrgRetentionCommand -Module paired-review-input -Name Read-CrgPreparedPairDescriptorBytes
   $descriptor = & $prepared.Module {
     param($Bytes, $Digest, $Origin)
@@ -712,25 +742,23 @@ function Read-CrgRetentionRecordEvidence {
       -not [string]::Equals($descriptor.Fields['private-object-format'], $Project.Domains.private.ObjectFormat, [StringComparison]::Ordinal)) { throw 'historical descriptor differs from the receipt unit or object formats' }
   $bindings = & $prepared.Module { Get-CrgPreparedBufferBindings }
   # Keep requests per leaf: identical Git objects can have separate bounds
-  # and digest bindings. Keep only digests for comparison with the fresh
-  # native tree listings, so the retained listings can be released here.
+  # and digest bindings.
   [object[]]$requests = foreach ($name in $bindings.Keys) {
     $binding = $bindings[$name] -split ':', 2
     $expectedDigest = if ($binding[0] -ceq 'unit') { $fields[$binding[1]] } else { $descriptor.Fields[$binding[1]] }
     [pscustomobject]@{ Name = $name; Oid = $record.Entries[$name]; Type = 'blob'; Maximum = $record.Bounds[$name]; ExpectedDigest = $expectedDigest
       SaveAs = if ($name -ceq 'review-unit.txt') { $name } }
   }
+  # The receipt holds no digest of the two tree listings. The reader compares
+  # each object's bytes with the object ID, which shows both as intact.
   foreach ($name in @('public.tree', 'private.tree')) {
-    $requests += [pscustomobject]@{ Name = $name; Oid = $record.Entries[$name]; Type = 'blob'; Maximum = $record.Bounds[$name] }
+    $requests += [pscustomobject]@{ Name = $name; Oid = $record.Entries[$name]; Type = 'blob'; Maximum = $record.Bounds[$name]; ExpectedDigest = $null; SaveAs = $null }
   }
   $buffers = @{}
   $verifyLeaf = $ExecutionContext.SessionState.Module.NewBoundScriptBlock({
     param($Buffers, $Request, $Bytes)
+    if ($null -eq $Request.ExpectedDigest) { return }
     $digest = Get-CrgRetentionDigest -Bytes $Bytes
-    if ($Request.Name -cin @('public.tree', 'private.tree')) {
-      $Buffers.Add($Request.Name, $digest)
-      return
-    }
     if (-not [string]::Equals($digest, $Request.ExpectedDigest, [StringComparison]::Ordinal)) { throw "historical evidence '$($Request.Name)' differs from its recorded digest" }
     if ($null -ne $Request.SaveAs) { $Buffers[$Request.SaveAs] = $Bytes }
   })
@@ -745,6 +773,7 @@ function Read-CrgRetentionRecordEvidence {
   $originCommands = Get-CrgRetentionOriginCommands -Origin $record.Origin
   $pins = @{ ReviewUnitBytes = $buffers['review-unit.txt']; DescriptorSha256 = $descriptor.DescriptorSha256
     DisplayDiffSha256 = $descriptor.Fields['display-diff-sha256']; PublicObjectFormat = $Project.Domains.public.ObjectFormat; PrivateObjectFormat = $Project.Domains.private.ObjectFormat }
+  foreach ($name in $leaf.ReviewedPins.Keys) { $pins[$name] = $leaf.ReviewedPins[$name] }
   $grokModels = New-Object 'System.Collections.Generic.List[string]'
   foreach ($attempt in $record.Receipt.ReviewAttempts) {
     $stem = 'leg-' + $attempt.Leg + '-attempt-' + $attempt.Attempt
@@ -771,7 +800,7 @@ function Read-CrgRetentionRecordEvidence {
       $null = & $reader -Bytes $artifacts['.exhaustion'] @pins -ExpectedBackend $attempt.ActualProvider -ScheduledPassCount $attempt.ScheduledPassCount
     }
   }
-  return [pscustomobject]@{ Buffers = $buffers; GrokModels = $grokModels }
+  return [pscustomobject]@{ GrokModels = $grokModels }
 }
 
 # Whether another attachment's review covers a private commit: a retained pair
@@ -838,7 +867,7 @@ function Test-CrgReviewedPrivateCommit {
 # that baseline is decided once, when the attachment captures its review
 # input (Test-CrgReviewedPrivateCommit). The readers of the stored record do
 # not repeat that lookup (operator decision 2026-12-10: once per attachment,
-# not on each later read or push). Retention, the push check and the
+# not on each later read). Retention and the
 # attachment correction anchor call this, so no record they accept names any
 # other tree. $PrivateParent is the parsed parent commit, null for new
 # private history.
@@ -948,9 +977,9 @@ function Get-CrgRetentionPayload {
   $fields = $receipt.Fields; $runtime = $ProjectContext.Runtime
   $templateName = 'scripts/codex/review-prompt-template.md'
   if (-not [string]::Equals($runtime.Id, $fields['runtime-manifest-sha256'], [StringComparison]::Ordinal) -or $runtime.Payloads[$templateName].Bytes -isnot [byte[]]) { throw 'retention requires the exact recorded retained runtime and template' }
-  # The receipt reader also accepts the Grok third attempt of earlier runtimes
-  # for push guards. Retention runs only under the recording runtime, which
-  # schedules Codex, Claude and Gemini and at most two attempts per leg.
+  # The receipt reader also accepts the Grok third attempt that a preceding
+  # receipt of an earlier runtime can hold. Retention runs only under the recording runtime, which
+  # schedules no Grok and at most two attempts per leg.
   if (@($receipt.ReviewAttempts | Where-Object { [string]::Equals($_.ActualProvider, 'grok', [StringComparison]::Ordinal) -or $_.Attempt -gt 2 }).Count -gt 0) { throw 'retained pair names a Grok or third attempt, which the recording runtime cannot schedule' }
   $expected = @{ 'public-git-dir' = $ProjectContext.Domains.public.GitDir
     'public-common-dir' = $ProjectContext.Domains.public.CommonDir; 'private-git-dir' = $ProjectContext.Domains.private.GitDir
@@ -963,6 +992,8 @@ function Get-CrgRetentionPayload {
       $TreeBytes['public'] -isnot [byte[]] -or $TreeBytes['private'] -isnot [byte[]] -or
       $null -eq $ReviewAttempts -or $ReviewAttempts.Count -ne $receipt.ReviewAttempts.Count) { throw 'retention payload has incomplete input or attempt buffers' }
   $files = Get-CrgRetentionFiles -Receipt $receipt -ReceiptBytes $ReceiptBytes -DescriptorBytes $DescriptorBytes -Buffers $Buffers -TreeBytes $TreeBytes -ReviewAttempts $ReviewAttempts
+  $leaf = Read-CrgRetentionDescriptorLeaf -ProjectContext $ProjectContext -Receipt $receipt -Bytes $DescriptorBytes
+  $DescriptorBytes = $leaf.DescriptorBytes
   $results = [ordered]@{}; $contextBlobs = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
   $contextModule = (Get-CrgRetentionCommand -Module central-context -Name Read-CrgCentralPreparationSource).Module
   $readListing = $contextModule.NewBoundScriptBlock({
@@ -1103,6 +1134,7 @@ function Get-CrgRetentionPayload {
   if ([string]::Equals($Origin, 'first-attachment-v1', [StringComparison]::Ordinal) -and $metadata.ReviewUnit.RequiresReview -ne $true) { throw 'initial retention cannot omit mandatory review for unchanged adoption' }
   $pins = @{ ReviewUnitBytes = $Buffers['review-unit.txt']; DescriptorSha256 = $descriptorSha
     DisplayDiffSha256 = $metadata.Descriptor.Fields['display-diff-sha256']; PublicObjectFormat = $formats.PublicObjectFormat; PrivateObjectFormat = $formats.PrivateObjectFormat }
+  foreach ($name in $leaf.ReviewedPins.Keys) { $pins[$name] = $leaf.ReviewedPins[$name] }
   foreach ($name in @($originCommands.SuccessfulArtifact, $originCommands.Artifact, $originCommands.Exhaustion)) { $null = Get-CrgRetentionCommand -Module paired-governance -Name $name }
   for ($i = 0; $i -lt $receipt.ReviewAttempts.Count; $i++) {
     $record = $receipt.ReviewAttempts[$i]; $attempt = $ReviewAttempts[$i]
@@ -1147,11 +1179,10 @@ function Get-CrgRetentionPayload {
           $previous.Receipt.Fields[$domain + '-tree'] -cne $results[$domain].Parent.TreeOid) { throw 'preceding retained results differ from the recorded ordinary parents or trees' }
     }
     # The predecessor's own result ref is required whatever the public parent:
-    # the push check requires that exact ref for every receipt in the chain, so
-    # accepting a successor without it would complete a chain that push refuses.
+    # the ref keeps that commit reachable after a public reset or rewrite.
     if ((Get-CrgRetentionRef -ProjectContext $ProjectContext -Domain public -Ref ('refs/crg-results/' + $previous.Receipt.Fields['public-result'])) -cne $previous.Receipt.Fields['public-result']) { throw 'preceding public result retention is absent or conflicting' }
   }
-  return [pscustomobject]@{ Receipt = $receipt; Files = $files; Metadata = $metadata; ContextBlobBuffers = $contextBlobs; Sources = $sources; ContextBytes = $contextTotal }
+  return [pscustomobject]@{ Receipt = $receipt; Files = $files; DescriptorBytes = $DescriptorBytes; Metadata = $metadata; ContextBlobBuffers = $contextBlobs; Sources = $sources; ContextBytes = $contextTotal }
 }
 
 function Read-CrgRetentionCore {
@@ -1204,7 +1235,7 @@ function Read-CrgRetentionCore {
     $validation = if ([string]::Equals($Origin, 'paired-v1', [StringComparison]::Ordinal)) { 'retained-ordinary-pair-identity' } else { 'retained-first-attachment-identity' }
     $result = [pscustomobject]@{ Origin = $Origin; ReceiptSha256 = $ReceiptSha256; ReceiptBytes = $record.ReceiptBytes; Receipt = $record.Receipt
       PrivateRef = $record.Ref; PrivateCommitOid = $record.CommitOid; PrivateTreeOid = $record.TreeOid; PublicRef = $publicRef
-      Files = $files; Metadata = $payload.Metadata; ContextBlobBuffers = $payload.ContextBlobBuffers
+      Files = $files; DescriptorBytes = $payload.DescriptorBytes; Metadata = $payload.Metadata; ContextBlobBuffers = $payload.ContextBlobBuffers
       ValidationState = $validation; ReadyForPublication = $false }
   } catch {
     $preserveCustody = Save-CrgRetentionUncertainPins -Failure $_.Exception -Pins $custody -ProjectContext $ProjectContext
@@ -1281,7 +1312,7 @@ function Write-CrgRetentionCore {
     [Parameter(Mandatory = $true)][object]$CapturedInput,
     [Parameter(Mandatory = $true)][object[]]$ReviewAttempts,
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:paired-v1|first-attachment-v1)\z', Options = 'None')][string]$Origin,
-    [byte[]]$AttachmentBytes, [Diagnostics.Stopwatch]$PhaseTimer)
+    [byte[]]$AttachmentBytes, [Diagnostics.Stopwatch]$PhaseTimer, [object]$ReviewedInput)
   $writePhaseTiming = if ($null -ne $PhaseTimer) {
     $timingCommand = Get-CrgRetentionCommand -Module central-context -Name Write-CrgPhaseTiming
     $payloads = $ProjectContext.Runtime.Payloads
@@ -1296,7 +1327,9 @@ function Write-CrgRetentionCore {
   try {
     if ($null -eq $CapturedInput -or $null -eq $CapturedInput.Bundle -or $CapturedInput.Bundle.DescriptorBytes -isnot [byte[]] -or
         $CapturedInput.Bundle.Buffers -isnot [System.Collections.IDictionary] -or $CapturedInput.Indexes -isnot [System.Collections.IDictionary]) { throw 'retention requires the captured fixed bundle and domain listings' }
-    $payload = Get-CrgRetentionPayload -ProjectContext $ProjectContext -ReceiptBytes $ReceiptBytes -DescriptorBytes $CapturedInput.Bundle.DescriptorBytes -Buffers $CapturedInput.Bundle.Buffers -TreeBytes @{ public = $CapturedInput.Indexes.public.TreeBytes; private = $CapturedInput.Indexes.private.TreeBytes } -ReviewAttempts $ReviewAttempts -Origin $Origin -AttachmentBytes $AttachmentBytes
+    $descriptorBytes = $CapturedInput.Bundle.DescriptorBytes
+    if ($null -ne $ReviewedInput) { $descriptorBytes = [byte[]]($descriptorBytes + $ReviewedInput.Bundle.DescriptorBytes + $ReviewedInput.Bundle.Buffers['review-unit.txt']) }
+    $payload = Get-CrgRetentionPayload -ProjectContext $ProjectContext -ReceiptBytes $ReceiptBytes -DescriptorBytes $descriptorBytes -Buffers $CapturedInput.Bundle.Buffers -TreeBytes @{ public = $CapturedInput.Indexes.public.TreeBytes; private = $CapturedInput.Indexes.private.TreeBytes } -ReviewAttempts $ReviewAttempts -Origin $Origin -AttachmentBytes $AttachmentBytes
     if ([string]::Equals($Origin, 'first-attachment-v1', [StringComparison]::Ordinal)) {
       foreach ($domain in @('public', 'private')) {
         $parent = $payload.Receipt.Fields[$domain + '-parent']
@@ -1366,7 +1399,7 @@ function Write-CrgPairRetention {
     [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][byte[]]$ReceiptBytes,
     [Parameter(Mandatory = $true)][object]$CapturedInput,
     [Parameter(Mandatory = $true)][object[]]$ReviewAttempts,
-    [Diagnostics.Stopwatch]$PhaseTimer)
+    [Diagnostics.Stopwatch]$PhaseTimer, [object]$ReviewedInput)
   return Write-CrgRetentionCore @PSBoundParameters -Origin 'paired-v1'
 }
 

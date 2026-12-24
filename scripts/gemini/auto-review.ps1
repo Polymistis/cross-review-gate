@@ -19,13 +19,17 @@
 #     allow rule covers, the file server's tools are allowed, and deny
 #     rules name commands, file writes, built-in file reads and URL access.
 #     Of those rules, the ones for commands, file writes and built-in reads
-#     were seen enforced; the URL rules were not run. The host relies on
-#     explicit tool rules and a second layer in the review root: the `crg-reviewer` agent,
-#     whose definition lists `finish` as its only built-in tool, the
-#     read-only file server scripts/gemini/search-mcp.ps1, and the
-#     PreToolUse guard scripts/gemini/path-jail-hook.ps1. `agy` finds that
-#     harness through a drive letter; the comment at this file's
-#     RunInReviewRoot states what follows from that.
+#     were seen enforced; the URL rules were not, because no run offered a
+#     tool they name. The settings do not carry every limit: under the
+#     settings alone, the default agent searched the web and started a
+#     subagent. The second layer refuses those: the `crg-reviewer` agent in
+#     the provider snapshot's review root, whose definition lists `finish` as
+#     its only built-in tool, with the read-only file server
+#     scripts/gemini/search-mcp.ps1. A guard program that `agy` starts before
+#     each tool call costs about half a second for each; only a call that
+#     passes both layers would justify one.
+#     `agy` finds the agent through a drive letter; the comment at this
+#     file's RunInReviewRoot states what follows from that.
 #   - Instructions. The agent definition sets `inheritCustomizations: false`,
 #     and the flow refuses an AGENTS.md or GEMINI.md in a folder above the
 #     review root. The trusted sources are the agent definition and the
@@ -52,12 +56,16 @@ param(
   [ValidatePattern('(?-i)\A(?:paired-v1|first-attachment-v1)\z')][string]$PreparedOrigin = 'paired-v1',
   [Parameter(Mandatory = $true, ParameterSetName = 'PreparedPair')]
   [string]$OutDir,
-  # The most capable tier, for the reason the Claude wrapper defaults to its
-  # most capable model: review quality, not speed or cost per pass.
-  [ValidatePattern('(?-i)\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z')][string]$Model = 'gemini-4-neon-xhigh'
+  # The reasoning level and the closing question of the prompt, both from the
+  # schedule in Get-CrgPairedSessionPolicy (paired-review-session.psm1).
+  [Parameter(Mandatory = $true, ParameterSetName = 'PreparedPair')]
+  [ValidatePattern('(?-i)\A(?:low|medium|high|xhigh|max)\z')][string]$ReasoningEffort,
+  [Parameter(Mandatory = $true, ParameterSetName = 'PreparedPair')]
+  [ValidatePattern('(?-i)\A(?:state|results)\z')][string]$Question
 )
 
 $ErrorActionPreference = 'Stop'
+$Model = "gemini-4-neon-$ReasoningEffort"
 
 # Dot-sourced, so that the shared functions run in this script's own scope
 # (the file's header gives the reason).
@@ -208,17 +216,14 @@ function Build-GeminiArgs {
 }
 
 $adversarialSystemPrompt = @'
-You are running as the ADVERSARIAL REVIEW step in this project's strict
-review gate. Your job is to FIND DEFECTS, not to be agreeable. Apply the
-verdict contract (per-category enumeration, severity tiers, VERDICT line)
-exactly as the prompt template specifies; the wrapper parses your output.
+You are the ADVERSARIAL REVIEW step of a strict review gate. Another agent
+session wrote the change. Your job is to find what is really wrong with it,
+not to be agreeable, also when the author is the same model as you or a fix
+sounds reasonable.
 
-Bias rule: this codebase is built by Claude, Codex and Gemini sessions
-working together. When you are reviewing code that another Gemini session
-wrote, do NOT pull punches because the author is the same model or because
-a fix sounds reasonable. Missing a real BLOCKER is worse than reporting an
-additional QUALITY finding. Apply the template's scope, evidence, and
-severity rules to every finding.
+Judge the whole change by your own work. Do not trust the commit message, and
+do not stop after the first finding. Complete both diff sweeps and every
+category check.
 
 Output ONLY the verdict, with every line the prompt template's output
 format gives for your result and no other line; the template decides the
@@ -370,14 +375,13 @@ function Resolve-GeminiReview {
 # can no longer be exchanged.
 #
 # Then the programs of the harness the snapshot writes into the `agy`
-# configuration: this PowerShell program, the file server script and the
-# hook script. `agy` starts them for as long as the review runs, so each is
+# configuration: this PowerShell program and the file server script. Each is
 # held (Open-CrgReviewProgramHold) and named by its volume's GUID, which a
-# changed drive letter does not redirect. The scripts are files of the
-# executed release, and each held file is compared with the release
+# changed drive letter does not redirect. The script is a file of the
+# executed release, and the held file is compared with the release
 # manifest's entry (Assert-CrgPairedHostRuntimeFile), so what `agy` starts
 # is the release's payload and not another file the script folder's path
-# led to. The scripts take the hold's `\\?\Volume{...}` spelling. The
+# led to. The script takes the hold's `\\?\Volume{...}` spelling. The
 # program takes `\\.\Volume{...}`: on
 # 2026-12-01 (Windows PowerShell 5.1) powershell.exe did not start from the
 # `\\?\` spelling (the call operator: "Unknown error (0xfffffffe)";
@@ -406,14 +410,11 @@ function Get-GeminiSnapshotArguments {
   $programName = if ([string]::Equals($PSVersionTable.PSEdition, 'Desktop', [System.StringComparison]::Ordinal)) { 'powershell.exe' } else { 'pwsh.exe' }
   $program = Open-CrgReviewProgramHold -Path (Join-Path $PSHOME $programName)
   $fileServer = Open-CrgReviewProgramHold -Path (Join-Path $PSScriptRoot 'search-mcp.ps1')
-  $hook = Open-CrgReviewProgramHold -Path (Join-Path $PSScriptRoot 'path-jail-hook.ps1')
   Assert-CrgPairedHostRuntimeFile -HostInput $Context.HostInput -RelativePath 'scripts/gemini/search-mcp.ps1' -File $fileServer.File
-  Assert-CrgPairedHostRuntimeFile -HostInput $Context.HostInput -RelativePath 'scripts/gemini/path-jail-hook.ps1' -File $hook.File
   return @{
     GeminiRuntimePaths = @{
       PowerShellExe     = '\\.\' + ([string]$program.VolumePath).Substring(4)
       McpServerScript   = [string]$fileServer.VolumePath
-      HookScript        = [string]$hook.VolumePath
       AgentSystemPrompt = $adversarialSystemPrompt
     }
   }
@@ -421,7 +422,7 @@ function Get-GeminiSnapshotArguments {
 
 Invoke-CrgReviewHost -PreparedPairPath $PreparedPairPath -PreparedPairSha256 $PreparedPairSha256 `
   -PreparedPublicTreeSha256 $PreparedPublicTreeSha256 -PreparedPrivateTreeSha256 $PreparedPrivateTreeSha256 `
-  -PreparedOrigin $PreparedOrigin -OutDir $OutDir -Provider @{
+  -PreparedOrigin $PreparedOrigin -OutDir $OutDir -Question $Question -Provider @{
     Name                 = 'gemini'
     LogTag               = '[auto-review:gemini]'
     HostScriptPath       = $PSCommandPath
@@ -432,10 +433,10 @@ Invoke-CrgReviewHost -PreparedPairPath $PreparedPairPath -PreparedPairSha256 $Pr
     # where %TEMP% lies below the user's home folder, that folder is above
     # the review root and holds the user's own `.gemini` folder.
     InstructionFileNames = @('AGENTS.md', 'GEMINI.md')
-    # agy takes the agent definition, the hook list and the file server
-    # configuration from its working folder: the agy documentation read on
-    # 2026-12-02 names the working folder, the user profile and an installed
-    # plugin as their sources. For the agent definition the spellings of
+    # agy takes the agent definition and the file server configuration from
+    # its working folder: the agy documentation read on 2026-12-02 names the
+    # working folder, the user profile and an installed plugin as their
+    # sources. For the agent definition the spellings of
     # that folder were run. On 2026-12-02 agy 1.5.21, asked for an agent
     # that does not exist, listed a folder's custom agent when its working
     # folder was spelled `C:\...`, `\\?\C:\...` or `\\.\C:\...`, and
@@ -444,8 +445,8 @@ Invoke-CrgReviewHost -PreparedPairPath $PreparedPairPath -PreparedPairSha256 $Pr
     # `\\.\Global\`, `\\?\GLOBALROOT\GLOBAL??\` or `\\.\GLOBALROOT\GLOBAL??\`
     # before the drive letter, and as `\\localhost\<letter>$` or
     # `\\127.0.0.1\<letter>$`; on 2026-12-01 a volume-named folder given
-    # with --add-dir gave the same. The hook list and the file server
-    # configuration were not run under those spellings. So the working
+    # with --add-dir gave the same. The file server configuration
+    # was not run under those spellings. So the working
     # folder keeps the drive-letter spelling, under which reviews completed
     # with the agent and the file server in use.
     #
@@ -453,10 +454,10 @@ Invoke-CrgReviewHost -PreparedPairPath $PreparedPairPath -PreparedPairSha256 $Pr
     # scratch folder (the hold of the settings file, taken before the
     # snapshot is made), and the review root with its folders and files
     # (the snapshot). Not held: the drive letter. Made to lead elsewhere
-    # while agy starts, it gives agy another folder's agent text, hook list
-    # and file server command. The tool limits of the session settings do
-    # not come from that folder; the second layer, the agent definition and
-    # the hook, does (this file's header). Operator ruling of 2026-12-02: a
+    # while agy starts, it gives agy another folder's agent text and file
+    # server command. The tool limits of the session settings do not come
+    # from that folder; the second layer, the agent definition, does (this
+    # file's header). Operator ruling of 2026-12-02: a
     # drive letter changed while a review runs is not handled, and nothing
     # is to be built against it. Do not name the working folder by volume
     # without a run that shows agy finding its agent there.

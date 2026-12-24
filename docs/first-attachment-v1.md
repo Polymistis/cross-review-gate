@@ -65,7 +65,7 @@ identity prefix has the ordinary field order, with exactly these differences:
   parent as its private result. The record grammar checks a tree identity and
   requires the empty tree for an `absent` parent; `Assert-CrgFirstAttachmentBaseline`
   in `paired-retention.psm1` admits only the empty tree or the adopted parent's
-  tree, for retention, the push check and the attachment correction anchor.
+  tree, for retention and the attachment correction anchor.
 - No `previous-pair` record is permitted.
 
 All other identity fields remain mandatory, including the proposed attachment

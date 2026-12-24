@@ -344,6 +344,21 @@ function Get-CrgProjectPreparation {
   }
 }
 
+# A review reads the rules of its governing mode only: 'prototype' under a valid
+# prototype declaration, 'other' under everything else, so that an absent or
+# malformed declaration keeps the stricter rules.
+function Select-CrgModeRulesTemplate {
+  param([byte[]]$TemplateBytes, [string]$ModeState, [object]$Mode)
+  $prototype = [string]::Equals($ModeState, 'valid', [StringComparison]::Ordinal) -and [string]::Equals($Mode.Mode, 'prototype', [StringComparison]::Ordinal)
+  $keep = if ($prototype) { 'prototype' } else { 'other' }
+  $text = $script:CrgUtf8Strict.GetString($TemplateBytes)
+  $section = [regex]'(?ms)^<!-- crg-mode-rules v1 (prototype|other) BEGIN -->\n((?:(?!^<!-- crg-).)*)^<!-- crg-mode-rules v1 \1 END -->\n'
+  # An unpaired marker would drop shared rules or mix the two rule sets.
+  if ([regex]::Matches($text, '(?m)^<!-- crg-mode-rules').Count -ne 2 * $section.Matches($text).Count) { throw 'project mode rules have an unpaired or unknown boundary' }
+  $text = $section.Replace($text, [Text.RegularExpressions.MatchEvaluator]{ param($match) if ([string]::Equals($match.Groups[1].Value, $keep, [StringComparison]::Ordinal)) { $match.Groups[2].Value } else { '' } })
+  return ,($script:CrgUtf8NoBom.GetBytes($text))
+}
+
 function Select-CrgScopedCaptureTemplate {
   param([byte[]]$TemplateBytes, [byte[]]$AuthorityBytes)
   # Only the release template owns these boundaries. Project values can quote
@@ -376,6 +391,7 @@ function Get-CrgRenderedPreparationPolicy {
   if ($roles.Length -gt 262144) { throw 'rendered project roles exceed the byte bound' }
   $null = Get-CrgPreparationRoleLayout -Bytes $TemplateBytes
   $null = Get-CrgPreparationUnitTestLayout -Bytes $TemplateBytes
+  $TemplateBytes = Select-CrgModeRulesTemplate -TemplateBytes $TemplateBytes -ModeState $ModeState -Mode $Mode
   $TemplateBytes = Select-CrgScopedCaptureTemplate -TemplateBytes $TemplateBytes -AuthorityBytes $values.Blocks['scoped-authority']
   $prompt = Invoke-CrgInstallValueRender -Values $values -TemplateBytes $TemplateBytes -Target 'review-prompt'
   $layout = Get-CrgPreparationRoleLayout -Bytes $prompt

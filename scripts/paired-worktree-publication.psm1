@@ -1,6 +1,7 @@
 # A reviewed commit comes entirely from the captured trees. Git's live index
 # retains independent staging, including unresolved stages outside the change.
 $script:CrgProjectionOwners = [Runtime.CompilerServices.ConditionalWeakTable[object,object]]::new()
+$script:CrgIndexLockLeftover = "'{0}' blocks every change to the index. The file is left over from an interrupted command and can be deleted when no Git command is running in this checkout; then repeat the request"
 
 function Get-CrgProjectionCommands {
   param($Operation)
@@ -123,13 +124,14 @@ function Get-CrgProjectionDelta {
       $namespaces.Add($prefixes)
     }
   }
-  $delta = @{ Changes=$changes; Namespaces=$namespaces; Zero=('0' * $captured.TreeOid.Length) }
+  $delta = @{ Changes=$changes; Namespaces=$namespaces; Zero=('0' * $captured.TreeOid.Length)
+    Newer=[Collections.Hashtable]::new([StringComparer]::Ordinal) }
   $Owner.Deltas.Add($domain,$delta)
   return $delta
 }
 
 function Get-CrgProjectionPlan {
-  param($Commands, $State, $Delta, [switch]$RequireProjected)
+  param($Commands, $State, $Delta, [switch]$RequireProjected, [switch]$KeepNewer)
   $domain = $State.Domain
   if ($Delta.Changes.get_Count() -eq 0) { return [pscustomobject]@{ Expected=$null; Update=[byte[]]@() } }
   $index = Read-CrgProjectionIndex $Commands $State
@@ -141,7 +143,17 @@ function Get-CrgProjectionPlan {
     $new = if ($null -ne $entry.After) { 'H ' + $entry.After + ' 0 0' }
     $actual = $index[$path]
     if ([StringComparer]::Ordinal.Equals($actual,$new)) { continue }
-    if ($RequireProjected -or -not [StringComparer]::Ordinal.Equals($actual,$old)) { throw "working $domain index conflicts with reviewed path '$path'" }
+    if ($Delta.Newer.ContainsKey($path) -and [StringComparer]::Ordinal.Equals($actual,$Delta.Newer[$path])) { continue }
+    if ($KeepNewer -and -not [StringComparer]::Ordinal.Equals($actual,$old)) {
+      # The index agreed with the reviewed path when the review began, so this
+      # entry was staged since. It stays staged on top of the landed content.
+      $Delta.Newer[$path] = $actual
+      continue
+    }
+    if ($RequireProjected) { throw "working $domain index conflicts with reviewed path '$path'" }
+    if (-not [StringComparer]::Ordinal.Equals($actual,$old)) {
+      throw "'$path' is staged in the $domain index in a version that differs from the file on disk. Stage the file again with -Stage, then repeat the request"
+    }
     if ($null -eq $new) {
       $null = $remove.Append('0 ').Append($Delta.Zero).Append([char]9).Append($path).Append([char]0)
       $null = $expected.Remove($path)
@@ -160,7 +172,12 @@ function Get-CrgProjectionPlan {
         $shape = $null
         if ($prefixes.TryGetValue($prefix,[ref]$shape) -and
             (-not [StringComparer]::Ordinal.Equals($shape.Path,$prefix) -or $shape.Kind -ceq 'F' -or $prefix.Length -eq $path.Length)) {
-          throw "working $domain index path '$path' overlaps the reviewed namespace"
+          # A reviewed path that the index will not hold cannot collide: the
+          # change removes it, or a newer entry of the author stays in its place.
+          $entry = $Delta.Changes[$shape.Path]
+          if ($null -eq $entry -or ($null -ne $entry.After -and -not $Delta.Newer.ContainsKey($shape.Path))) {
+            throw "working $domain index path '$path' overlaps the reviewed namespace"
+          }
         }
         $separator = $prefix.LastIndexOf([char]'/')
         if ($separator -lt 0) { break }
@@ -256,10 +273,17 @@ function Set-CrgProjectionDomain {
   } $State ([IO.Path]::GetDirectoryName($domain.IndexPath))
   Initialize-CrgIndexRename
   $inputFile = & $Commands['New-CrgCandidateControl'] $State $State.Directory 'projection.stdin' $Plan.Update
-  $errno = 0
-  $lock = [CrgAttributeNeutral.NativeV1]::CreatePublicationFileRelative($parent.Handle,$lockLeaf,[ref]$errno)
+  $errno = 0; $waited = [Diagnostics.Stopwatch]::StartNew()
+  while ($true) {
+    $lock = [CrgAttributeNeutral.NativeV1]::CreatePublicationFileRelative($parent.Handle,$lockLeaf,[ref]$errno)
+    # The author's own Git commands hold this lock for moments at a time.
+    if (($null -ne $lock -and -not $lock.IsInvalid) -or $errno -notin @(80,183) -or $waited.Elapsed.TotalSeconds -ge 30) { break }
+    if ($null -ne $lock) { $lock.Dispose() }
+    Start-Sleep -Milliseconds 200
+  }
   if ($null -eq $lock -or $lock.IsInvalid) {
     if ($null -ne $lock) { $lock.Dispose() }
+    if ($errno -in @(80,183)) { throw ($script:CrgIndexLockLeftover -f $lockPath) }
     throw "working index lock could not be acquired at '$lockPath' (Win32 $errno)"
   }
   $environment = $State.EnvironmentEntries
@@ -332,7 +356,7 @@ function Set-CrgProjectionDomain {
 }
 
 function Invoke-CrgWorktreeIndexProjection {
-  param($Operation,$CapturedInput,[switch]$Apply)
+  param($Operation,$CapturedInput,[switch]$Apply,[switch]$BeforeReview)
   $commands = Get-CrgProjectionCommands $Operation
   $project = $Operation.ProjectContext
   $owner = Get-CrgProjectionOwner $commands $Operation $CapturedInput
@@ -350,9 +374,20 @@ function Invoke-CrgWorktreeIndexProjection {
       & $commands['Assert-CrgOperationGitNamespace'] -State $state
       $pins[$name] = Get-CrgProjectionIndexPin $commands $state $domain.IndexPath
       $delta = Get-CrgProjectionDelta $commands $state $owner
-      $plans[$name] = Get-CrgProjectionPlan $commands $state $delta -RequireProjected:(-not $Apply)
+      $plans[$name] = Get-CrgProjectionPlan $commands $state $delta -RequireProjected:(-not ($Apply -or $BeforeReview)) -KeepNewer:$Apply
     }
     & $commands['Assert-CrgPairedOperationReads'] -Owner $Operation.ReadOwner
+    if ($BeforeReview) {
+      # The landing would meet the same file only after a complete review.
+      $waited = [Diagnostics.Stopwatch]::StartNew()
+      foreach ($state in $states) {
+        $lockPath = $project.Domains[$state.Domain].IndexPath + '.lock'
+        while ($plans[$state.Domain].Update.Length -gt 0 -and [IO.File]::Exists($lockPath)) {
+          if ($waited.Elapsed.TotalSeconds -ge 5) { throw ($script:CrgIndexLockLeftover -f $lockPath) }
+          Start-Sleep -Milliseconds 200
+        }
+      }
+    }
     if ($Apply) {
       foreach ($state in $states) {
         if ($plans[$state.Domain].Update.Length -gt 0) { Set-CrgProjectionDomain $commands $Operation $state $pins[$state.Domain] $plans[$state.Domain] }
@@ -377,7 +412,7 @@ function Set-CrgPairedWorktreeIndexProjection {
 
 function Assert-CrgPairedWorktreeIndexProjection {
   [CmdletBinding()]
-  param([Parameter(Mandatory=$true)]$Operation,[Parameter(Mandatory=$true)]$CapturedInput)
+  param([Parameter(Mandatory=$true)]$Operation,[Parameter(Mandatory=$true)]$CapturedInput,[switch]$BeforeReview)
   Invoke-CrgWorktreeIndexProjection @PSBoundParameters
 }
 

@@ -11,14 +11,14 @@ this guide summarises it and adds the reviewer configuration a machine needs.
 - Git for Windows 2.41 or later. Source publication probes Git's global
   `--attr-source=<tree>` option, with `check-attr` and with
   `hash-object --path --stdin`, and refuses when either probe fails.
-- The reviewer CLIs: Codex CLI, Claude Code 2.1.354 or later, and the
-  Antigravity `agy` CLI 1.5.21 or later, each installed and authenticated.
-  The reviewer of an ordinary change is picked among the providers other
-  than the author, and a review whose reviewer's CLI is absent fails closed
-  (configuration of Codex and Claude below). The Gemini wrapper opens `agy`
-  only as `agy\bin\agy.exe` below the Windows local application data
-  folder, and refuses a run when a folder above the temporary review folder
-  holds an `AGENTS.md` or `GEMINI.md`.
+  Landing a reviewed change on a branch that another change moved during the
+  review needs Git 2.45 or later (`git merge-tree` with trees).
+- The reviewer CLIs: Codex CLI and Claude Code 2.1.354 or later, each
+  installed and authenticated. Each reviews the changes of the other, and a
+  review whose reviewer's CLI is absent fails closed (configuration of both
+  below). The Antigravity `agy` CLI 1.5.21 or later is needed only while Gemini
+  is switched on ("Backends" in README.md); the Gemini wrapper opens `agy` as
+  `agy\bin\agy.exe` below the Windows local application data folder.
 - An absolute machine-local runtime store outside source repositories, project
   Git metadata and extracted release input, whose parent folder exists.
 
@@ -59,11 +59,12 @@ Record the completion evidence that the "Completion evidence" section lists.
 
 Authenticate the Codex CLI with access to
 [GPT-6.3 Astra](https://learn.chatgpt.com/docs/models). Codex CLI 0.179.0
-supports the model and effort below. The minimum version is unverified.
+supports the model and effort of the gate. The minimum version is unverified.
 
-The gate requests
-`--model gpt-6.3-astra -c model_reasoning_effort="high"` for every Codex
-review pass. The wrapper also supplies `-s read-only -c approval_policy="never"`.
+The gate requests `--model gpt-6.3-astra` for every Codex review pass, at the
+reasoning effort given in "Review schedule" in
+`docs/paired-review-input-v1.md`. The wrapper also supplies
+`-s read-only -c approval_policy="never"`.
 These settings apply to the review process. Interactive Codex defaults in
 `~/.codex/config.toml` can stay unchanged.
 

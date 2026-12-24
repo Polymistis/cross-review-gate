@@ -66,7 +66,6 @@ function Get-CrgResumeStateCore {
   }
   return [pscustomobject]@{
     Schema = 1; Origin = $Origin; ValidationState = 'resume-identity-only'
-    WorktreeCandidate = $handoff.WorktreeCandidate
     State = $state; PointerState = $pointerState; Pointer = $pointer
     OperationId = $handoff.Fields['operation-id']; ProjectId = $handoff.Fields['project-id']
     HandoffSha256 = $handoff.HandoffSha256; ReceiptSha256 = $receipt.ReceiptSha256

@@ -114,7 +114,7 @@ function Invoke-CrgPairedTreeDiff {
     $marked = $_.Exception
     while ($null -ne $marked) {
       foreach ($key in $marked.Data.Keys) {
-        if ([System.Linq.Enumerable]::Contains([string[]]@('CrgPairedProcessSession', 'CrgPairRetentionUncertainReference', 'CrgUncertainGitChild', 'CrgPairedStageReadOwner', 'CrgCentralHistoryPins'), [string]$key, [System.StringComparer]::Ordinal)) { $retainCustody = $true }
+        if ([System.Linq.Enumerable]::Contains([string[]]@('CrgPairedProcessSession', 'CrgPairRetentionUncertainReference', 'CrgUncertainGitChild', 'CrgPairedStageReadOwner'), [string]$key, [System.StringComparer]::Ordinal)) { $retainCustody = $true }
       }
       $marked = $marked.InnerException
     }
@@ -633,7 +633,7 @@ function New-CrgPairedProviderSnapshotFromValidatedInput {
   $isGemini = [string]::Equals($Backend, 'gemini', [StringComparison]::Ordinal)
   if ($isGemini) {
     if ($null -eq $GeminiRuntimePaths) { throw 'Gemini provider snapshot requires runtime-owned harness paths' }
-    foreach ($key in @('PowerShellExe', 'McpServerScript', 'HookScript', 'AgentSystemPrompt')) {
+    foreach ($key in @('PowerShellExe', 'McpServerScript', 'AgentSystemPrompt')) {
       if ($GeminiRuntimePaths[$key] -isnot [string] -or [string]::IsNullOrWhiteSpace($GeminiRuntimePaths[$key])) { throw "Gemini provider snapshot requires '$key'" }
       $val = [string]$GeminiRuntimePaths[$key]
       if ($val.Contains([char]0)) { throw "Gemini provider snapshot value '$key' contains NUL" }
@@ -677,20 +677,8 @@ function New-CrgPairedProviderSnapshotFromValidatedInput {
       $null = New-CrgOwnedBinaryFile -Custody $snapshot.Custody -Parent $root -Leaf 'AGENTS.md' -Bytes $bytes -ExpectedSha256 $digest
     } elseif ($isGemini) {
       # The inventory's root line and the file server's arguments name the
-      # snapshot root by drive letter, as the published snapshot does. The
-      # spelling by the volume's GUID was tried on 2026-12-01 and refused in
-      # review on 2026-12-02: it is longer, and the file server bounds the
-      # root and an entry's path together, so an inventory with a deep entry
-      # that the drive-letter spelling admits would be refused. It guarded
-      # against a drive letter changed during the review alone, which the
-      # operator ruled out of scope on 2026-12-02.
+      # snapshot root by drive letter, the only spelling the file server takes.
       if ($root.Path.Contains('"') -or $root.Path -match '[\x00-\x1f\x7f]') { throw 'Gemini snapshot root path contains prohibited quoting or control characters' }
-      # Shared producer/consumer ceiling: each domain tree listing is bounded to
-      # 16 MiB (Read-CrgCentralTreeBytes); compact line-oriented records expand a
-      # >=55-byte ls-tree record by at most 93/55 (<1.70x) for files and shrink
-      # explicit empty directories (<1.0x), so every valid prepared pair fits
-      # strictly below 64 MiB (67108864 bytes).
-      $maxInventoryBytes = 67108864
       $rootPrefix = $root.Path + '\'
       $nonEmptyParents = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
       $inventoryList = New-Object 'System.Collections.Generic.List[object]'
@@ -742,13 +730,12 @@ function New-CrgPairedProviderSnapshotFromValidatedInput {
       }
       $inventoryBytes = $utf8NoBom.GetBytes($invSb.ToString())
       $invSb = $null
-      if ($inventoryBytes.Length -gt $maxInventoryBytes) {
-        throw 'Gemini snapshot inventory exceeds the shared 64 MiB producer/consumer bound'
-      }
       $inventoryPath = Join-Path $agentsDir.Path 'snapshot-inventory.txt'
       $agentBody = ([string]$GeminiRuntimePaths['AgentSystemPrompt']).Replace("`r`n", "`n").TrimEnd()
       # tools: [finish] omits every built-in filesystem/shell/web tool while keeping
       # a non-empty list (agy treats an empty tools list as unrestricted defaults).
+      # The header of scripts/gemini/auto-review.ps1 records which calls agy
+      # refused under this definition.
       # inheritMcp: false plus an isolated local plugin loads only the pinned
       # crg/search MCP server and prevents global or ambient MCP servers from loading.
       $agentMd = @(
@@ -760,8 +747,6 @@ function New-CrgPairedProviderSnapshotFromValidatedInput {
         'inheritMcp: false',
         'plugins:',
         '  - ../../plugins/crg',
-        'hooks:',
-        '  - ../../hooks.json',
         'tools:',
         '  - finish',
         'mainAgent: true',
@@ -771,27 +756,10 @@ function New-CrgPairedProviderSnapshotFromValidatedInput {
         $agentBody
       ) -join "`n"
       $psPath = [string]$GeminiRuntimePaths['PowerShellExe']
-      $hookPath = [string]$GeminiRuntimePaths['HookScript']
       $mcpPath = [string]$GeminiRuntimePaths['McpServerScript']
       $sha = [Security.Cryptography.SHA256]::Create()
       try {
         $inventoryDigest = ([BitConverter]::ToString($sha.ComputeHash($inventoryBytes))).Replace('-', '').ToLowerInvariant()
-        $hooksObj = [ordered]@{
-          'crg-readonly-guard' = [ordered]@{
-            PreToolUse = @(
-              [ordered]@{
-                matcher = '.*'
-                hooks = @(
-                  [ordered]@{
-                    type = 'command'
-                    command = ('"' + $psPath + '" -NoProfile -ExecutionPolicy Bypass -File "' + $hookPath + '"')
-                    timeout = 15
-                  }
-                )
-              }
-            )
-          }
-        }
         # Plugin name 'crg' + server name 'search' namespaces tools as
         # mcp_crg_search_<tool> and permission scope mcp(crg_search/*).
         $pluginManifestObj = [ordered]@{ name = 'crg' }
@@ -811,7 +779,6 @@ function New-CrgPairedProviderSnapshotFromValidatedInput {
         $harnessFiles = @(
           @{ Parent = $agentsDir; Leaf = 'snapshot-inventory.txt'; Bytes = $inventoryBytes; Digest = $inventoryDigest },
           @{ Parent = $reviewerDir; Leaf = 'agent.md'; Bytes = $utf8NoBom.GetBytes($agentMd + "`n"); Digest = $null },
-          @{ Parent = $agentsDir; Leaf = 'hooks.json'; Bytes = $utf8NoBom.GetBytes((ConvertTo-Json -InputObject $hooksObj -Depth 12).Replace("`r`n", "`n") + "`n"); Digest = $null },
           @{ Parent = $crgPluginDir; Leaf = 'plugin.json'; Bytes = $utf8NoBom.GetBytes((ConvertTo-Json -InputObject $pluginManifestObj -Depth 4).Replace("`r`n", "`n") + "`n"); Digest = $null },
           @{ Parent = $crgPluginDir; Leaf = 'mcp_config.json'; Bytes = $utf8NoBom.GetBytes((ConvertTo-Json -InputObject $mcpObj -Depth 12).Replace("`r`n", "`n") + "`n"); Digest = $null }
         )
@@ -1002,7 +969,17 @@ function Open-CrgPairedOperationLock {
     Initialize-CrgAttributeNeutralNative
     $parent = Enter-CrgAttributeNeutralDirectoryChain -Path $PublicGitDirectory -Pins $pins -DenyLeafRename
     $errorCode = 0
-    $handle = [CrgAttributeNeutral.NativeV1]::OpenOperationLockRelative($parent.Handle, [ref]$errorCode)
+    # Only a first attachment and Resume hold this lock through a review. Every
+    # other holder is done within seconds, or a few minutes on a large project,
+    # so an operation that meets one waits for it.
+    $waited = [Diagnostics.Stopwatch]::StartNew(); $shown = $false
+    while ($true) {
+      $handle = [CrgAttributeNeutral.NativeV1]::OpenOperationLockRelative($parent.Handle, [ref]$errorCode)
+      if (($null -ne $handle -and -not $handle.IsInvalid) -or $errorCode -ne 32 -or $waited.Elapsed.TotalMinutes -ge 3) { break }
+      if ($null -ne $handle) { $handle.Dispose(); $handle = $null }
+      if (-not $shown) { $shown = $true; Write-Host '[paired-operation] another gate operation holds this checkout; waiting for up to 3 minutes' }
+      Start-Sleep -Milliseconds 250
+    }
     # The lock file persists between operations; only an open handle holds the
     # lock. A sharing violation shows that some handle is open, not whose, and
     # access denied shows nothing about other operations, so neither message

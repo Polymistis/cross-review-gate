@@ -162,8 +162,8 @@ BLOCKER / QUALITY / NOTE tiers with strict fail-closed semantics. Only
 BLOCKER findings block (2026-07 severity contract): QUALITY findings
 pass the gate as non-blocking findings; NOTE is informational. A passing
 review shows its non-blocking findings to the session that submitted the
-change, for that session to fix as part of the current change or drop;
-no finding is recorded as work for a later session, and a passing
+change, for that session to fix, keep as a task or drop;
+the gate itself records none as work for a later session, and a passing
 review's findings are not shown to any later review. PASS lines state
 that a review covers the source diff only, not target execution or
 deployment readiness, and a passing review also prints a reminder to
@@ -174,7 +174,7 @@ work only (`docs/review-feedback-v1.md`).
 This package contains the central launcher and its release-local
 modules, the Codex, Claude and Gemini backend wrappers, the shared review
 prompt template, an author-side mechanical pre-pass linter that the
-launcher runs before review, an audit protocol for the review surface itself, and a bootstrap
+launcher runs before review outside prototype mode, an audit protocol for the review surface itself, and a bootstrap
 script that publishes releases into a central runtime store, installs
 the store's launcher and activates a release.
 
@@ -190,30 +190,37 @@ can be slotted in as a backend.
 
 ## Concepts
 
-- **Backends**: `codex` (Codex CLI / `gpt-6.3-astra` with `high` reasoning
-  effort for reviews), `claude`
+- **Backends**: `codex` (Codex CLI / `gpt-6.3-astra`), `claude`
   (Claude Code CLI / `claude-opus-5-6`) and `gemini` (Antigravity `agy`
-  CLI). Each can act as IMPLEMENTER
-  (the committer) or REVIEWER (the gate).
+  CLI / Gemini 4 Neon). Each can act as IMPLEMENTER (the committer) or
+  REVIEWER (the gate). `$CrgReviewProviders` at the top of
+  `scripts/paired-review-session.psm1` switches each REVIEWER on or off;
+  Gemini is off. A change to the table takes effect with the next activated
+  release. "Review schedule" in `docs/paired-review-input-v1.md` gives the
+  reasoning effort of a review.
 - **`-AuthoringAgent` names the IMPLEMENTER** (not the reviewer). The
   launcher's `-Commit` and `-Attach` take `-AuthoringAgent codex|claude|gemini`,
-  and the runtime policy selects one of the two providers other than the
-  author as reviewer. Which of the two is picked for each review run by the
-  operation id that the gate draws at random, so a change submitted again
-  can meet the other reviewer. A resumed operation keeps its id and its
-  schedule. A change to
-  `scripts/paired-review-session.psm1`, which
-  schedules the review legs, runs two review legs, one preferring Codex
-  and one preferring Claude, and each leg requires a separate complete
-  passing review of
-  the same candidate. No caller option selects or skips a provider.
+  and the runtime policy selects the reviewer among the providers that are
+  switched on and are not the author; between two, the operation id that the
+  gate draws at random picks one. The author's own provider reviews when no
+  other one is on, after token exhaustion, and in a change to the schedule
+  itself (the last two below). A resumed operation keeps its id and its
+  schedule. No caller option selects or skips a provider.
+- **One or two reviewers, by size**: a small change has one review leg. A
+  large one has two legs that run at the same time, each a separate complete
+  review of the whole candidate with its own closing question. A change to
+  `scripts/paired-review-session.psm1`, which schedules the review legs, has
+  two legs at any size, one preferring Codex and one preferring Claude. Every
+  leg runs to its end and every leg must pass, so the author receives all
+  findings of a round together. The limit and the providers are in "Review
+  schedule" in `docs/paired-review-input-v1.md`.
 - **Token-exhaustion fallback**: a wrapper exit 4 means
   POSITIVELY-IDENTIFIED token exhaustion (the wrapper recognized a
   CLI-owned limit signature and wrote a durable `.exhaustion.json`
   sidecar; anything ambiguous stays exit 3, fail-closed, never
   fallback-eligible). The review leg's next attempt then runs on the
-  other of Codex and Claude. The Gemini wrapper reports no exhaustion,
-  so a Gemini leg has one attempt.
+  other of Codex and Claude, when that one is switched on, with the leg's
+  question and its own reasoning effort.
   Cross-review is preferred; a fallback landing on the author's own
   provider is an internally recorded self-review accepted over a stalled
   gate. Routing is automatic and per operation. Provider identity and
@@ -236,12 +243,15 @@ can be slotted in as a backend.
 - **Project mode (`PROJECT-MODE.md`)**: a repo MAY declare its
   lifecycle phase in a root `PROJECT-MODE.md` (`mode:
   prototype|stabilizing|shipped`, an optional campaign line required for
-  `prototype`, and optional declared invariant surfaces — grammar in the
-  prompt template's `## Project mode` section; full doctrine in
-  `docs/project-mode-doctrine-v1.md`).
-  The declared mode governs behavior-preservation duties only, plus the code
-  unit-test scope when a project configures a prototype allowance. Code quality
-  is mode-invariant and the gate reviews at full strength in every mode.
+  `prototype`, and optional declared invariant surfaces — grammar and full
+  doctrine in `docs/project-mode-doctrine-v1.md`).
+  In prototype mode, the reviewer judges by the prompt template's section
+  `## The setting`: one operator is the only user. Unfinished features alone
+  warrant no finding. Ordinary product defects receive non-blocking feedback. Safety, security, privacy,
+  damage beyond disposable prototype data, review and publication safeguards,
+  explicit policy and declared invariants retain blocking protection; in
+  prototype mode a race that needs unlikely timing is a NOTE.
+  Review remains mandatory. The preceding approved mode governs each review.
   Code unit tests are banned by default, including on declared invariant
   surfaces; agent and reviewer instructions prohibit authoring, restoring,
   maintaining, or running code unit tests. Existing code unit tests and
@@ -261,7 +271,7 @@ can be slotted in as a backend.
   16 MiB selects `shipped` defaults, reported in the review's injected
   project-mode block, rather than blocking project work; a larger file is
   refused.
-  Completion is argued with
+  Outside prototype mode, completion is argued with
   the evidence contract (date + command + observed output + named
   revision per citation; build output, captured ordinary operation, and
   functional validation), not with test volume or banned code
@@ -286,15 +296,13 @@ can be slotted in as a backend.
 - [Codex CLI](https://github.com/openai/codex) installed and
   authenticated with access to GPT-6.3 Astra, AND
 - [Claude Code CLI](https://claude.com/claude-code) 2.1.354 or later
-  with an active subscription that includes Opus 5.6, AND the Antigravity
-  `agy` CLI 1.5.21 or later, installed and authenticated. An ordinary change
-  draws a reviewer from the providers other than the author. INSTALL.md states
-  where the Gemini wrapper looks for `agy`. The Claude wrapper requires
+  with an active subscription that includes Opus 5.6, installed and
+  authenticated. Each reviews the changes of the other, and after exhaustion
+  of the other its own. The Claude wrapper requires
   restricted mode and refuses missing, malformed, or older version output
   before launching a review
 - Each backend can run review; the audit protocol references
-  the backends' wrappers and the shared prompt template. Without `agy` a
-  review that draws Gemini fails closed
+  the backends' wrappers and the shared prompt template
 
 ## Install
 
@@ -337,11 +345,12 @@ Example paths for a local installation and an attached project follow.
 powershell -NoProfile -ExecutionPolicy Bypass -File 'E:\src\cross-review-gate\scripts\operator-push.ps1' -TargetRepo 'E:\src\project' -PushFrom 'E:\src\project-publisher' -Publish
 ```
 
-- Select the attached `main` checkout with `-TargetRepo`. During a review,
-  use `-PushFrom` with an idle, already attached worktree of the same
-  repository. The normal push hook runs under that worktree's independent
-  gate lock. Keep such a worktree available before an emergency. Omitting
-  `-PushFrom` uses the target, where an active review can block the hook.
+- Select the attached `main` checkout with `-TargetRepo`. The push hook
+  waits for up to three minutes while a gate operation captures or lands a
+  change there. The review between the two does not block the hook; only a
+  first attachment and Resume do. For those, use `-PushFrom` with an idle,
+  already attached worktree of the same repository, whose gate lock is
+  independent.
 - Omit `-Publish` for a read-only preview. Both worktrees need the same
   GitHub fetch and push URL on `origin`. Local `main` must already contain
   GitHub `main`. Fetch and integrate any missing commits first. Publication
@@ -373,8 +382,7 @@ cross-review-gate/
 │   │   └── auto-review.ps1            (Claude backend review wrapper)
 │   ├── gemini/
 │   │   ├── auto-review.ps1            (Gemini backend review wrapper)
-│   │   ├── search-mcp.ps1             (read-only file server for the Gemini reviewer)
-│   │   └── path-jail-hook.ps1         (tool guard for the Gemini reviewer)
+│   │   └── search-mcp.ps1             (read-only file server for the Gemini reviewer)
 │   └── shared/
 │       └── author-lint.ps1            (author-side mechanical pre-pass linter)
 ├── docs/

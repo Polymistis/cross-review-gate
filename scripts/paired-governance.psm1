@@ -202,9 +202,9 @@ function Read-CrgPairReceiptCore {
   for ($leg = 1; $leg -le [int]$legCount; $leg++) {
     if ($position -ge $lines.Count -or $lines[$position++] -cnotmatch '\Areview-leg ([12]) (codex|claude|gemini) ([1-9]|10)\z' -or [int]$Matches[1] -ne $leg) { throw 'paired receipt review legs are invalid or out of order' }
     $legs.Add([pscustomobject]@{ Leg = $leg; PreferredProvider = [string]$Matches[2]; RequiredPassCount = [int]$Matches[3] })
-    # Two legs are the schedule of a protected change, which names Codex and
-    # Claude under every author. The Gemini host runs one pass, and the
-    # reader of successful artifacts refuses any other count for it.
+    # Two legs name Codex and Claude alone (Get-CrgPairedSessionPolicy). The
+    # Gemini host runs one pass, and the reader of successful artifacts
+    # refuses any other count for it.
     if ([string]::Equals($legs[$leg - 1].PreferredProvider, 'gemini', [StringComparison]::Ordinal) -and ([int]$legCount -eq 2 -or $legs[$leg - 1].RequiredPassCount -ne 1)) { throw 'a paired receipt schedules Gemini for one leg of one pass' }
   }
   if ($position -ge $lines.Count) { throw 'paired receipt has no review-attempt count' }
@@ -292,14 +292,12 @@ function Read-CrgPairHandoffCore {
   $expected = Get-CrgHandoffFields -Receipt $receipt -Origin $Origin
   $lines = Read-CrgPairRecords -Bytes $Bytes -Maximum 16384
   $names = @(Get-CrgHandoffNames -Origin $Origin)
-  $worktreeCandidate = [string]::Equals($Origin, 'paired-v1', [StringComparison]::Ordinal) -and [string]::Equals($lines[0], 'crg-handoff v2', [StringComparison]::Ordinal)
-  if ($lines.Count -ne $names.Count + 1 -or (-not $worktreeCandidate -and -not [string]::Equals($lines[0], (Get-CrgPairOriginHeader -Origin $Origin -Handoff), [StringComparison]::Ordinal))) { throw 'paired handoff must contain the exact origin-specific records' }
+  if ($lines.Count -ne $names.Count + 1 -or -not [string]::Equals($lines[0], (Get-CrgPairOriginHeader -Origin $Origin -Handoff), [StringComparison]::Ordinal)) { throw 'paired handoff must contain the exact origin-specific records' }
   for ($i = 0; $i -lt $names.Count; $i++) {
     $value = Read-CrgPairField -Line $lines[$i + 1] -Name $names[$i]
     if (-not [string]::Equals($value, $expected[$names[$i]], [StringComparison]::Ordinal)) { throw "paired handoff field '$($names[$i])' differs from the immutable receipt" }
   }
-  $schema = if ($worktreeCandidate) { 2 } else { 1 }
-  return [pscustomobject]@{ Schema = $schema; WorktreeCandidate = $worktreeCandidate; HandoffSha256 = (Get-CrgPairDigest -Bytes $Bytes); Fields = $expected }
+  return [pscustomobject]@{ Schema = 1; HandoffSha256 = (Get-CrgPairDigest -Bytes $Bytes); Fields = $expected }
 }
 
 function New-CrgPairHandoffCore {
@@ -307,12 +305,10 @@ function New-CrgPairHandoffCore {
   param([Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][byte[]]$ReceiptBytes,
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PublicObjectFormat,
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:paired-v1|first-attachment-v1)\z', Options = 'None')][string]$Origin,
-    [switch]$WorktreeCandidate)
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:paired-v1|first-attachment-v1)\z', Options = 'None')][string]$Origin)
   $receipt = Read-CrgPairReceiptCore -Bytes $ReceiptBytes -PublicObjectFormat $PublicObjectFormat -PrivateObjectFormat $PrivateObjectFormat -Origin $Origin
   $fields = Get-CrgHandoffFields -Receipt $receipt -Origin $Origin
-  $header = if ($WorktreeCandidate) { 'crg-handoff v2' } else { Get-CrgPairOriginHeader -Origin $Origin -Handoff }
-  $lines = @($header) + @($fields.Keys | ForEach-Object { $_ + ' ' + $fields[$_] })
+  $lines = @(Get-CrgPairOriginHeader -Origin $Origin -Handoff) + @($fields.Keys | ForEach-Object { $_ + ' ' + $fields[$_] })
   $utf8 = New-Object Text.UTF8Encoding($false, $true)
   $bytes = $utf8.GetBytes(($lines -join "`n") + "`n")
   $null = Read-CrgPairHandoffCore -Bytes $bytes -ReceiptBytes $ReceiptBytes -PublicObjectFormat $PublicObjectFormat -PrivateObjectFormat $PrivateObjectFormat -Origin $Origin
@@ -372,8 +368,7 @@ function New-CrgPairHandoffBytes {
   param(
     [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][byte[]]$ReceiptBytes,
     [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PublicObjectFormat,
-    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat,
-    [switch]$WorktreeCandidate)
+    [Parameter(Mandatory = $true)][ValidatePattern('\A(?:sha1|sha256)\z', Options = 'None')][string]$PrivateObjectFormat)
   return ,(New-CrgPairHandoffCore @PSBoundParameters -Origin 'paired-v1')
 }
 
@@ -478,8 +473,7 @@ function Get-CrgPairArtifactHeader {
       -not [System.Linq.Enumerable]::Contains([string[]]@('codex', 'claude', 'gemini', 'grok'), [string]$Backend, [StringComparer]::Ordinal) -or $DurationSecs -cnotmatch '\A(?:0|[1-9][0-9]*)\z') { throw 'paired artifact has invalid caller identity or provider metadata' }
   # Byte grammar only. The Grok model and effort come from the central profile
   # table of the release that ran the review, which may differ from the
-  # current one; callers bind them exactly (live acceptance) or to the known
-  # model set (historical validation).
+  # current one; live acceptance binds them exactly.
   $modelOk = if ([string]::Equals($Backend, 'grok', [StringComparison]::Ordinal)) { $RequestedModel -cmatch '\Agrok-[0-9a-z.-]+\z' } else { [string]::Equals($RequestedModel, '-', [StringComparison]::Ordinal) }
   if (-not $modelOk) { throw 'paired artifact requested model differs from the existing provider grammar' }
   $effortOk = if ([string]::Equals($Backend, 'codex', [StringComparison]::Ordinal)) { $Effort -cmatch '\A(?:unknown|minimal|low|medium|high|xhigh|max)\z' }

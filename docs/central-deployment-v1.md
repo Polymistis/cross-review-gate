@@ -13,7 +13,8 @@ invocations retain the selected release through completion.
 
 Use Windows PowerShell 5.1 (included with Windows), Git for Windows, and the
 configured reviewer CLIs. The Codex route requires access to
-`gpt-6.3-astra` and requests `high` reasoning effort for each pass.
+`gpt-6.3-astra`. "Review schedule" in `paired-review-input-v1.md` gives the
+reasoning effort of each review.
 The Claude route requests `claude-opus-5-6` and
 requires [Claude Code 2.1.354 or later](https://code.claude.com/docs/en/model-config)
 with access to Opus 5.6. The gate rejects a verdict unless the final
@@ -504,9 +505,9 @@ git clone --bare --no-hardlinks --single-branch --branch <private branch> <proje
 git --git-dir=<new private database> fetch origin "refs/crg-pairs/*:refs/crg-pairs/*"
 ```
 
-`--no-hardlinks` keeps the object files of the two databases separate; the gate
-refuses an object file that has a second hard link. A copy without the records
-still attaches, with the complete private candidate reviewed.
+`--no-hardlinks` keeps the object files of the two databases separate, so that a
+damaged file harms only one of them. A copy without the records still attaches,
+with the complete private candidate reviewed.
 
 Use `-AuthoringAgent claude` or `-AuthoringAgent gemini` when Claude or Gemini
 authored the candidate. The author value
@@ -574,13 +575,18 @@ Open, Stage, Commit and Resume also remain available. Stage prepares the real
 indexes, and Commit reviews the staged candidate. Use Resume for interrupted
 publication.
 
+The checkout stays usable while a review runs, including for the review and landing
+of another change. Submit changes that are reviewed at the same time with
+`-Review -Land -Paths`, because Commit takes everything that is staged. A change
+that shares a file with one under review for landing is refused until that review
+has ended (`central-publication-v1.md`, "The checkout during a review").
+
 Native `git commit` is refused for both domains. Normal public pushes invoke the
-installed pre-push guard, which validates the gate's completed-pair history and is
+installed pre-push guard, which reads the gate's completed-pair history and is
 not optional. The guard names outgoing public commits that no receipt in the
 pushing attachment's completed-pair chain records as a changed public result
-and does not refuse the push for lacking such a receipt; its enumeration bounds
-still apply whoever made the commits (`central-guards-v1.md`). Open, Stage and Commit
-no longer compare the public branch tip with the preceding pair (operator decision
+and does not refuse the push for lacking such a receipt
+(`central-guards-v1.md`). Open, Stage and Commit no longer compare the public branch tip with the preceding pair (operator decision
 2026-11-23); the existing checks and bounds on what they read still apply to
 every commit (`central-publication-v1.md`). No push is required merely to install
 or confirm the gate.

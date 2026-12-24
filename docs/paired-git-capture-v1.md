@@ -185,13 +185,17 @@ threshold-triggered shared-index creation and the expiry that follows such
 creation in the real domain Git directory. Both index buffers are bounded to
 64 MiB. Capture their raw SHA256 digests and the resulting concrete,
 syntax-validated tree in the correct object database.
-Publication retains the original index and split-index backing leases through
-final ref/bookkeeping publication; selective metadata replacement does not
-release either file. Instruction materialization acquires this custody before
-collecting the staged inventory used for preservation decisions.
-Publication rechecks still derive the tree identity from the copied index and
-read a fresh listing from Git. Matching the SHA-256 digest with the validated
-capture preserves listing validation without parsing the same paths again.
+The leases on the original index and its split-index backing end with the project
+lock. A landing takes them anew when it sets the reviewed index entries, exchanges
+the lease on an index that this step replaces for one on the new file, and holds
+them through final ref/bookkeeping publication; selective metadata replacement
+does not release either file.
+Instruction materialization acquires this custody before collecting the staged
+inventory used for preservation decisions.
+First-attachment rechecks derive the tree identity from the copied index; a
+landing takes the tree identity from the review unit. Both read a fresh listing
+from Git. Matching the SHA-256 digest with the validated capture preserves
+listing validation without parsing the same paths again.
 Unmerged, missing-object or malformed-index states refuse normally through Git.
 No refresh, stage, ref update or repository-configuration mutation occurs here.
 The child can create a lock beside the owned copied index. The read-only copy

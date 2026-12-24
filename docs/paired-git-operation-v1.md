@@ -43,7 +43,7 @@ The hooks query distinguishes exit 1 with empty output (unset) from exit 0
 The query does not attest a dispatcher, approve a custom hook, or replace the
 coordinator's hook-preservation/refusal obligation. Global and system config are
 not replaced with `NUL`. The hooks query itself remains unbound, so a configured
-custom path still refuses. After guard admission, hook-capable mutations (`add`,
+custom path still refuses an attachment and a publication. After guard admission, hook-capable mutations (`add`,
 `update-index`, `read-tree` and `update-ref`) receive a command-scoped
 `core.hooksPath` binding to the retained domain projection at
 `<private-git-dir>/.crg-hooks-<guid>/<domain>`. The binding requires the registered
@@ -139,7 +139,8 @@ remain.
 Both databases must remain distinct, with exact common/object directories and
 positively absent object alternates. The public operation lock must match the
 captured public worktree Git directory. Runtime dependency paths, executable
-identity and bytes, and native directory/file custody are checked. Executable
+identity, and native directory/file custody are checked; the retained executable
+stream denies writes. Executable
 hard links are supported as read-only aliases; project and evidence leaves
 retain ordinary single-link requirements.
 
@@ -153,16 +154,6 @@ explicit expected-old identity, and require exact direct-ref reread.
 An exact direct loose-ref row can establish the branch identity in one native
 read. Packed, absent, symbolic or ambiguous refs still use the separate
 symbolic, existence and exact-name checks.
-
-Outgoing ancestry enumeration refuses existing graft/shallow overlays and binds
-`GIT_GRAFT_FILE` and `GIT_SHALLOW_FILE` to an owned immutable empty file. The file
-remains retained through every ancestry child and any uncertain cleanup; a later
-overlay insertion cannot alter the accepted outgoing set. Ambient override
-variables remain refused rather than used as caller-selected history controls.
-Every Git child runs with `advice.graftFileDeprecated=false`: Git 2.55 prints a
-graft-deprecation hint for any graft file, including the empty control file,
-and that hint in the merged transcript would make every ancestry result
-noncanonical.
 
 Admitted reference-transaction behavior remains enabled through the retained
 projection; unsupported custom hooks still refuse. All Git children

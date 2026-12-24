@@ -19,8 +19,9 @@
   completion report. It ALSO runs mechanically: the launcher's central
   publication (Invoke-CrgCentralAuthorLint in scripts/central-publication.psm1)
   runs it on the captured review input (-PairedInput or -FirstAttachmentInput)
-  as a fail-fast pre-pass before any reviewer starts, and ERROR-tier findings
-  stop the operation there. The launcher runs the retained copy of this file
+  as a fail-fast pre-pass before any reviewer starts, except for a project
+  whose governing mode is prototype, and ERROR-tier findings stop the
+  operation there. The launcher runs the retained copy of this file
   from the release selected for the operation (for Resume, the release
   recorded in its handoff), never the working tree, so an edit here takes
   effect only once a release carrying it is activated. Manual runs remain the

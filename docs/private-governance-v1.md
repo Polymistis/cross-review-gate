@@ -29,7 +29,8 @@ The launcher resolves the attachment, captures and retains one centrally active
 release under the short store lock, then delegates to that release. Children
 receive the captured release identity rather than rereading `active-release`.
 The central lock is released before provider work; the per-worktree gate lock
-serializes paired staging/commit/open/recovery. `-Status` reports pending state
+serializes paired staging/commit/open/recovery and is free while the reviewers of
+a Commit or a worktree review work. `-Status` reports pending state
 without recovering or editing anything. No new provider is authorized by attach.
 
 ## Storage and attachment
@@ -142,14 +143,15 @@ The example is an editable shape, not a declaration of an actual project.
 A private history document is optional; a project without one omits the
 `private-file History.md` and `role History.md` records.
 `reviewer-policy default` is the reviewer policy. Reviewers follow from the
-authoring agent, the operation id of the run and the protected-change rule,
-not from configuration.
+authoring agent, the size of the change, the operation id of the run and the
+protected-change rule, not from configuration.
 Retained configuration may instead carry `reviewer-policy grok-fallback`,
 optionally followed directly after `consistency-document` by one
 `grok-profile <recommended|strong|fast>` record or one legacy
 `grok-provider <api|cli> <grok-4.6|grok-4.7> xhigh <environment-key|local-login>`
 record (`api` exactly with `environment-key`). The parser decodes these values
-because push guards re-read retained configuration; no reviewer acts on them.
+because completed-pair reads parse retained configuration again; no reviewer
+acts on them.
 Capture (`Assert-CrgCandidateGrokRecord`) accepts only
 `reviewer-policy default` in a candidate, at first attachment and at ordinary
 staged capture, so a project whose governing configuration names
@@ -372,8 +374,8 @@ never authorize a new invocation, even when the candidate unit is unchanged.
 
 Before publication, the live coordinator obtains validated current-run review
 with owned reviewer-child exit provenance, runs both non-review commit guard
-sets, and confirms refs, parents, staged trees, governing pair and prepared
-bytes still match. Attached native pre-commit shims refuse raw `git commit` and
+sets, and checks refs, parents, indexes, trees, governing pair and prepared bytes
+as `central-publication-v1.md` specifies. Attached native pre-commit shims refuse raw `git commit` and
 name the supported launcher; no receipt path/environment switch grants passage.
 The live coordinator owns internal `commit-tree` and expected-old ref updates.
 Existing custom/foreign hook checks must be explicitly preserved or attachment
@@ -458,14 +460,14 @@ one pass. Captured runtime policy determines required coverage, provider capabil
 and protected-change independence; records cannot choose different requirements.
 
 The first attempt uses the preferred provider. A second attempt uses the other
-of `claude` and `codex` and requires first-attempt exit 4 plus an exhaustion
-digest; a `gemini` attempt with exit 4 is refused. The final
+of `claude` and `codex`, even when that one is the author, and requires
+first-attempt exit 4 plus an exhaustion digest; a `gemini` attempt with exit 4 is refused. The final
 attempt passes completely or the operation fails. Receipts written by earlier
 runtimes can hold a third attempt, `grok`, after a second exit-4 attempt with
-its own exhaustion digest; the receipt reader accepts that shape for push
-guards, and retention, which runs only under the runtime that recorded the
-pair, refuses a Grok or third attempt from this release on. Receipt
-grammar cannot establish provider authorization independently. Every leg
+its own exhaustion digest; the receipt reader accepts that shape, since the
+preceding pair can hold it, and retention, which runs only under the runtime
+that recorded the pair, refuses a Grok or third attempt from this release on.
+Receipt grammar cannot establish provider authorization independently. Every leg
 ends with exit 0, a verdict digest and dash for exhaustion. Exit-4 attempts may
 carry a verdict digest or dash for a positively absent verdict; Claude exhaustion
 can finish before verdict-file construction. Never manufacture a verdict artifact.
@@ -510,9 +512,6 @@ Every duplicated field equals the revalidated receipt; old/new equal its
 parent/result fields. The handoff's raw SHA-256 identifies the exact pending
 record, not review credit. `crg-pair` may name the previous pair, or this receipt
 only when both refs already equal their new values. Any other pointer refuses.
-Worktree landing uses the `crg-handoff v2` header with the same ordered fields.
-The header selects affected-path index verification in Resume. Ref checks,
-full retained candidate verification and fresh review remain required.
 Positive pointer absence after both refs advanced also permits fresh-review
 recovery when exact no-replace pointer publication moved the predecessor aside.
 The immutable preceding receipt and durable handoff remain required.
@@ -532,10 +531,9 @@ The immutable preceding receipt and durable handoff remain required.
   are `leg`, `attempt`, `actual-provider`, `scheduled-pass-count`, `observed-exit`,
   `transcript-sha256`, `verdict-sha256`, `exhaustion-sha256`.
 - `Read-CrgPairHandoffBytes -Bytes <byte[]> -ReceiptBytes <byte[]>` revalidates
-  the receipt and returns `Schema`, `HandoffSha256`, ordered wire-name `Fields`,
-  and the verified `WorktreeCandidate` mode.
+  the receipt and returns `Schema`, `HandoffSha256` and ordered wire-name `Fields`.
 - `New-CrgPairHandoffBytes -ReceiptBytes <byte[]>` derives exact handoff bytes
-  from a revalidated receipt. `-WorktreeCandidate` selects the worktree header.
+  from a revalidated receipt.
 
 Before review, `New-CrgReviewUnitBytes -Fields <IDictionary>` constructs only the
 identity prefix through `message-sha256`; `Read-CrgReviewUnitBytes -Bytes <byte[]>`
@@ -588,8 +586,9 @@ prepared objects or a partial paired ref update; neither is successful completio
 Fresh recovery artifacts bind operation ID, receipt ID and review-unit digest;
 retain/report those artifacts as the actual recovery review evidence. The original
 receipt remains immutable initial-review forensics. Another process loss requires
-another fresh review, not reuse of recovery artifacts or a receipt rewrite. Changed
-associated indexes/preparation refuse continuation; no reset or automatic repair.
+another fresh review, not reuse of recovery artifacts or a receipt rewrite. A changed
+preparation refuses continuation, as do changed indexes of a first attachment; no
+reset or automatic repair.
 
 The live coordinator and recovery ownership are specified in
 `central-publication-v1.md`; parsed records alone never provide that authority.
@@ -597,20 +596,16 @@ The live coordinator and recovery ownership are specified in
 ## Public boundary
 
 Public commit validation excludes private paths under the reviewed classification.
-Pre-push validates the completed-pair history, including each gate result against
-its recorded private-path authority; a direct private commit or stale receipt is
-not sufficient. Outgoing public commits that no receipt in the pushing
-attachment's completed-pair chain records as a changed public result are named,
-not path-checked by the outgoing enumeration, and not refused for lacking such
-a receipt (operator decision
-2026-11-23); the push enumeration's existing bounds still apply to every commit
-(`central-guards-v1.md`), and gate candidates keep their own validation. No private
-alternates, objects, refs, config, instructions, or receipt files are inserted
+Pre-push reads the completed-pair history. Outgoing public commits that no
+receipt in the pushing attachment's completed-pair chain records as a changed
+public result are named, not path-checked, and not refused for lacking such a
+receipt (operator decision 2026-11-23, `central-guards-v1.md`); gate candidates
+keep their own validation. No private alternates, objects, refs, config, instructions, or receipt files are inserted
 into the public repository for capture or review.
 Previously published governance requires a separate explicit history decision.
 This is path/authority enforcement, not a claim to detect arbitrary secret bytes.
 
-Existing AR4-style private databases are adoptable without rewriting history or
+Existing private databases of this shape are adoptable without rewriting history or
 copying runtime customization automatically. Mapping, root instruction discovery,
 private classification and the first combined review precede dispatcher activation.
 Portable transfer carries private history and paired

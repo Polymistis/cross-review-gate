@@ -268,7 +268,11 @@ namespace CrgPairedProcess {
             observation.Error = "drain-timeout";
             return observation;
           }
-          Thread.Sleep((int)Math.Min(remaining, 20));
+          // Waiting on the root instead of sleeping saves a timer tick per child.
+          // A signaled root with live descendants would spin here, so it sleeps.
+          uint slice = (uint)Math.Min(remaining, 20);
+          if (exitObserved || processHandle == IntPtr.Zero) { Thread.Sleep((int)slice); }
+          else { WaitForSingleObject(processHandle, slice); }
         }
       }
 

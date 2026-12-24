@@ -682,7 +682,7 @@ function Assert-CrgHostAssociation {
         param($Bytes)
         $lines = Read-CrgPairRecords -Bytes $Bytes -Maximum 16384
         $origin = if ([string]::Equals($lines[0], 'crg-first-attachment-handoff v1', [StringComparison]::Ordinal)) { 'first-attachment-v1' }
-          elseif ([Linq.Enumerable]::Contains([string[]]@('crg-handoff v1', 'crg-handoff v2'), $lines[0], [StringComparer]::Ordinal)) { 'paired-v1' }
+          elseif ([string]::Equals($lines[0], 'crg-handoff v1', [StringComparison]::Ordinal)) { 'paired-v1' }
           else { throw 'invalid host admission handoff origin' }
         $names = @(Get-CrgHandoffNames -Origin $origin)
         if ($lines.Count -ne $names.Count + 1) { throw 'invalid host admission handoff fields' }

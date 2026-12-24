@@ -284,7 +284,7 @@ function Test-CrgContextUncertainFailure {
   param([Exception]$Failure)
   for ($cause = $Failure; $null -ne $cause; $cause = $cause.InnerException) {
     foreach ($key in $cause.Data.Keys) {
-      if ([System.Linq.Enumerable]::Contains([string[]]@('CrgPairedProcessSession', 'CrgPairRetentionUncertainReference', 'CrgUncertainGitChild', 'CrgPairedStageReadOwner', 'CrgCentralHistoryPins'), [string]$key, [System.StringComparer]::Ordinal)) { return $true }
+      if ([System.Linq.Enumerable]::Contains([string[]]@('CrgPairedProcessSession', 'CrgPairRetentionUncertainReference', 'CrgUncertainGitChild', 'CrgPairedStageReadOwner'), [string]$key, [System.StringComparer]::Ordinal)) { return $true }
     }
   }
   return $false
@@ -472,7 +472,7 @@ function Invoke-CrgCentralOperationRequest {
     try {
       $text = [Text.UTF8Encoding]::new($false, $true).GetString($pending.Bytes)
       $identities = [regex]::Matches($text, '(?m)^runtime-manifest-sha256 ([0-9a-f]{64})$')
-      if ($text -cnotmatch '\A(?:crg-handoff v[12]|crg-first-attachment-handoff v1)\n' -or $identities.Count -ne 1) { throw 'Resume requires a bounded recorded runtime identity' }
+      if ($text -cnotmatch '\A(?:crg-handoff v1|crg-first-attachment-handoff v1)\n' -or $identities.Count -ne 1) { throw 'Resume requires a bounded recorded runtime identity' }
       $id = $identities[0].Groups[1].Value
       $sha = [Security.Cryptography.SHA256]::Create()
       try { $handoffDigest = ([BitConverter]::ToString($sha.ComputeHash($pending.Bytes))).Replace('-', '').ToLowerInvariant() }
@@ -632,7 +632,7 @@ function Import-CrgCentralOperationModules {
       'first-attachment-context', 'first-attachment-preparation', 'central-guards',
       'central-attachment', 'central-instructions', 'central-publication', 'central-recovery')
   if ($OperationName -ceq 'ReviewAndCommit') { $modules += 'paired-worktree-objects' }
-  if ($OperationName -cin @('ReviewAndCommit', 'Resume')) { $modules += 'paired-worktree-publication' }
+  if ($OperationName -cin @('Commit', 'ReviewAndCommit', 'Resume')) { $modules += 'paired-worktree-publication' }
   foreach ($name in $modules) {
     $relative = 'scripts/' + $name + '.psm1'
     if ($Context.Payloads -isnot [Collections.IDictionary] -or -not [System.Linq.Enumerable]::Contains([string[]]@($Context.Payloads.Keys), [string]$relative, [System.StringComparer]::Ordinal)) { throw "central operation requires release payload '$relative'" }
@@ -665,6 +665,19 @@ function Install-CrgHostOperationReadGuard {
         [Parameter(Mandatory = $true)][object]$OperationLock,
         [Parameter(Mandatory = $true)][string[]]$ProjectRoots,
         [object[]]$RetainedFiles = @(), [object[]]$ExecutableReads = @())
+      # The host admits a namespace. The pointer and the handoff only say how far
+      # the project has come, and another landing can move them before this lock
+      # is held. The admission follows them; the opener checks both records, and
+      # Status only reports their presence.
+      foreach ($selector in $script:CrgHostReadAdmission.Binding.Selectors) {
+        if (-not [Linq.Enumerable]::Contains([string[]]@('pair', 'handoff'), [string]$selector.Name, [StringComparer]::Ordinal)) { continue }
+        $file = & $Runtime.ReadFile -Path (Join-Path $OperationLock.PublicGitDirectory ('crg-' + $selector.Name)) -Maximum 65536 -AllowAbsent
+        # The launcher keeps a file it read open, and the landing replaces both.
+        # The reader of an open operation returns no stream and releases by path.
+        if ($file.Present -and $null -ne $file.PSObject.Properties['Stream']) { $file.Stream.Dispose() }
+        $selector.Present = $file.Present
+        $selector.Sha256 = if ($file.Present) { Get-CrgOperationReadDigest -Bytes $file.Bytes } else { '-' }
+      }
       & $script:CrgHostReadAdmission.Validate -OperationLock $OperationLock -ProjectRoots $ProjectRoots
       $owner = & $script:CrgHostOriginalReads @PSBoundParameters
       try { & $script:CrgHostReadAdmission.Protect -Owner $owner; return $owner }
@@ -756,7 +769,7 @@ function Assert-CrgCentralPublicHead {
   if ($null -eq $head -or $head.Present -isnot [bool] -or -not $head.Present -or $head.Bytes -isnot [byte[]]) { throw 'central Git state requires the retained public HEAD' }
   $headText = [Text.UTF8Encoding]::new($false, $true).GetString($head.Bytes)
   if ($headText -cnotmatch '\Aref: ([^\r\n]+)\r?\n?\z') { throw 'central public HEAD must be an exact symbolic ref' }
-  if (-not [string]::Equals($Matches[1], $PublicRef, [StringComparison]::Ordinal)) { throw 'central public HEAD differs from the captured branch association' }
+  if (-not [string]::Equals($Matches[1], $PublicRef, [StringComparison]::Ordinal)) { throw "the checkout is at $($Matches[1]), but its gate attachment belongs to $PublicRef; switch back to that branch" }
 }
 
 function Assert-CrgCentralGitState {
